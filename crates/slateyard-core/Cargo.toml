@@ -10,7 +10,7 @@ description = "SQLite authority, JSON Schema validation, and fenced lease state 
 [dependencies]
 jiff.workspace = true
 jsonschema.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,0 +1,1004 @@
+//! Runs the real `slateyard` binary against a mock daemon on a Unix socket.
+
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test fixtures and the mock daemon should fail loudly"
+)]
+#![allow(
+    clippy::unnecessary_wraps,
+    reason = "reply fixtures share the daemon's result type"
+)]
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use slateyard_api::{ApiError, DoctorCheck, Request, RequestEnvelope, Response, ResponseEnvelope};
+use slateyard_model::{
+    AttachSpec, Board, BoardEvent, BoardId, Card, CardId, Channel, ChannelId, Epoch, ErrorCode,
+    EventSeq, InstanceId, LeaseProof, RunnerKind, SchemaId, Thread, ThreadId, ThreadNumber,
+    ThreadState,
+};
+use tempfile::TempDir;
+
+/// A temporary working directory plus a scripted daemon.
+struct Sandbox {
+    dir: TempDir,
+    socket: PathBuf,
+    stop: Arc<AtomicBool>,
+    server: Option<JoinHandle<Vec<RequestEnvelope>>>,
+}
+
+impl Sandbox {
+    /// A sandbox whose daemon answers successive connections with `replies`.
+    fn new(replies: Vec<Result<Response, ApiError>>) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("d.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let server = thread::spawn(move || serve(&listener, replies.into(), &flag));
+        Self {
+            dir,
+            socket,
+            stop,
+            server: Some(server),
+        }
+    }
+
+    /// A sandbox configured for board `app` with default channel `backend`.
+    fn configured(replies: Vec<Result<Response, ApiError>>) -> Self {
+        let sandbox = Self::new(replies);
+        sandbox.write(
+            ".slateyard.toml",
+            "board = \"app\"\ndefault_channel = \"backend\"\n",
+        );
+        sandbox
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn write(&self, relative: &str, contents: &str) -> PathBuf {
+        let path = self.path().join(relative);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(&path, contents).expect("write");
+        path
+    }
+
+    /// Lay out `wt/` as a linked worktree whose Git directory holds a lease proof.
+    fn worktree_with_proof(&self, proof: &LeaseProof) -> PathBuf {
+        self.write(
+            "gitdirs/wt/slateyard-proof",
+            &serde_json::to_string(proof).expect("proof"),
+        );
+        self.write("wt/.git", "gitdir: ../gitdirs/wt\n");
+        self.path().join("wt")
+    }
+
+    fn command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_slateyard"));
+        command
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.path())
+            .env("USER", "should-never-be-used")
+            .env("GIT_CEILING_DIRECTORIES", self.path())
+            .env("SLATEYARD_SOCKET", &self.socket)
+            .arg("--no-auto-start")
+            .args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Run {
+        Run::from(self.command(self.path(), args).output().expect("run"))
+    }
+
+    fn run_in(&self, cwd: &Path, args: &[&str]) -> Run {
+        Run::from(self.command(cwd, args).output().expect("run"))
+    }
+
+    fn run_env(&self, args: &[&str], env: &[(&str, OsString)]) -> Run {
+        let mut command = self.command(self.path(), args);
+        command.envs(env.iter().map(|(key, value)| (key, value)));
+        Run::from(command.output().expect("run"))
+    }
+
+    /// Stop the daemon and return every request it received.
+    fn requests(mut self) -> Vec<RequestEnvelope> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.server
+            .take()
+            .expect("server")
+            .join()
+            .expect("mock daemon")
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn serve(
+    listener: &UnixListener,
+    mut replies: VecDeque<Result<Response, ApiError>>,
+    stop: &AtomicBool,
+) -> Vec<RequestEnvelope> {
+    let mut requests = Vec::new();
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => requests.push(answer(&stream, replies.pop_front())),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => panic!("accept failed: {error}"),
+        }
+    }
+    requests
+}
+
+fn answer(stream: &UnixStream, reply: Option<Result<Response, ApiError>>) -> RequestEnvelope {
+    stream.set_nonblocking(false).expect("blocking");
+    let mut line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .expect("read request");
+    let result = reply.unwrap_or_else(|| {
+        Err(ApiError::new(
+            ErrorCode::Internal,
+            "mock daemon has no reply left",
+        ))
+    });
+    let envelope = match result {
+        Ok(response) => ResponseEnvelope::ok(response),
+        Err(error) => ResponseEnvelope::err(error),
+    };
+    let mut bytes = serde_json::to_vec(&envelope).expect("encode");
+    bytes.push(b'\n');
+    let mut writer = stream;
+    writer.write_all(&bytes).expect("write reply");
+    serde_json::from_str(&line).expect("request envelope")
+}
+
+#[derive(Debug)]
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl From<Output> for Run {
+    fn from(output: Output) -> Self {
+        Self {
+            code: output.status.code(),
+            stdout: String::from_utf8(output.stdout).expect("utf-8 stdout"),
+            stderr: String::from_utf8(output.stderr).expect("utf-8 stderr"),
+        }
+    }
+}
+
+impl Run {
+    #[track_caller]
+    fn ok(self) -> Self {
+        assert_eq!(self.code, Some(0), "{self:?}");
+        self
+    }
+
+    #[track_caller]
+    fn exits(self, code: i32) -> Self {
+        assert_eq!(self.code, Some(code), "{self:?}");
+        self
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.stdout).expect("JSON on stdout")
+    }
+
+    fn error_json(&self) -> Value {
+        serde_json::from_str(&self.stderr).expect("JSON on stderr")
+    }
+}
+
+fn number(value: u64) -> ThreadNumber {
+    ThreadNumber::new(value).expect("thread number")
+}
+
+fn proof(thread: u64) -> LeaseProof {
+    LeaseProof {
+        instance_id: InstanceId::new("instance").expect("id"),
+        board_id: BoardId::new("board-1").expect("id"),
+        thread_id: ThreadId::new("thread-1").expect("id"),
+        thread_number: number(thread),
+        attempt_id: slateyard_model::AttemptId::new("attempt-1").expect("id"),
+        epoch: Epoch::new(2),
+        actor: "claude-1".to_owned(),
+        token: "secret-token".to_owned(),
+    }
+}
+
+fn board(id: &str, name: &str) -> Board {
+    Board {
+        id: BoardId::new(id).expect("id"),
+        name: name.to_owned(),
+        repo_root: None,
+        git_common_dir: None,
+        created_at_ms: 0,
+    }
+}
+
+fn board_created(name: &str, channel: &str) -> Result<Response, ApiError> {
+    Ok(Response::Board {
+        board: board("board-1", name),
+        default_channel: Channel {
+            id: ChannelId::new("channel-1").expect("id"),
+            board_id: BoardId::new("board-1").expect("id"),
+            name: channel.to_owned(),
+            default_schema_id: None,
+            created_at_ms: 0,
+        },
+    })
+}
+
+fn thread(value: u64, title: &str) -> Thread {
+    Thread {
+        id: ThreadId::new("thread-1").expect("id"),
+        board_id: BoardId::new("board-1").expect("id"),
+        channel_id: ChannelId::new("channel-1").expect("id"),
+        channel_name: "backend".to_owned(),
+        number: number(value),
+        title: title.to_owned(),
+        state: ThreadState::Open,
+        last_epoch: Epoch::new(0),
+        active_lease: None,
+        labels: vec!["bug".to_owned()],
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    }
+}
+
+fn claimed() -> Result<Response, ApiError> {
+    Ok(Response::Claimed {
+        thread: number(42),
+        actor: "claude-1".to_owned(),
+        proof: proof(42),
+        remaining_ms: 1_200_000,
+        expires_at_ms: 0,
+        worktree: None,
+        session: None,
+    })
+}
+
+fn posted(card_type: &str) -> Result<Response, ApiError> {
+    Ok(Response::CardPosted {
+        card: Card {
+            id: CardId::new("card-1").expect("id"),
+            board_id: BoardId::new("board-1").expect("id"),
+            thread_id: ThreadId::new("thread-1").expect("id"),
+            thread_number: number(42),
+            card_type: card_type.to_owned(),
+            schema_id: SchemaId::new("builtin").expect("id"),
+            actor: "claude-1".to_owned(),
+            attempt_id: None,
+            data: json!({}),
+            created_at_ms: 0,
+        },
+        renewed: true,
+        remaining_ms: Some(1_199_000),
+    })
+}
+
+fn renewed() -> Result<Response, ApiError> {
+    Ok(Response::Renewed {
+        thread: number(42),
+        remaining_ms: 3_600_000,
+        expires_at_ms: 0,
+    })
+}
+
+fn released(state: ThreadState) -> Result<Response, ApiError> {
+    Ok(Response::Released {
+        thread: number(42),
+        state,
+    })
+}
+
+fn posted_parts(envelope: &RequestEnvelope) -> (&str, ThreadNumber, &Value, Option<&LeaseProof>) {
+    match &envelope.request {
+        Request::PostCard {
+            board,
+            thread,
+            data,
+            proof,
+            ..
+        } => (board, *thread, data, proof.as_ref()),
+        other => panic!("expected post_card, got {other:?}"),
+    }
+}
+
+#[test]
+fn claim_requires_an_explicit_actor() {
+    let sandbox = Sandbox::configured(vec![]);
+    let run = sandbox.run(&["claim", "42", "--json"]).exits(2);
+    assert_eq!(run.error_json()["code"], "invalid_input");
+    assert!(run.stdout.is_empty());
+    let blank = sandbox.run(&["claim", "42", "--agent", "  "]).exits(2);
+    assert!(blank.stderr.contains("--agent"), "{blank:?}");
+    assert!(sandbox.requests().is_empty());
+}
+
+#[test]
+fn claim_next_sends_filters_and_ttl_and_prints_the_proof_without_a_worktree() {
+    let sandbox = Sandbox::configured(vec![claimed()]);
+    let run = sandbox
+        .run_env(
+            &[
+                "claim",
+                "--next",
+                "--channel",
+                "backend",
+                "--label",
+                "bug",
+                "--ttl",
+                "2h",
+                "--no-worktree",
+            ],
+            &[("SLATEYARD_AGENT", "claude-1".into())],
+        )
+        .ok();
+    assert!(run.stdout.contains("claimed thread 42 as claude-1"));
+    assert!(run.stdout.contains("20m00s remaining"));
+    assert!(
+        run.stdout.contains("secret-token"),
+        "only copy of the proof"
+    );
+
+    let requests = sandbox.requests();
+    assert_eq!(requests[0].actor.as_deref(), Some("claude-1"));
+    assert_eq!(
+        requests[0].request,
+        Request::ClaimThread {
+            board: "app".to_owned(),
+            thread: None,
+            channel: Some("backend".to_owned()),
+            label: Some("bug".to_owned()),
+            actor: "claude-1".to_owned(),
+            ttl_secs: Some(7_200),
+            worktree: false,
+            runner: RunnerKind::None,
+            command: vec![],
+            base_commit: None,
+            from_attempt: None,
+            resume: false,
+        }
+    );
+}
+
+#[test]
+fn claim_passes_the_runner_command_through_verbatim() {
+    let sandbox = Sandbox::configured(vec![claimed()]);
+    let run = sandbox
+        .run(&[
+            "claim",
+            "42",
+            "--agent",
+            "claude-1",
+            "--runner",
+            "tmux",
+            "--base",
+            "abc123",
+            "--resume",
+            "--json",
+            "--",
+            "claude",
+            "--json",
+            "Fix thread 42",
+        ])
+        .ok();
+    assert_eq!(run.json()["kind"], "claimed");
+    assert_eq!(run.json()["proof"]["token"], "secret-token");
+    match &sandbox.requests()[0].request {
+        Request::ClaimThread {
+            runner,
+            command,
+            base_commit,
+            resume,
+            worktree,
+            ..
+        } => {
+            assert_eq!(*runner, RunnerKind::Tmux);
+            assert_eq!(command, &["claude", "--json", "Fix thread 42"]);
+            assert_eq!(base_commit.as_deref(), Some("abc123"));
+            assert!(*resume && *worktree);
+        }
+        other => panic!("expected claim, got {other:?}"),
+    }
+}
+
+#[test]
+fn usage_errors_exit_2_without_contacting_the_daemon() {
+    let sandbox = Sandbox::configured(vec![]);
+    let cases: &[&[&str]] = &[
+        &["claim", "--agent", "a"],
+        &["claim", "42", "--next", "--agent", "a"],
+        &["claim", "42", "--channel", "c", "--agent", "a"],
+        &["claim", "42", "--agent", "a", "--", "sh"],
+        &["claim", "0", "--agent", "a"],
+        &["claim", "42", "--ttl", "soon", "--agent", "a"],
+        &["wait", "--timeout", "18446744073709551615h"],
+        &["wait", "--timeout", "18446744073709551615"],
+        &["post", "42", "status", "plain text"],
+        &["post", "42", "note"],
+        &["post", "42", "note", "hi", "--data", "{}"],
+        &["post", "42", "note", "--data", "{"],
+        &["post", "42", "note", "hi", "--proof", "{}", "--no-proof"],
+        &["renew", "42"],
+        &["release"],
+        &["status", "--all", "--board", "x"],
+        &["frobnicate"],
+        &[],
+    ];
+    for args in cases {
+        let run = sandbox.run(args);
+        assert_eq!(run.code, Some(2), "{args:?}: {run:?}");
+        assert!(!run.stderr.is_empty(), "{args:?}");
+    }
+    let json = sandbox.run(&["frobnicate", "--json"]).exits(2);
+    assert_eq!(json.error_json()["code"], "invalid_input");
+    assert!(sandbox.requests().is_empty());
+}
+
+#[test]
+fn help_and_version_succeed() {
+    let sandbox = Sandbox::new(vec![]);
+    let help = sandbox.run(&["--help"]).ok();
+    for verb in ["init", "claim", "post", "agent-guide", "daemon"] {
+        assert!(help.stdout.contains(verb), "{verb}");
+    }
+    assert!(sandbox.run(&["--version"]).ok().stdout.contains("0.1.0"));
+}
+
+#[test]
+fn lease_held_exits_3_with_structured_details() {
+    let held = || {
+        Err(ApiError::new(ErrorCode::LeaseHeld, "thread 42 is held")
+            .with_details(json!({"actor": "codex-2"})))
+    };
+    let sandbox = Sandbox::configured(vec![held(), held()]);
+    let json = sandbox
+        .run(&["claim", "42", "--agent", "claude-1", "--json"])
+        .exits(3);
+    assert_eq!(
+        json.error_json(),
+        json!({"code": "lease_held", "message": "thread 42 is held", "details": {"actor": "codex-2"}})
+    );
+    let human = sandbox
+        .run(&["claim", "42", "--agent", "claude-1"])
+        .exits(3);
+    assert!(
+        human
+            .stderr
+            .contains("error[lease_held]: thread 42 is held")
+    );
+    assert!(human.stderr.contains("codex-2"));
+    sandbox.requests();
+}
+
+#[test]
+fn wait_converts_durations_and_exits_4_on_timeout() {
+    let timeout = || Err(ApiError::new(ErrorCode::Timeout, "no matching event"));
+    let event = Ok(Response::Event {
+        event: BoardEvent {
+            seq: EventSeq::new(1_842),
+            event_version: 1,
+            kind: "thread.opened".to_owned(),
+            board_id: BoardId::new("board-1").expect("id"),
+            channel_name: Some("backend".to_owned()),
+            thread_number: Some(number(43)),
+            actor: "human".to_owned(),
+            entity_id: "thread-1".to_owned(),
+            causal_id: None,
+            payload: json!({}),
+            created_at_ms: 0,
+        },
+    });
+    let sandbox = Sandbox::configured(vec![timeout(), event]);
+    let run = sandbox.run(&["wait", "--json"]).exits(4);
+    assert_eq!(run.error_json()["code"], "timeout");
+    let matched = sandbox
+        .run(&[
+            "wait",
+            "--channel",
+            "backend",
+            "--event",
+            "thread.opened",
+            "--event",
+            "lease.expired",
+            "--since",
+            "1841",
+            "--timeout",
+            "10m",
+        ])
+        .ok();
+    assert!(matched.stdout.contains("seq 1842  thread.opened"));
+
+    let requests = sandbox.requests();
+    assert!(matches!(
+        requests[0].request,
+        Request::WaitEvent {
+            timeout_ms: 60_000,
+            ..
+        }
+    ));
+    assert_eq!(
+        requests[1].request,
+        Request::WaitEvent {
+            board: Some("app".to_owned()),
+            channel: Some("backend".to_owned()),
+            kinds: vec!["thread.opened".to_owned(), "lease.expired".to_owned()],
+            since: Some(EventSeq::new(1_841)),
+            timeout_ms: 600_000,
+        }
+    );
+}
+
+#[test]
+fn thread_new_prints_only_the_number_and_json_prints_the_response() {
+    let reply = || {
+        Ok(Response::Thread {
+            thread: thread(42, "Fix login"),
+        })
+    };
+    let sandbox = Sandbox::configured(vec![reply(), reply(), reply()]);
+    let human = sandbox
+        .run(&["thread", "new", "Fix login", "--label", "bug"])
+        .ok();
+    assert_eq!(human.stdout, "42\n");
+    let json = sandbox
+        .run(&["thread", "new", "Fix login", "--channel", "ui", "--json"])
+        .ok();
+    assert_eq!(json.json()["kind"], "thread");
+    assert_eq!(json.json()["thread"]["number"], 42);
+    let labelled = sandbox.run(&["thread", "label", "42", "bug"]).ok();
+    assert_eq!(labelled.stdout, "thread 42 labels: bug\n");
+
+    let requests = sandbox.requests();
+    assert_eq!(
+        requests[0].request,
+        Request::CreateThread {
+            board: "app".to_owned(),
+            channel: "backend".to_owned(),
+            title: "Fix login".to_owned(),
+            labels: vec!["bug".to_owned()],
+        }
+    );
+    assert!(matches!(
+        &requests[1].request,
+        Request::CreateThread { channel, .. } if channel == "ui"
+    ));
+    assert!(matches!(
+        requests[2].request,
+        Request::LabelThread { add: true, .. }
+    ));
+}
+
+#[test]
+fn human_output_escapes_terminal_control_sequences() {
+    let sandbox = Sandbox::configured(vec![Ok(Response::Threads {
+        threads: vec![thread(7, "evil \u{1b}]0;owned\u{7}")],
+        cursor: EventSeq::new(9),
+    })]);
+    let run = sandbox.run(&["thread", "list", "--state", "open"]).ok();
+    assert!(!run.stdout.contains('\u{1b}'), "{run:?}");
+    assert!(run.stdout.contains("STATE"));
+    assert!(run.stdout.contains("cursor: 9"));
+    assert!(matches!(
+        sandbox.requests()[0].request,
+        Request::ListThreads {
+            state: Some(ThreadState::Open),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn init_writes_the_config_once() {
+    let sandbox = Sandbox::new(vec![
+        board_created("my \"app\"", "backend"),
+        board_created("my \"app\"", "backend"),
+    ]);
+    let first = sandbox
+        .run(&["init", "my \"app\"", "--channel", "backend"])
+        .ok();
+    assert!(first.stdout.contains("wrote "), "{first:?}");
+    let config = fs::read_to_string(sandbox.path().join(".slateyard.toml")).expect("config");
+    assert_eq!(
+        config,
+        "board = \"my \\\"app\\\"\"\ndefault_channel = \"backend\"\n"
+    );
+    let second = sandbox.run(&["init", "--json"]).ok();
+    assert_eq!(second.json()["board"]["name"], "my \"app\"");
+    sandbox.run(&["init", "other"]).exits(2);
+
+    let requests = sandbox.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].request,
+        Request::InitBoard {
+            name: "my \"app\"".to_owned(),
+            repo_root: None,
+            git_common_dir: None,
+            default_channel: Some("backend".to_owned()),
+        }
+    );
+}
+
+#[test]
+fn init_registers_the_surrounding_git_repository() {
+    let sandbox = Sandbox::new(vec![board_created("my-app", "general")]);
+    let root = sandbox.path().join("my-app");
+    let nested = root.join("src");
+    fs::create_dir_all(&nested).expect("mkdir");
+    let git = Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(&root)
+        .status()
+        .expect("git");
+    assert!(git.success());
+    sandbox.run_in(&nested, &["init"]).ok();
+    assert!(nested.join(".slateyard.toml").is_file());
+
+    let canonical = fs::canonicalize(&root).expect("canonical");
+    let text = |path: &Path| path.to_str().expect("utf-8").to_owned();
+    assert_eq!(
+        sandbox.requests()[0].request,
+        Request::InitBoard {
+            name: "my-app".to_owned(),
+            repo_root: Some(text(&canonical)),
+            git_common_dir: Some(text(&canonical.join(".git"))),
+            default_channel: None,
+        }
+    );
+}
+
+#[test]
+fn post_builds_text_cards_and_data_cards() {
+    let sandbox = Sandbox::configured(vec![posted("question"), posted("result")]);
+    sandbox.run(&["post", "42", "question", "Which db?"]).ok();
+    let run = sandbox
+        .run(&[
+            "post",
+            "42",
+            "result",
+            "--data",
+            r#"{"commit":"8d41e07","tests_passed":212}"#,
+        ])
+        .ok();
+    assert!(run.stdout.contains("lease renewed, 19m59s remaining"));
+    let requests = sandbox.requests();
+    let (board, _, data, proof) = posted_parts(&requests[0]);
+    assert_eq!(board, "app");
+    assert_eq!(data, &json!({"text": "Which db?"}));
+    assert_eq!(proof, None);
+    assert_eq!(requests[0].actor, None, "no silent $USER actor");
+    assert_eq!(
+        posted_parts(&requests[1]).2,
+        &json!({"commit": "8d41e07", "tests_passed": 212})
+    );
+}
+
+#[test]
+fn post_picks_up_the_worktree_proof_only_where_it_applies() {
+    let sandbox = Sandbox::configured(vec![
+        posted("status"),
+        posted("note"),
+        posted("note"),
+        posted("note"),
+    ]);
+    let worktree = sandbox.worktree_with_proof(&proof(42));
+    let status = ["post", "42", "status", "--data", r#"{"state":"testing"}"#];
+    sandbox.run_in(&worktree, &status).ok();
+    sandbox
+        .run_in(&worktree, &["post", "42", "note", "reply", "--no-proof"])
+        .ok();
+    sandbox
+        .run_in(&worktree, &["post", "43", "note", "other thread"])
+        .ok();
+    sandbox
+        .run_in(
+            &worktree,
+            &["post", "42", "note", "human reply", "--agent", "niklas"],
+        )
+        .ok();
+
+    let requests = sandbox.requests();
+    assert_eq!(posted_parts(&requests[0]).3, Some(&proof(42)));
+    assert_eq!(requests[0].actor.as_deref(), Some("claude-1"));
+    for request in &requests[1..] {
+        assert_eq!(posted_parts(request).3, None, "{request:?}");
+    }
+    assert_eq!(requests[3].actor.as_deref(), Some("niklas"));
+}
+
+#[test]
+fn renew_finds_thread_and_board_from_the_worktree_proof() {
+    // No `.slateyard.toml` here, so the board is looked up by the proof's board ID.
+    let sandbox = Sandbox::new(vec![
+        Ok(Response::Boards {
+            boards: vec![board("board-0", "other"), board("board-1", "app")],
+        }),
+        renewed(),
+    ]);
+    let worktree = sandbox.worktree_with_proof(&proof(42));
+    let run = sandbox
+        .run_in(
+            &worktree,
+            &["renew", "--ttl", "1h", "--request-id", "retry-1"],
+        )
+        .ok();
+    assert_eq!(run.stdout, "renewed thread 42: 1h00m00s remaining\n");
+
+    let requests = sandbox.requests();
+    assert_eq!(requests[0].request, Request::ListBoards);
+    assert_eq!(requests[0].request_id, None);
+    assert_eq!(
+        requests[1].request_id.as_ref().map(ToString::to_string),
+        Some("retry-1".to_owned())
+    );
+    assert_eq!(
+        requests[1].request,
+        Request::RenewLease {
+            board: "app".to_owned(),
+            thread: number(42),
+            proof: proof(42),
+            ttl_secs: Some(3_600),
+        }
+    );
+}
+
+#[test]
+fn release_accepts_inline_and_file_proofs_and_managed_session_variables() {
+    let sandbox = Sandbox::configured(vec![
+        released(ThreadState::Done),
+        released(ThreadState::Open),
+    ]);
+    let inline = serde_json::to_string(&proof(42)).expect("proof");
+    let run = sandbox
+        .run(&[
+            "release",
+            "42",
+            "--done",
+            "--keep-session",
+            "--proof",
+            &inline,
+        ])
+        .ok();
+    assert_eq!(run.stdout, "released thread 42 (state: done)\n");
+    let file = sandbox.write("proof.json", &inline);
+    sandbox
+        .run_env(
+            &["release", "--json"],
+            &[
+                ("SLATEYARD_PROOF_PATH", file.into_os_string()),
+                ("SLATEYARD_THREAD", "42".into()),
+                ("SLATEYARD_BOARD", "managed".into()),
+            ],
+        )
+        .ok();
+    // A proof found in the environment must not be applied to a different thread.
+    let mismatch = sandbox
+        .run_env(
+            &["release", "7"],
+            &[(
+                "SLATEYARD_PROOF_PATH",
+                sandbox.path().join("proof.json").into_os_string(),
+            )],
+        )
+        .exits(2);
+    assert!(mismatch.stderr.contains("thread 42"));
+
+    let requests = sandbox.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(matches!(
+        &requests[0].request,
+        Request::ReleaseLease {
+            done: true,
+            keep_session: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &requests[1].request,
+        Request::ReleaseLease { board, done: false, .. } if board == "managed"
+    ));
+}
+
+#[test]
+fn broken_proof_errors_never_echo_the_token() {
+    let sandbox = Sandbox::configured(vec![]);
+    let run = sandbox
+        .run(&["renew", "42", "--proof", r#"{"token":"secret-token""#])
+        .exits(2);
+    assert!(!run.stderr.contains("secret-token"), "{run:?}");
+    assert!(sandbox.requests().is_empty());
+}
+
+#[test]
+fn status_scopes_to_the_board_unless_all() {
+    let empty = || {
+        Ok(Response::Status {
+            cursor: EventSeq::new(3),
+            active: vec![],
+            attention: vec![],
+        })
+    };
+    let sandbox = Sandbox::configured(vec![empty(), empty()]);
+    let run = sandbox.run(&["status"]).ok();
+    assert_eq!(run.stdout, "no active leases\ncursor: 3\n");
+    sandbox.run(&["status", "--all"]).ok();
+    let requests = sandbox.requests();
+    assert_eq!(
+        requests[0].request,
+        Request::Status {
+            board: Some("app".to_owned())
+        }
+    );
+    assert_eq!(requests[1].request, Request::Status { board: None });
+}
+
+#[test]
+fn attach_runs_the_command_or_prints_it_as_json() {
+    let spec = |script: &str| {
+        Ok(Response::Attach {
+            thread: number(42),
+            attach: AttachSpec {
+                program: "sh".to_owned(),
+                args: vec!["-c".to_owned(), script.to_owned()],
+            },
+        })
+    };
+    let sandbox = Sandbox::configured(vec![
+        spec("echo attached"),
+        spec("echo attached"),
+        spec("exit 7"),
+    ]);
+    assert_eq!(sandbox.run(&["attach", "42"]).ok().stdout, "attached\n");
+    let json = sandbox.run(&["attach", "42", "--json"]).ok();
+    assert_eq!(
+        json.json(),
+        json!({"program": "sh", "args": ["-c", "echo attached"]})
+    );
+    sandbox.run(&["attach", "42"]).exits(1);
+    sandbox.requests();
+}
+
+#[test]
+fn doctor_exits_1_when_a_check_fails() {
+    let sandbox = Sandbox::new(vec![Ok(Response::Doctor {
+        checks: vec![DoctorCheck {
+            name: "tmux".to_owned(),
+            ok: false,
+            detail: "not found".to_owned(),
+        }],
+    })]);
+    let run = sandbox.run(&["doctor"]).exits(1);
+    assert!(run.stdout.contains("FAIL"), "{run:?}");
+    sandbox.requests();
+}
+
+#[test]
+fn schema_add_reads_the_file_locally() {
+    let sandbox = Sandbox::configured(vec![Err(ApiError::new(
+        ErrorCode::SchemaValidation,
+        "bad schema",
+    ))]);
+    sandbox.write("bench.json", r#"{"type":"object"}"#);
+    sandbox.write("broken.json", "{");
+    sandbox
+        .run(&["schema", "add", "bench", "bench.json"])
+        .exits(2);
+    sandbox
+        .run(&["schema", "add", "bench", "broken.json"])
+        .exits(2);
+    sandbox
+        .run(&["schema", "add", "bench", "missing.json"])
+        .exits(1);
+    let requests = sandbox.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].request,
+        Request::AddSchema {
+            board: "app".to_owned(),
+            card_type: "bench".to_owned(),
+            schema: json!({"type": "object"}),
+        }
+    );
+}
+
+#[test]
+fn daemon_commands_resolve_paths_and_report_an_absent_daemon() {
+    let sandbox = Sandbox::new(vec![Ok(Response::BackupComplete {
+        destination: "x".to_owned(),
+    })]);
+    sandbox.run(&["daemon", "backup", "out.db"]).ok();
+    let absent = sandbox.path().join("absent.sock");
+    let absent = absent.to_str().expect("utf-8");
+    // Without --no-auto-start: `status` and `stop` must still never spawn a daemon.
+    for verb in ["status", "stop"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_slateyard"))
+            .env_clear()
+            .env("HOME", sandbox.path())
+            .args(["daemon", verb, "--json", "--socket", absent])
+            .output()
+            .expect("run");
+        let run = Run::from(output).exits(1);
+        assert_eq!(run.error_json()["code"], "unavailable");
+        assert!(run.stderr.contains("cannot reach"), "{run:?}");
+    }
+    let expected = sandbox.path().join("out.db");
+    assert_eq!(
+        sandbox.requests()[0].request,
+        Request::Backup {
+            destination: expected.to_str().expect("utf-8").to_owned()
+        }
+    );
+}
+
+#[test]
+fn agent_guide_needs_no_daemon() {
+    let sandbox = Sandbox::new(vec![]);
+    let text = sandbox.run(&["agent-guide"]).ok();
+    assert!(text.stdout.contains("slateyard claim 42"));
+    assert!(!text.stdout.contains('\u{2014}'));
+    let json = sandbox.run(&["agent-guide", "--json"]).ok();
+    assert!(
+        json.json()["guide"]
+            .as_str()
+            .is_some_and(|guide| guide.contains("--data"))
+    );
+    assert!(sandbox.requests().is_empty());
+}
+
+#[test]
+fn board_falls_back_to_the_git_repository() {
+    let empty_threads = Ok(Response::Threads {
+        threads: vec![],
+        cursor: EventSeq::new(0),
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = fs::canonicalize(dir.path()).expect("canonical");
+    let git = Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(&root)
+        .status()
+        .expect("git");
+    assert!(git.success());
+    let mut registered = board("board-1", "from-git");
+    registered.git_common_dir = root.join(".git").to_str().map(str::to_owned);
+    let sandbox = Sandbox::new(vec![
+        Ok(Response::Boards {
+            boards: vec![registered],
+        }),
+        empty_threads,
+    ]);
+    let run = sandbox.run_in(&root, &["thread", "list"]).ok();
+    assert!(run.stdout.starts_with("no threads"), "{run:?}");
+    assert!(matches!(
+        &sandbox.requests()[1].request,
+        Request::ListThreads { board, .. } if board == "from-git"
+    ));
+}

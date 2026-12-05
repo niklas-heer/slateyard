@@ -1,0 +1,624 @@
+//! Command implementations.
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::process::Command as Process;
+
+use slateyard_api::{Request, Response};
+use slateyard_client::SlateyardClient;
+use slateyard_client::paths::REPO_CONFIG_FILE;
+use slateyard_model::{
+    AttachSpec, ErrorCode, EventSeq, LeaseProof, PROGRESS_CARD_TYPES, ThreadNumber,
+};
+
+use crate::cli::{
+    BoardCommand, ChannelCommand, ClaimArgs, Cli, Command, DaemonCommand, PostArgs, ReleaseArgs,
+    RenewArgs, RunnerArg, SchemaCommand, ThreadCommand, WaitArgs, parse_thread,
+};
+use crate::context::{Context, THREAD_ENV, env_text};
+use crate::error::CliError;
+use crate::{git, guide, output};
+
+const MAX_SCHEMA_FILE_BYTES: u64 = 1024 * 1024;
+/// Card types whose positional text becomes `{"text": ...}`.
+const TEXT_CARD_TYPES: &[&str] = &["note", "question"];
+
+/// What to print and how to exit after a command ran.
+#[derive(Debug)]
+pub struct Outcome {
+    /// Text for stdout, without a trailing newline.
+    pub stdout: String,
+    /// Process exit code.
+    pub exit_code: u8,
+}
+
+impl Outcome {
+    const fn success(stdout: String) -> Self {
+        Self {
+            stdout,
+            exit_code: 0,
+        }
+    }
+}
+
+/// Execute a parsed command line.
+pub fn run(cli: Cli) -> Result<Outcome, CliError> {
+    if matches!(cli.command, Command::AgentGuide) {
+        return agent_guide(cli.global.json);
+    }
+    let context = Context::new(cli.global)?;
+    match cli.command {
+        Command::Init { name, channel } => init(&context, name, channel),
+        Command::Claim(args) => claim(&context, args),
+        Command::Post(args) => post(&context, args),
+        Command::Renew(args) => renew(&context, &args),
+        Command::Release(args) => release(&context, &args),
+        Command::Wait(args) => wait(&context, args),
+        Command::Status { all } => status(&context, all),
+        Command::Show { thread } => {
+            on_board(&context, |board| Ok(Request::GetThread { board, thread }))
+        }
+        Command::Attach { thread } => attach(&context, thread),
+        Command::Doctor => doctor(&context),
+        Command::AgentGuide => agent_guide(context.global.json),
+        Command::Board(BoardCommand::List) => {
+            let client = context.client(context.explicit_agent()?);
+            send(&context, &client, Request::ListBoards)
+        }
+        Command::Channel(command) => channel(&context, command),
+        Command::Thread(command) => thread(&context, command),
+        Command::Schema(command) => schema(&context, command),
+        Command::Daemon(command) => daemon(&context, &command),
+    }
+}
+
+fn render(context: &Context, response: &Response) -> Result<Outcome, CliError> {
+    let text = if context.global.json {
+        output::to_json(response)?
+    } else {
+        output::response_text(response)
+    };
+    Ok(Outcome::success(text))
+}
+
+fn send(
+    context: &Context,
+    client: &SlateyardClient,
+    request: Request,
+) -> Result<Outcome, CliError> {
+    render(context, &client.call(request)?)
+}
+
+/// Resolve the actor and board, then send the request built for that board.
+fn on_board(
+    context: &Context,
+    build: impl FnOnce(String) -> Result<Request, CliError>,
+) -> Result<Outcome, CliError> {
+    let client = context.client(context.explicit_agent()?);
+    let board = context.board(&client, None)?;
+    send(context, &client, build(board)?)
+}
+
+fn agent_guide(json: bool) -> Result<Outcome, CliError> {
+    let text = if json {
+        output::to_json(&serde_json::json!({ "guide": guide::AGENT_GUIDE }))?
+    } else {
+        guide::AGENT_GUIDE.trim_end().to_owned()
+    };
+    Ok(Outcome::success(text))
+}
+
+fn init(
+    context: &Context,
+    name: Option<String>,
+    channel: Option<String>,
+) -> Result<Outcome, CliError> {
+    let requested = match (name, context.global.board.clone()) {
+        (Some(name), Some(flag)) if name != flag => {
+            return Err(CliError::invalid(format!(
+                "conflicting board names `{name}` and --board `{flag}`"
+            )));
+        }
+        (name, flag) => name.or(flag),
+    };
+    let repo = git::discover(&context.cwd)?;
+    let config_path = context.cwd.join(REPO_CONFIG_FILE);
+    let local = context
+        .repo_config()?
+        .filter(|(path, _)| *path == config_path)
+        .map(|(_, config)| config);
+
+    if let (Some(requested), Some(config)) = (&requested, &local)
+        && *requested != config.board
+    {
+        return Err(CliError::invalid(format!(
+            "{} already names board `{}`; remove it before initializing `{requested}`",
+            config_path.display(),
+            config.board
+        )));
+    }
+    let directory = repo.as_ref().map_or(&context.cwd, |repo| &repo.root);
+    let board = requested
+        .or_else(|| local.as_ref().map(|config| config.board.clone()))
+        .or_else(|| {
+            directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| {
+            CliError::invalid("cannot derive a board name here: run `slateyard init <name>`")
+        })?;
+    check_name("board", &board)?;
+    let channel = channel.or_else(|| local.as_ref().and_then(|c| c.default_channel.clone()));
+    if let Some(channel) = &channel {
+        check_name("channel", channel)?;
+    }
+    let (repo_root, git_common_dir) = match &repo {
+        Some(repo) => (
+            Some(utf8_path(&repo.root)?),
+            Some(utf8_path(&repo.common_dir)?),
+        ),
+        None => (None, None),
+    };
+
+    let client = context.client(context.explicit_agent()?);
+    let response = client.call(Request::InitBoard {
+        name: board,
+        repo_root,
+        git_common_dir,
+        default_channel: channel,
+    })?;
+    let mut outcome = render(context, &response)?;
+    if let Response::Board {
+        board,
+        default_channel,
+    } = &response
+        && local.is_none()
+        && write_config(&config_path, &board.name, &default_channel.name)?
+        && !context.global.json
+    {
+        outcome.stdout = format!("{}\nwrote {}", outcome.stdout, config_path.display());
+    }
+    Ok(outcome)
+}
+
+/// Names end up in `.slateyard.toml` and in terminal output.
+fn check_name(what: &str, name: &str) -> Result<(), CliError> {
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
+        return Err(CliError::invalid(format!(
+            "{what} names must be non-empty and free of control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Create the repository configuration. Returns `false` if a file appeared in the meantime.
+fn write_config(path: &Path, board: &str, channel: &str) -> Result<bool, CliError> {
+    // For strings without control characters, JSON quoting is also a valid TOML basic string.
+    check_name("board", board)?;
+    check_name("channel", channel)?;
+    let text = format!(
+        "board = {}\ndefault_channel = {}\n",
+        output::to_json(&board)?,
+        output::to_json(&channel)?
+    );
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(text.as_bytes()));
+    match written {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(CliError::new(
+            ErrorCode::Io,
+            format!(
+                "the board is ready, but {} cannot be written: {error}",
+                path.display()
+            ),
+        )),
+    }
+}
+
+fn claim(context: &Context, args: ClaimArgs) -> Result<Outcome, CliError> {
+    let actor = context.explicit_agent()?.ok_or_else(|| {
+        CliError::invalid(
+            "claim needs an explicit actor: pass --agent <name> or set SLATEYARD_AGENT",
+        )
+    })?;
+    if args.runner == RunnerArg::None && !args.command.is_empty() {
+        return Err(CliError::invalid(
+            "a command after `--` needs a runner to launch it: add --runner tmux",
+        ));
+    }
+    let client = context.client(Some(actor.clone()));
+    let board = context.board(&client, None)?;
+    send(
+        context,
+        &client,
+        Request::ClaimThread {
+            board,
+            thread: args.thread,
+            channel: args.channel,
+            label: args.label,
+            actor,
+            ttl_secs: args.ttl.map(|ttl| ttl.as_secs()),
+            worktree: !args.no_worktree,
+            runner: args.runner.into(),
+            command: args.command,
+            base_commit: args.base,
+            from_attempt: args.from_attempt,
+            resume: args.resume,
+        },
+    )
+}
+
+fn card_data(args: &PostArgs) -> Result<serde_json::Value, CliError> {
+    if let Some(data) = &args.data {
+        return serde_json::from_str(data)
+            .map_err(|error| CliError::invalid(format!("--data is not valid JSON: {error}")));
+    }
+    match &args.text {
+        Some(text) if TEXT_CARD_TYPES.contains(&args.card_type.as_str()) => {
+            Ok(serde_json::json!({ "text": text }))
+        }
+        Some(_) => Err(CliError::invalid(format!(
+            "plain text only works for note and question cards: pass --data '{{...}}' for `{}`",
+            args.card_type
+        ))),
+        None => Err(CliError::invalid("nothing to post: pass --data '{...}'")),
+    }
+}
+
+/// A proof picked up from the worktree is only attached where it plausibly applies: the same
+/// thread and board, and not for an unguarded card posted under a different actor name.
+fn post_proof(
+    context: &Context,
+    client: &SlateyardClient,
+    args: &PostArgs,
+    agent: Option<&str>,
+) -> Result<Option<LeaseProof>, CliError> {
+    if args.no_proof {
+        return Ok(None);
+    }
+    let Some(found) = context.find_proof(args.proof.as_deref())? else {
+        return Ok(None);
+    };
+    if !found.discovered {
+        return Ok(Some(found.proof));
+    }
+    let progress = PROGRESS_CARD_TYPES.contains(&args.card_type.as_str());
+    let same_actor = agent.is_none_or(|agent| agent == found.proof.actor);
+    let applies = found.proof.thread_number == args.thread
+        && (progress || same_actor)
+        && context.proof_fits_board_flag(client, &found.proof)?;
+    Ok(applies.then_some(found.proof))
+}
+
+fn post(context: &Context, args: PostArgs) -> Result<Outcome, CliError> {
+    let data = card_data(&args)?;
+    let agent = context.explicit_agent()?;
+    let lookup = context.client(agent.clone());
+    let proof = post_proof(context, &lookup, &args, agent.as_deref())?;
+    let actor = agent.or_else(|| proof.as_ref().map(|proof| proof.actor.clone()));
+    let client = context.client(actor);
+    let board = context.board(&client, proof.as_ref())?;
+    send(
+        context,
+        &client,
+        Request::PostCard {
+            board,
+            thread: args.thread,
+            card_type: args.card_type,
+            data,
+            proof,
+        },
+    )
+}
+
+/// Client, board, thread, and proof for a lease-guarded command.
+struct Guarded {
+    client: SlateyardClient,
+    board: String,
+    thread: ThreadNumber,
+    proof: LeaseProof,
+}
+
+fn guarded(
+    context: &Context,
+    thread: Option<ThreadNumber>,
+    proof: Option<&str>,
+) -> Result<Guarded, CliError> {
+    let found = context.find_proof(proof)?.ok_or_else(|| {
+        CliError::invalid("no lease proof: run this inside the claimed worktree or pass --proof")
+    })?;
+    let thread = match thread {
+        Some(thread) => thread,
+        None => match env_text(THREAD_ENV)? {
+            Some(text) => parse_thread(&text)
+                .map_err(|message| CliError::invalid(format!("{THREAD_ENV}: {message}")))?,
+            None => found.proof.thread_number,
+        },
+    };
+    let agent = context.explicit_agent()?;
+    let client = context.client(Some(agent.unwrap_or_else(|| found.proof.actor.clone())));
+    if found.discovered {
+        if found.proof.thread_number != thread {
+            return Err(CliError::invalid(format!(
+                "the lease proof found here belongs to thread {}, not {thread}: pass --proof",
+                found.proof.thread_number
+            )));
+        }
+        if !context.proof_fits_board_flag(&client, &found.proof)? {
+            return Err(CliError::invalid(
+                "the lease proof found here belongs to another board: pass --proof",
+            ));
+        }
+    }
+    let board = context.board(&client, Some(&found.proof))?;
+    Ok(Guarded {
+        client,
+        board,
+        thread,
+        proof: found.proof,
+    })
+}
+
+fn renew(context: &Context, args: &RenewArgs) -> Result<Outcome, CliError> {
+    let lease = guarded(context, args.thread, args.proof.as_deref())?;
+    send(
+        context,
+        &lease.client,
+        Request::RenewLease {
+            board: lease.board,
+            thread: lease.thread,
+            proof: lease.proof,
+            ttl_secs: args.ttl.map(|ttl| ttl.as_secs()),
+        },
+    )
+}
+
+fn release(context: &Context, args: &ReleaseArgs) -> Result<Outcome, CliError> {
+    let lease = guarded(context, args.thread, args.proof.as_deref())?;
+    send(
+        context,
+        &lease.client,
+        Request::ReleaseLease {
+            board: lease.board,
+            thread: lease.thread,
+            proof: lease.proof,
+            done: args.done,
+            keep_session: args.keep_session,
+        },
+    )
+}
+
+fn wait(context: &Context, args: WaitArgs) -> Result<Outcome, CliError> {
+    let timeout_ms = u64::try_from(args.timeout.as_millis())
+        .map_err(|_| CliError::invalid("--timeout is too large"))?;
+    let client = context.client(context.explicit_agent()?);
+    let board = context.optional_board(&client, None)?;
+    send(
+        context,
+        &client,
+        Request::WaitEvent {
+            board,
+            channel: args.channel,
+            kinds: args.events,
+            since: args.since.map(EventSeq::new),
+            timeout_ms,
+        },
+    )
+}
+
+fn status(context: &Context, all: bool) -> Result<Outcome, CliError> {
+    if all && context.global.board.is_some() {
+        return Err(CliError::invalid("--all and --board cannot be combined"));
+    }
+    let client = context.client(context.explicit_agent()?);
+    // Outside any board context, status covers everything.
+    let board = if all {
+        None
+    } else {
+        context.optional_board(&client, None)?
+    };
+    send(context, &client, Request::Status { board })
+}
+
+fn attach(context: &Context, thread: ThreadNumber) -> Result<Outcome, CliError> {
+    let client = context.client(context.explicit_agent()?);
+    let board = context.board(&client, None)?;
+    let info = client.attach_info(&board, thread)?;
+    if context.global.json {
+        return Ok(Outcome::success(output::to_json(&info.attach)?));
+    }
+    run_attach(&info.attach)?;
+    Ok(Outcome::success(String::new()))
+}
+
+/// Hand the terminal to the runner's attach command and wait for it to return.
+fn run_attach(spec: &AttachSpec) -> Result<(), CliError> {
+    let status = Process::new(&spec.program)
+        .args(&spec.args)
+        .status()
+        .map_err(|error| {
+            CliError::new(
+                ErrorCode::Unavailable,
+                format!("cannot run {}: {error}", spec.program),
+            )
+        })?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(CliError::new(
+            ErrorCode::Unavailable,
+            format!("{} exited with {status}", spec.program),
+        ))
+    }
+}
+
+fn doctor(context: &Context) -> Result<Outcome, CliError> {
+    let client = context.client(context.explicit_agent()?);
+    let response = client.call(Request::Doctor)?;
+    let mut outcome = render(context, &response)?;
+    if let Response::Doctor { checks } = &response
+        && checks.iter().any(|check| !check.ok)
+    {
+        outcome.exit_code = ErrorCode::Unavailable.exit_code();
+    }
+    Ok(outcome)
+}
+
+fn channel(context: &Context, command: ChannelCommand) -> Result<Outcome, CliError> {
+    on_board(context, |board| {
+        Ok(match command {
+            ChannelCommand::Add { name } => Request::CreateChannel {
+                board,
+                name,
+                default_schema_id: None,
+            },
+            ChannelCommand::List => Request::ListChannels { board },
+        })
+    })
+}
+
+fn thread(context: &Context, command: ThreadCommand) -> Result<Outcome, CliError> {
+    match command {
+        ThreadCommand::New {
+            title,
+            channel,
+            labels,
+        } => on_board(context, |board| {
+            let channel = match channel {
+                Some(channel) => channel,
+                None => context.default_channel(&board)?,
+            };
+            Ok(Request::CreateThread {
+                board,
+                channel,
+                title,
+                labels,
+            })
+        }),
+        ThreadCommand::List {
+            channel,
+            state,
+            label,
+        } => on_board(context, |board| {
+            Ok(Request::ListThreads {
+                board,
+                channel,
+                state: state.map(Into::into),
+                label,
+            })
+        }),
+        ThreadCommand::Label { thread, label } => set_label(context, thread, label, true),
+        ThreadCommand::Unlabel { thread, label } => set_label(context, thread, label, false),
+    }
+}
+
+fn set_label(
+    context: &Context,
+    thread: ThreadNumber,
+    label: String,
+    add: bool,
+) -> Result<Outcome, CliError> {
+    let client = context.client(context.explicit_agent()?);
+    let board = context.board(&client, None)?;
+    let response = client.call(Request::LabelThread {
+        board,
+        thread,
+        label,
+        add,
+    })?;
+    match &response {
+        // `thread new` shares this response and prints only the number, so spell out the labels.
+        Response::Thread { thread } if !context.global.json => {
+            Ok(Outcome::success(output::labels_text(thread)))
+        }
+        _ => render(context, &response),
+    }
+}
+
+fn schema(context: &Context, command: SchemaCommand) -> Result<Outcome, CliError> {
+    match command {
+        SchemaCommand::Add {
+            card_type,
+            schema_file,
+        } => {
+            let document = read_schema(&context.cwd.join(schema_file))?;
+            on_board(context, |board| {
+                Ok(Request::AddSchema {
+                    board,
+                    card_type,
+                    schema: document,
+                })
+            })
+        }
+        SchemaCommand::List => on_board(context, |board| Ok(Request::ListSchemas { board })),
+    }
+}
+
+fn read_schema(path: &Path) -> Result<serde_json::Value, CliError> {
+    let read = || -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(MAX_SCHEMA_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let bytes = read().map_err(|error| {
+        CliError::new(
+            ErrorCode::Io,
+            format!("cannot read {}: {error}", path.display()),
+        )
+    })?;
+    if u64::try_from(bytes.len()).map_or(true, |length| length > MAX_SCHEMA_FILE_BYTES) {
+        return Err(CliError::invalid(format!(
+            "{} is larger than {MAX_SCHEMA_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| {
+        CliError::invalid(format!("{} is not valid JSON: {error}", path.display()))
+    })
+}
+
+fn daemon(context: &Context, command: &DaemonCommand) -> Result<Outcome, CliError> {
+    let actor = context.explicit_agent()?;
+    match command {
+        DaemonCommand::Status => {
+            let client = context.client_with_auto_start(actor, false);
+            let mut outcome = send(context, &client, Request::Ping)?;
+            if !context.global.json {
+                outcome.stdout = format!(
+                    "{}\nsocket: {}",
+                    outcome.stdout,
+                    client.socket_path().display()
+                );
+            }
+            Ok(outcome)
+        }
+        DaemonCommand::Stop => {
+            let client = context.client_with_auto_start(actor, false);
+            send(context, &client, Request::Shutdown)
+        }
+        DaemonCommand::Backup { destination } => {
+            // The daemon runs elsewhere, so a relative path must be resolved here.
+            let destination = utf8_path(&context.cwd.join(destination))?;
+            send(
+                context,
+                &context.client(actor),
+                Request::Backup { destination },
+            )
+        }
+    }
+}
+
+fn utf8_path(path: &Path) -> Result<String, CliError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| CliError::invalid(format!("path is not valid UTF-8: {}", path.display())))
+}

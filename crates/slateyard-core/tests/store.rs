@@ -1,0 +1,998 @@
+//! End-to-end behaviour of the public `BoardStore` API against real `SQLite` databases.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "test helpers outside #[test] functions should fail loudly, as clippy.toml allows in tests"
+)]
+
+mod support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+use slateyard_core::{
+    AddSchema, AttentionKind, BoardStore, ClaimThread, Claimed, CreateChannel, CreateThread,
+    EventQuery, InitBoard, LabelThread, PostCard, ReleaseLease, RenewLease, SystemClock,
+    ThreadFilter,
+};
+use slateyard_model::{
+    AttemptDisposition, EffectKind, EffectStatus, ErrorCode, EventSeq, LeaseProof, RunnerKind,
+    SessionHandle, SystemIdSource, ThreadNumber, ThreadState, WorktreeBinding,
+};
+use support::{SimClock, SimIds, ctx, ctx_req, memory_store};
+
+const BOARD: &str = "demo";
+const TTL_SECS: u64 = 300;
+const TTL_MS: u64 = 300_000;
+const TTL_NS: u64 = 300_000_000_000;
+
+fn n(value: u64) -> ThreadNumber {
+    ThreadNumber::new(value).unwrap()
+}
+
+fn setup() -> (Arc<SimClock>, BoardStore) {
+    let clock = SimClock::new();
+    let ids = SimIds::new();
+    let mut store = memory_store(&clock, &ids);
+    store
+        .init_board(
+            &ctx("human"),
+            &InitBoard {
+                name: BOARD.into(),
+                repo_root: Some("/repo".into()),
+                git_common_dir: Some("/repo/.git".into()),
+                default_channel: None,
+            },
+        )
+        .unwrap();
+    for title in ["first", "second", "third"] {
+        store
+            .create_thread(
+                &ctx("human"),
+                &CreateThread {
+                    board: BOARD.into(),
+                    channel: "general".into(),
+                    title: title.into(),
+                    labels: vec!["backend".into()],
+                },
+            )
+            .unwrap();
+    }
+    (clock, store)
+}
+
+fn claim_input(thread: u64, runner: RunnerKind) -> ClaimThread {
+    ClaimThread {
+        board: BOARD.into(),
+        thread: Some(n(thread)),
+        ttl_secs: Some(TTL_SECS),
+        worktree: true,
+        runner,
+        ..ClaimThread::default()
+    }
+}
+
+fn claim(store: &mut BoardStore, actor: &str, thread: u64) -> Claimed {
+    store
+        .claim_thread(&ctx(actor), &claim_input(thread, RunnerKind::Tmux))
+        .unwrap()
+}
+
+fn post(
+    store: &mut BoardStore,
+    actor: &str,
+    thread: u64,
+    card_type: &str,
+    proof: Option<&LeaseProof>,
+) -> Result<slateyard_core::CardPosted, slateyard_core::CoreError> {
+    let data = match card_type {
+        "status" => json!({"state": "working"}),
+        "result" => json!({"commit": "abc123", "tests_passed": 3}),
+        "handoff" => json!({"summary": "over to you"}),
+        _ => json!({"text": "hello"}),
+    };
+    store.post_card(
+        &ctx(actor),
+        &PostCard {
+            board: BOARD.into(),
+            thread: n(thread),
+            card_type: card_type.into(),
+            data,
+            proof: proof.cloned(),
+        },
+    )
+}
+
+fn renew(
+    store: &mut BoardStore,
+    proof: &LeaseProof,
+) -> Result<slateyard_core::Renewed, slateyard_core::CoreError> {
+    store.renew_lease(
+        &ctx(&proof.actor),
+        &RenewLease {
+            board: BOARD.into(),
+            thread: proof.thread_number,
+            proof: proof.clone(),
+            ttl_secs: None,
+        },
+    )
+}
+
+fn deadline_of(store: &BoardStore, thread: u64, attempt: &slateyard_model::AttemptId) -> u64 {
+    store
+        .get_thread(BOARD, n(thread))
+        .unwrap()
+        .attempts
+        .into_iter()
+        .find(|a| &a.attempt_id == attempt)
+        .unwrap()
+        .deadline_ns
+}
+
+fn events(store: &BoardStore, kind: &str) -> Vec<slateyard_model::BoardEvent> {
+    store
+        .list_events_since(&EventQuery {
+            kinds: vec![kind.into()],
+            limit: 1_000,
+            ..EventQuery::default()
+        })
+        .unwrap()
+}
+
+#[test]
+fn file_database_reopens_with_stable_identity_and_builtin_schemas() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.db");
+    let clock = SimClock::new();
+    let ids = SimIds::new();
+    let first = BoardStore::open(&path, clock.clone(), ids.clone()).unwrap();
+    let instance = first.instance_id().unwrap();
+    drop(first);
+    let mut store = BoardStore::open(&path, clock, ids).unwrap();
+    assert_eq!(store.instance_id().unwrap(), instance);
+    let created = store
+        .init_board(
+            &ctx("human"),
+            &InitBoard {
+                name: BOARD.into(),
+                repo_root: None,
+                git_common_dir: None,
+                default_channel: None,
+            },
+        )
+        .unwrap();
+    assert!(created.created);
+    let again = store
+        .init_board(
+            &ctx("human"),
+            &InitBoard {
+                name: BOARD.into(),
+                repo_root: None,
+                git_common_dir: None,
+                default_channel: None,
+            },
+        )
+        .unwrap();
+    assert!(!again.created);
+    assert_eq!(again.board, created.board);
+    let schemas = store.list_schemas(BOARD).unwrap();
+    let types: Vec<_> = schemas.iter().map(|s| s.card_type.as_str()).collect();
+    for builtin in slateyard_model::BUILTIN_CARD_TYPES {
+        assert!(types.contains(builtin), "{types:?}");
+    }
+    assert_eq!(store.list_boards().unwrap().len(), 1);
+    assert_eq!(store.get_board_by_name(BOARD).unwrap().name, BOARD);
+    assert_eq!(
+        store.get_board_by_name("nope").unwrap_err().code(),
+        ErrorCode::NotFound
+    );
+}
+
+#[test]
+fn system_clock_and_ids_drive_a_real_claim() {
+    let mut store =
+        BoardStore::open_in_memory(Arc::new(SystemClock::new()), Arc::new(SystemIdSource)).unwrap();
+    store
+        .init_board(
+            &ctx("human"),
+            &InitBoard {
+                name: BOARD.into(),
+                repo_root: None,
+                git_common_dir: None,
+                default_channel: None,
+            },
+        )
+        .unwrap();
+    store
+        .create_thread(
+            &ctx("human"),
+            &CreateThread {
+                board: BOARD.into(),
+                channel: "general".into(),
+                title: "t".into(),
+                labels: vec![],
+            },
+        )
+        .unwrap();
+    let claimed = store
+        .claim_thread(&ctx("claude-1"), &claim_input(1, RunnerKind::None))
+        .unwrap();
+    assert!(claimed.remaining_ms <= TTL_MS);
+    assert!(
+        claimed.effects.is_empty(),
+        "non-git board must not provision worktrees"
+    );
+    renew(&mut store, &claimed.proof).unwrap();
+}
+
+#[test]
+fn channels_labels_and_thread_listing() {
+    let (_clock, mut store) = setup();
+    store
+        .create_channel(
+            &ctx("human"),
+            &CreateChannel {
+                board: BOARD.into(),
+                name: "backend".into(),
+                default_schema_id: None,
+            },
+        )
+        .unwrap();
+    let dup = store
+        .create_channel(
+            &ctx("human"),
+            &CreateChannel {
+                board: BOARD.into(),
+                name: "backend".into(),
+                default_schema_id: None,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(dup.code(), ErrorCode::AlreadyExists);
+    assert_eq!(store.list_channels(BOARD).unwrap().len(), 2);
+    store
+        .create_thread(
+            &ctx("human"),
+            &CreateThread {
+                board: BOARD.into(),
+                channel: "backend".into(),
+                title: "api".into(),
+                labels: vec![],
+            },
+        )
+        .unwrap();
+    let thread = store
+        .label_thread(
+            &ctx("human"),
+            &LabelThread {
+                board: BOARD.into(),
+                thread: n(4),
+                label: "urgent".into(),
+                add: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(thread.labels, vec!["urgent".to_owned()]);
+    let listed = store
+        .list_threads(
+            BOARD,
+            &ThreadFilter {
+                channel: Some("backend".into()),
+                ..ThreadFilter::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(listed.threads.len(), 1);
+    assert_eq!(listed.cursor, store.cursor().unwrap());
+    let labeled = store
+        .list_threads(
+            BOARD,
+            &ThreadFilter {
+                label: Some("backend".into()),
+                ..ThreadFilter::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(labeled.threads.len(), 3);
+    let bad = store
+        .create_thread(
+            &ctx("human"),
+            &CreateThread {
+                board: BOARD.into(),
+                channel: "missing".into(),
+                title: "x".into(),
+                labels: vec![],
+            },
+        )
+        .unwrap_err();
+    assert_eq!(bad.code(), ErrorCode::NotFound);
+}
+
+#[test]
+fn custom_schemas_validate_and_reject_external_refs() {
+    let (_clock, mut store) = setup();
+    let schema = store
+        .add_schema(
+            &ctx("human"),
+            &AddSchema {
+                board: BOARD.into(),
+                card_type: "bench".into(),
+                schema: json!({"type": "object", "required": ["ms"], "properties": {"ms": {"type": "number"}}}),
+            },
+        )
+        .unwrap();
+    assert_eq!(schema.revision, 1);
+    let ok = store
+        .post_card(
+            &ctx("bot"),
+            &PostCard {
+                board: BOARD.into(),
+                thread: n(1),
+                card_type: "bench".into(),
+                data: json!({"ms": 3.5}),
+                proof: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(ok.card.schema_id, schema.id);
+    let err = store
+        .post_card(
+            &ctx("bot"),
+            &PostCard {
+                board: BOARD.into(),
+                thread: n(1),
+                card_type: "bench".into(),
+                data: json!({"ms": "slow"}),
+                proof: None,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::SchemaValidation);
+    assert!(
+        err.details().unwrap()["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("/ms")
+    );
+    let reserved = store
+        .add_schema(
+            &ctx("human"),
+            &AddSchema {
+                board: BOARD.into(),
+                card_type: "note".into(),
+                schema: json!({}),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(reserved.code(), ErrorCode::InvalidInput);
+    let external = store
+        .add_schema(
+            &ctx("human"),
+            &AddSchema {
+                board: BOARD.into(),
+                card_type: "ext".into(),
+                schema: json!({"$ref": "https://x.test/s.json"}),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(external.code(), ErrorCode::InvalidInput);
+    let unknown = post(&mut store, "bot", 1, "nope", None).unwrap_err();
+    assert_eq!(unknown.code(), ErrorCode::NotFound);
+}
+
+#[test]
+fn claim_conflicts_report_holder_details() {
+    let (_clock, mut store) = setup();
+    let claimed = claim(&mut store, "claude-1", 1);
+    assert_eq!(claimed.proof.epoch.get(), 1);
+    let kinds: Vec<_> = claimed.effects.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![EffectKind::WorktreeProvision, EffectKind::RunnerStart]
+    );
+    let err = store
+        .claim_thread(&ctx("codex-2"), &claim_input(1, RunnerKind::None))
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::LeaseHeld);
+    let details = err.details().unwrap();
+    assert_eq!(details["holder"], "claude-1");
+    assert_eq!(details["remaining_ms"], TTL_MS);
+    assert_eq!(details["expires_at_ms"], claimed.expires_at_ms);
+    let bad_ttl = store
+        .claim_thread(
+            &ctx("codex-2"),
+            &ClaimThread {
+                ttl_secs: Some(1),
+                ..claim_input(2, RunnerKind::None)
+            },
+        )
+        .unwrap_err();
+    assert_eq!(bad_ttl.code(), ErrorCode::InvalidInput);
+    assert!(slateyard_core::WriteContext::new("  ").is_err());
+    let next = store
+        .claim_thread(
+            &ctx("codex-2"),
+            &ClaimThread {
+                thread: None,
+                ..claim_input(1, RunnerKind::None)
+            },
+        )
+        .unwrap();
+    assert_eq!(next.thread, n(2), "claim --next skips the held thread");
+}
+
+#[test]
+fn progress_posts_need_live_proofs_and_renew_atomically() {
+    let (clock, mut store) = setup();
+    let claimed = claim(&mut store, "claude-1", 1);
+    let attempt = claimed.proof.attempt_id.clone();
+    let missing = post(&mut store, "claude-1", 1, "status", None).unwrap_err();
+    assert_eq!(missing.code(), ErrorCode::InvalidInput);
+
+    clock.advance(Duration::from_mins(1));
+    let before = deadline_of(&store, 1, &attempt);
+    let note = post(&mut store, "human", 1, "note", None).unwrap();
+    assert!(!note.renewed);
+    assert_eq!(
+        deadline_of(&store, 1, &attempt),
+        before,
+        "unguarded posts never renew"
+    );
+
+    let status = post(&mut store, "claude-1", 1, "status", Some(&claimed.proof)).unwrap();
+    assert!(status.renewed);
+    assert_eq!(status.remaining_ms, Some(TTL_MS));
+    assert_eq!(status.card.attempt_id.as_ref(), Some(&attempt));
+    assert_eq!(
+        deadline_of(&store, 1, &attempt),
+        clock.monotonic_ns().checked_add(TTL_NS).unwrap()
+    );
+
+    let wrong_actor = post(&mut store, "codex-2", 1, "status", Some(&claimed.proof)).unwrap_err();
+    assert_eq!(wrong_actor.code(), ErrorCode::LeaseStale);
+    let mut forged = claimed.proof.clone();
+    forged.token = "guess".into();
+    assert_eq!(
+        renew(&mut store, &forged).unwrap_err().code(),
+        ErrorCode::LeaseStale
+    );
+
+    let renewed_events = events(&store, "lease.renewed");
+    assert_eq!(renewed_events.len(), 1);
+    assert_eq!(renewed_events[0].payload["via"], "post_card");
+}
+
+#[test]
+fn exact_deadline_renew_loses_to_takeover_with_unified_cleanup() {
+    let (clock, mut store) = setup();
+    let claimed = claim(&mut store, "claude-1", 1);
+    clock.advance_ns(TTL_NS.checked_sub(1).unwrap());
+    renew(&mut store, &claimed.proof).unwrap();
+    clock.advance(Duration::from_secs(TTL_SECS));
+    let err = renew(&mut store, &claimed.proof).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::LeaseExpired);
+
+    let taken = claim(&mut store, "codex-2", 1);
+    assert_eq!(taken.proof.epoch.get(), 2);
+    let old = taken.took_over.as_ref().unwrap();
+    assert_eq!(old.attempt_id, claimed.proof.attempt_id);
+    assert_eq!(old.disposition, AttemptDisposition::Expired);
+    assert!(old.grant_revoked_at_ms.is_some());
+    assert!(
+        taken
+            .effects
+            .iter()
+            .any(|e| e.kind == EffectKind::RunnerStop && e.attempt_id == old.attempt_id)
+    );
+    let expired = events(&store, "lease.expired");
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].payload["cause"], "takeover");
+
+    let stale = post(&mut store, "claude-1", 1, "result", Some(&claimed.proof)).unwrap_err();
+    assert_eq!(stale.code(), ErrorCode::LeaseExpired);
+}
+
+#[test]
+fn sweep_uses_the_same_expiry_transition() {
+    let (clock, mut store) = setup();
+    let a = claim(&mut store, "claude-1", 1);
+    let b = store
+        .claim_thread(&ctx("codex-2"), &claim_input(2, RunnerKind::None))
+        .unwrap();
+    clock.advance(Duration::from_secs(TTL_SECS));
+    let report = store.sweep_expired().unwrap();
+    assert_eq!(report.expired.len(), 2);
+    assert_eq!(
+        report.effects.len(),
+        1,
+        "only the tmux attempt needs a runner stop"
+    );
+    assert_eq!(report.effects[0].attempt_id, a.proof.attempt_id);
+    let expired = events(&store, "lease.expired");
+    assert_eq!(expired.len(), 2);
+    assert!(expired.iter().all(|e| e.payload["cause"] == "sweep"));
+    assert_eq!(
+        renew(&mut store, &b.proof).unwrap_err().code(),
+        ErrorCode::LeaseExpired
+    );
+    assert!(store.sweep_expired().unwrap().expired.is_empty());
+}
+
+#[test]
+fn release_and_complete() {
+    let (_clock, mut store) = setup();
+    let a = claim(&mut store, "claude-1", 1);
+    let released = store
+        .release_lease(
+            &ctx("claude-1"),
+            &ReleaseLease {
+                board: BOARD.into(),
+                thread: n(1),
+                proof: a.proof.clone(),
+                done: false,
+                keep_session: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(released.state, ThreadState::Open);
+    assert!(
+        released.effects.is_empty(),
+        "keep_session skips the runner stop"
+    );
+    assert_eq!(
+        renew(&mut store, &a.proof).unwrap_err().code(),
+        ErrorCode::LeaseStale
+    );
+
+    let b = claim(&mut store, "codex-2", 1);
+    assert_eq!(b.proof.epoch.get(), 2);
+    let done = store
+        .release_lease(
+            &ctx("codex-2"),
+            &ReleaseLease {
+                board: BOARD.into(),
+                thread: n(1),
+                proof: b.proof,
+                done: true,
+                keep_session: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(done.state, ThreadState::Done);
+    assert_eq!(done.attempt.disposition, AttemptDisposition::Completed);
+    assert_eq!(done.effects[0].kind, EffectKind::RunnerStop);
+    let closed = store
+        .claim_thread(&ctx("x"), &claim_input(1, RunnerKind::None))
+        .unwrap_err();
+    assert_eq!(closed.code(), ErrorCode::InvalidInput);
+}
+
+#[test]
+fn resume_and_from_attempt() {
+    let (clock, mut store) = setup();
+    let a = claim(&mut store, "claude-1", 1);
+    clock.advance(Duration::from_mins(15));
+    let other = store
+        .claim_thread(
+            &ctx("codex-2"),
+            &ClaimThread {
+                resume: true,
+                ..claim_input(1, RunnerKind::None)
+            },
+        )
+        .unwrap_err();
+    assert_eq!(other.code(), ErrorCode::InvalidInput);
+    let resumed = store
+        .claim_thread(
+            &ctx("claude-1"),
+            &ClaimThread {
+                resume: true,
+                ..claim_input(1, RunnerKind::None)
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        resumed.prior_attempt.as_ref().unwrap().attempt_id,
+        a.proof.attempt_id
+    );
+    assert_eq!(
+        resumed
+            .effects
+            .iter()
+            .find(|e| e.kind == EffectKind::WorktreeProvision)
+            .unwrap()
+            .payload["from_attempt"],
+        json!(a.proof.attempt_id)
+    );
+    store
+        .release_lease(
+            &ctx("claude-1"),
+            &ReleaseLease {
+                board: BOARD.into(),
+                thread: n(1),
+                proof: resumed.proof,
+                done: false,
+                keep_session: false,
+            },
+        )
+        .unwrap();
+    let carried = store
+        .claim_thread(
+            &ctx("codex-2"),
+            &ClaimThread {
+                from_attempt: Some(a.proof.attempt_id.clone()),
+                ..claim_input(1, RunnerKind::None)
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        carried.prior_attempt.unwrap().attempt_id,
+        a.proof.attempt_id
+    );
+}
+
+#[test]
+fn duplicate_request_ids_return_receipts_and_never_renew_twice() {
+    let (clock, mut store) = setup();
+    let claim_ctx = ctx_req("claude-1", "claim-1");
+    let first = store
+        .claim_thread(&claim_ctx, &claim_input(1, RunnerKind::None))
+        .unwrap();
+    let retry = store
+        .claim_thread(&claim_ctx, &claim_input(1, RunnerKind::None))
+        .unwrap();
+    assert_eq!(first, retry);
+    let conflict = store
+        .claim_thread(&claim_ctx, &claim_input(2, RunnerKind::None))
+        .unwrap_err();
+    assert_eq!(conflict.code(), ErrorCode::RequestConflict);
+
+    clock.advance(Duration::from_secs(10));
+    let renew_ctx = ctx_req("claude-1", "renew-1");
+    let input = RenewLease {
+        board: BOARD.into(),
+        thread: n(1),
+        proof: first.proof.clone(),
+        ttl_secs: None,
+    };
+    let renewed = store.renew_lease(&renew_ctx, &input).unwrap();
+    let deadline = deadline_of(&store, 1, &first.proof.attempt_id);
+    clock.advance(Duration::from_secs(10));
+    assert_eq!(store.renew_lease(&renew_ctx, &input).unwrap(), renewed);
+    assert_eq!(deadline_of(&store, 1, &first.proof.attempt_id), deadline);
+
+    let post_ctx = ctx_req("claude-1", "post-1");
+    let card = PostCard {
+        board: BOARD.into(),
+        thread: n(1),
+        card_type: "status".into(),
+        data: json!({"state": "a"}),
+        proof: Some(first.proof.clone()),
+    };
+    let posted = store.post_card(&post_ctx, &card).unwrap();
+    let deadline = deadline_of(&store, 1, &first.proof.attempt_id);
+    clock.advance(Duration::from_mins(10));
+    assert_eq!(
+        store.post_card(&post_ctx, &card).unwrap(),
+        posted,
+        "receipt survives expiry"
+    );
+    assert_eq!(deadline_of(&store, 1, &first.proof.attempt_id), deadline);
+    assert_eq!(store.get_thread(BOARD, n(1)).unwrap().cards.len(), 1);
+    let changed = PostCard {
+        data: json!({"state": "b"}),
+        ..card
+    };
+    assert_eq!(
+        store.post_card(&post_ctx, &changed).unwrap_err().code(),
+        ErrorCode::RequestConflict
+    );
+}
+
+#[test]
+fn reboot_invalidates_but_same_boot_restart_preserves() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.db");
+    let clock = SimClock::new();
+    let ids = SimIds::new();
+    let mut store = BoardStore::open(&path, clock.clone(), ids.clone()).unwrap();
+    store
+        .init_board(
+            &ctx("human"),
+            &InitBoard {
+                name: BOARD.into(),
+                repo_root: None,
+                git_common_dir: None,
+                default_channel: None,
+            },
+        )
+        .unwrap();
+    store
+        .create_thread(
+            &ctx("human"),
+            &CreateThread {
+                board: BOARD.into(),
+                channel: "general".into(),
+                title: "t".into(),
+                labels: vec![],
+            },
+        )
+        .unwrap();
+    let a = claim(&mut store, "claude-1", 1);
+    drop(store);
+
+    let mut store = BoardStore::open(&path, clock.clone(), ids.clone()).unwrap();
+    let report = store.reconcile_on_startup().unwrap();
+    assert!(report.invalidated.is_empty());
+    renew(&mut store, &a.proof).unwrap();
+    drop(store);
+
+    clock.reboot(Duration::from_secs(30));
+    let mut store = BoardStore::open(&path, clock, ids).unwrap();
+    assert!(
+        store
+            .get_thread(BOARD, n(1))
+            .unwrap()
+            .thread
+            .active_lease
+            .is_none()
+    );
+    let report = store.reconcile_on_startup().unwrap();
+    assert_eq!(report.invalidated.len(), 1);
+    assert_eq!(
+        report.invalidated[0].disposition,
+        AttemptDisposition::Invalidated
+    );
+    assert_eq!(report.effects.len(), 1);
+    assert!(
+        report
+            .open_effects
+            .iter()
+            .any(|e| e.kind == EffectKind::RunnerStop)
+    );
+    assert_eq!(events(&store, "lease.invalidated").len(), 1);
+    assert_eq!(
+        renew(&mut store, &a.proof).unwrap_err().code(),
+        ErrorCode::LeaseStale
+    );
+    let resumed = store
+        .claim_thread(
+            &ctx("claude-1"),
+            &ClaimThread {
+                resume: true,
+                ..claim_input(1, RunnerKind::None)
+            },
+        )
+        .unwrap();
+    assert_eq!(resumed.proof.epoch.get(), 2);
+}
+
+#[test]
+fn backup_restore_rotates_identity_and_flags_intents() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = SimClock::new();
+    let ids = SimIds::new();
+    let (_c, mut store) = {
+        let mut store =
+            BoardStore::open(dir.path().join("live.db"), clock.clone(), ids.clone()).unwrap();
+        store
+            .init_board(
+                &ctx("human"),
+                &InitBoard {
+                    name: BOARD.into(),
+                    repo_root: Some("/r".into()),
+                    git_common_dir: Some("/r/.git".into()),
+                    default_channel: None,
+                },
+            )
+            .unwrap();
+        store
+            .create_thread(
+                &ctx("human"),
+                &CreateThread {
+                    board: BOARD.into(),
+                    channel: "general".into(),
+                    title: "t".into(),
+                    labels: vec![],
+                },
+            )
+            .unwrap();
+        (clock.clone(), store)
+    };
+    let a = claim(&mut store, "claude-1", 1);
+    let backup = dir.path().join("backup.db");
+    store.backup_to(&backup).unwrap();
+    assert_eq!(
+        store.backup_to(&backup).unwrap_err().code(),
+        ErrorCode::AlreadyExists
+    );
+    drop(store);
+
+    let mut restored = BoardStore::open(&backup, clock, ids).unwrap();
+    let before = restored.instance_id().unwrap();
+    let report = restored.rotate_instance_after_restore().unwrap();
+    assert_eq!(report.previous_instance_id, before);
+    assert_ne!(report.instance_id, before);
+    assert_eq!(report.invalidated.len(), 1);
+    assert_eq!(
+        report.unresolved.len(),
+        2,
+        "worktree provision + runner start"
+    );
+    assert!(
+        report
+            .unresolved
+            .iter()
+            .all(|e| e.status == EffectStatus::Unresolved)
+    );
+    assert_eq!(
+        renew(&mut restored, &a.proof).unwrap_err().code(),
+        ErrorCode::LeaseStale
+    );
+    let status = restored.status_snapshot(Some(BOARD)).unwrap();
+    assert!(status.active.is_empty());
+    assert_eq!(
+        status
+            .attention
+            .iter()
+            .filter(|i| i.kind == AttentionKind::UnresolvedEffect)
+            .count(),
+        2
+    );
+    let b = claim(&mut restored, "codex-2", 1);
+    assert_eq!(b.proof.epoch.get(), 2);
+    assert_eq!(b.proof.instance_id, report.instance_id);
+}
+
+#[test]
+fn status_snapshot_tracks_questions_and_active_leases() {
+    let (clock, mut store) = setup();
+    let a = claim(&mut store, "claude-1", 1);
+    post(&mut store, "claude-1", 1, "question", None).unwrap();
+    let status = store.status_snapshot(None).unwrap();
+    assert_eq!(status.active.len(), 1);
+    assert_eq!(
+        status.active[0]
+            .thread
+            .active_lease
+            .as_ref()
+            .unwrap()
+            .attempt_id,
+        a.proof.attempt_id
+    );
+    assert_eq!(status.attention.len(), 1);
+    assert_eq!(status.attention[0].kind, AttentionKind::Question);
+    assert_eq!(status.cursor, store.cursor().unwrap());
+    post(&mut store, "human", 1, "note", None).unwrap();
+    assert!(store.status_snapshot(None).unwrap().attention.is_empty());
+    clock.advance(Duration::from_secs(TTL_SECS));
+    assert!(store.status_snapshot(None).unwrap().active.is_empty());
+}
+
+#[test]
+fn event_queries_filter_and_page() {
+    let (_clock, mut store) = setup();
+    claim(&mut store, "claude-1", 1);
+    let all = store
+        .list_events_since(&EventQuery {
+            limit: 1_000,
+            ..EventQuery::default()
+        })
+        .unwrap();
+    assert!(all.windows(2).all(|w| w[0].seq < w[1].seq));
+    let opened = events(&store, "thread.opened");
+    assert_eq!(opened.len(), 3);
+    let since = store
+        .list_events_since(&EventQuery {
+            since: Some(opened[1].seq),
+            kinds: vec!["thread.opened".into()],
+            ..EventQuery::default()
+        })
+        .unwrap();
+    assert_eq!(since.len(), 1);
+    let page = store
+        .list_events_since(&EventQuery {
+            limit: 2,
+            ..EventQuery::default()
+        })
+        .unwrap();
+    assert_eq!(page.len(), 2);
+    let none = store
+        .list_events_since(&EventQuery {
+            channel: Some("other".into()),
+            ..EventQuery::default()
+        })
+        .unwrap();
+    assert!(none.is_empty());
+    let after_all = store
+        .list_events_since(&EventQuery {
+            since: Some(EventSeq::new(store.cursor().unwrap().get())),
+            ..EventQuery::default()
+        })
+        .unwrap();
+    assert!(after_all.is_empty());
+}
+
+#[test]
+fn bindings_and_effect_status_transitions() {
+    let (clock, mut store) = setup();
+    let a = claim(&mut store, "claude-1", 1);
+    let provision = a
+        .effects
+        .iter()
+        .find(|e| e.kind == EffectKind::WorktreeProvision)
+        .unwrap();
+    let daemon = ctx("slateyard");
+    store
+        .record_effect_status(&daemon, &provision.id, EffectStatus::Admitted, None)
+        .unwrap();
+    let worktree = WorktreeBinding {
+        path: "/wt/1".into(),
+        branch: "slateyard/1-x".into(),
+        base_commit: "abc".into(),
+        git_common_dir: "/repo/.git".into(),
+    };
+    let attempt = store
+        .attach_worktree(&daemon, &a.proof.attempt_id, &worktree)
+        .unwrap();
+    assert_eq!(attempt.worktree.as_ref(), Some(&worktree));
+    let done = store
+        .record_effect_status(
+            &daemon,
+            &provision.id,
+            EffectStatus::Succeeded,
+            Some(&json!({"path": "/wt/1"})),
+        )
+        .unwrap();
+    assert_eq!(done.payload["outcome"]["path"], "/wt/1");
+    let back = store
+        .record_effect_status(&daemon, &provision.id, EffectStatus::Pending, None)
+        .unwrap_err();
+    assert_eq!(back.code(), ErrorCode::InvalidInput);
+
+    let handle = SessionHandle {
+        kind: RunnerKind::Tmux,
+        attempt_id: a.proof.attempt_id.clone(),
+        session_id: "sy-1".into(),
+        pane_id: Some("%1".into()),
+    };
+    store
+        .attach_session(&daemon, &a.proof.attempt_id, &handle)
+        .unwrap();
+    let wrong = SessionHandle {
+        attempt_id: slateyard_model::AttemptId::new("other").unwrap(),
+        ..handle.clone()
+    };
+    assert_eq!(
+        store
+            .attach_session(&daemon, &a.proof.attempt_id, &wrong)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidInput
+    );
+
+    clock.advance(Duration::from_secs(TTL_SECS));
+    let report = store.sweep_expired().unwrap();
+    assert_eq!(report.effects[0].payload["session"]["session_id"], "sy-1");
+    // A late outcome is still recorded against the expired attempt.
+    let start = a
+        .effects
+        .iter()
+        .find(|e| e.kind == EffectKind::RunnerStart)
+        .unwrap();
+    store
+        .record_effect_status(&daemon, &start.id, EffectStatus::Succeeded, None)
+        .unwrap();
+    let open = store.list_open_effects(Some(BOARD)).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].kind, EffectKind::RunnerStop);
+    assert_eq!(
+        store
+            .list_attempt_effects(&a.proof.attempt_id)
+            .unwrap()
+            .len(),
+        3
+    );
+}

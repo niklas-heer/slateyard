@@ -1,0 +1,529 @@
+//! Human-readable and JSON rendering.
+
+use std::fmt::Write as _;
+
+use serde::Serialize;
+use slateyard_api::{ActiveThreadStatus, ApiError, AttentionItem, DoctorCheck, Response};
+use slateyard_model::{
+    Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, LeaseAttempt, LeaseProof,
+    SessionHandle, SessionState, Thread, ThreadNumber, WorktreeBinding,
+};
+
+use crate::duration::format_millis;
+use crate::error::CliError;
+
+/// Serialize a value as one line of JSON.
+pub fn to_json(value: &impl Serialize) -> Result<String, CliError> {
+    serde_json::to_string(value)
+        .map_err(|error| CliError::new(ErrorCode::Internal, format!("cannot encode JSON: {error}")))
+}
+
+/// `{"code": ..., "message": ..., "details": ...}`.
+pub fn error_json(error: &ApiError) -> String {
+    serde_json::json!({
+        "code": error.code,
+        "message": error.message,
+        "details": error.details,
+    })
+    .to_string()
+}
+
+/// Human-readable error with its stable code and any details.
+pub fn error_text(error: &ApiError) -> String {
+    let mut text = format!(
+        "error[{}]: {}",
+        code_name(error.code),
+        clean_block(&error.message, "  ")
+    );
+    if let Some(details) = &error.details {
+        // Writing into a `String` cannot fail.
+        let _ = write!(text, "\ndetails: {}", compact(details));
+    }
+    text
+}
+
+fn code_name(code: ErrorCode) -> String {
+    wire_name(&code)
+}
+
+/// The `snake_case` wire spelling of a unit enum variant.
+fn wire_name(value: &impl Serialize) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => "unknown".to_owned(),
+    }
+}
+
+/// Escape control characters so text written by agents cannot drive the terminal.
+fn clean(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if character.is_control() {
+                character.escape_default().to_string()
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Like [`clean`], but keep line breaks and indent continuation lines.
+fn clean_block(text: &str, indent: &str) -> String {
+    text.lines()
+        .map(clean)
+        .collect::<Vec<_>>()
+        .join(&format!("\n{indent}"))
+}
+
+fn compact(value: &serde_json::Value) -> String {
+    clean(&value.to_string())
+}
+
+fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut widths: Vec<usize> = headers
+        .iter()
+        .map(|header| header.chars().count())
+        .collect();
+    for row in rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let header: Vec<String> = headers.iter().map(|header| (*header).to_owned()).collect();
+    std::iter::once(&header)
+        .chain(rows)
+        .map(|row| {
+            let line: Vec<String> = row
+                .iter()
+                .zip(&widths)
+                .map(|(cell, &width)| format!("{cell:<width$}"))
+                .collect();
+            line.join("  ").trim_end().to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn table_or(empty: &str, headers: &[&str], rows: &[Vec<String>]) -> String {
+    if rows.is_empty() {
+        empty.to_owned()
+    } else {
+        table(headers, rows)
+    }
+}
+
+fn dash(value: Option<String>) -> String {
+    value.unwrap_or_else(|| "-".to_owned())
+}
+
+/// Human-readable rendering of a successful response.
+pub fn response_text(response: &Response) -> String {
+    match response {
+        Response::Pong {
+            instance_id,
+            cursor,
+        } => format!(
+            "daemon running (instance {}, event cursor {cursor})",
+            clean(instance_id.as_str())
+        ),
+        Response::Board {
+            board,
+            default_channel,
+        } => format!(
+            "board {} ready (default channel {})",
+            clean(&board.name),
+            clean(&default_channel.name)
+        ),
+        Response::Boards { boards } => boards_text(boards),
+        Response::Channel { channel } => format!("channel {} ready", clean(&channel.name)),
+        Response::Channels { channels } => channels_text(channels),
+        Response::Schema { schema } => format!(
+            "registered {} revision {} ({})",
+            clean(&schema.card_type),
+            schema.revision,
+            clean(schema.id.as_str())
+        ),
+        Response::Schemas { schemas } => schemas_text(schemas),
+        // Only the number, so `id=$(slateyard thread new ...)` works.
+        Response::Thread { thread } => thread.number.to_string(),
+        Response::Threads { threads, cursor } => {
+            format!("{}\ncursor: {cursor}", threads_text(threads))
+        }
+        Response::ThreadDetail {
+            thread,
+            cards,
+            attempts,
+            cursor,
+        } => format!("{}\ncursor: {cursor}", detail_text(thread, cards, attempts)),
+        Response::CardPosted {
+            card,
+            renewed,
+            remaining_ms,
+        } => posted_text(card, *renewed, *remaining_ms),
+        Response::Claimed {
+            thread,
+            actor,
+            proof,
+            remaining_ms,
+            worktree,
+            session,
+            ..
+        } => claimed_text(
+            *thread,
+            actor,
+            proof,
+            *remaining_ms,
+            worktree.as_ref(),
+            session.as_ref(),
+        ),
+        Response::Renewed {
+            thread,
+            remaining_ms,
+            ..
+        } => format!(
+            "renewed thread {thread}: {} remaining",
+            format_millis(*remaining_ms)
+        ),
+        Response::Released { thread, state } => {
+            format!("released thread {thread} (state: {})", state.as_str())
+        }
+        Response::Status {
+            cursor,
+            active,
+            attention,
+        } => format!("{}\ncursor: {cursor}", status_text(active, attention)),
+        Response::Attach { thread, attach } => format!(
+            "thread {thread}: {} {}",
+            clean(&attach.program),
+            clean(&attach.args.join(" "))
+        ),
+        Response::Event { event } => event_text(event),
+        Response::Doctor { checks } => doctor_text(checks),
+        Response::BackupComplete { destination } => {
+            format!("backup written to {}", clean(destination))
+        }
+        Response::ShuttingDown => "daemon shutting down".to_owned(),
+    }
+}
+
+/// Confirmation after adding or removing a label.
+pub fn labels_text(thread: &Thread) -> String {
+    let labels = if thread.labels.is_empty() {
+        "-".to_owned()
+    } else {
+        clean(&thread.labels.join(", "))
+    };
+    format!("thread {} labels: {labels}", thread.number)
+}
+
+fn boards_text(boards: &[Board]) -> String {
+    let rows: Vec<_> = boards
+        .iter()
+        .map(|board| {
+            vec![
+                clean(&board.name),
+                clean(board.id.as_str()),
+                dash(board.repo_root.as_deref().map(clean)),
+            ]
+        })
+        .collect();
+    table_or("no boards", &["NAME", "ID", "REPOSITORY"], &rows)
+}
+
+fn channels_text(channels: &[Channel]) -> String {
+    let rows: Vec<_> = channels
+        .iter()
+        .map(|channel| {
+            vec![
+                clean(&channel.name),
+                dash(
+                    channel
+                        .default_schema_id
+                        .as_ref()
+                        .map(|id| clean(id.as_str())),
+                ),
+            ]
+        })
+        .collect();
+    table_or("no channels", &["NAME", "DEFAULT SCHEMA"], &rows)
+}
+
+fn schemas_text(schemas: &[CardSchema]) -> String {
+    let rows: Vec<_> = schemas
+        .iter()
+        .map(|schema| {
+            let scope = if schema.board_id.is_some() {
+                "board"
+            } else {
+                "built-in"
+            };
+            vec![
+                clean(&schema.card_type),
+                schema.revision.to_string(),
+                scope.to_owned(),
+                clean(schema.id.as_str()),
+            ]
+        })
+        .collect();
+    table_or("no schemas", &["TYPE", "REVISION", "SCOPE", "ID"], &rows)
+}
+
+fn threads_text(threads: &[Thread]) -> String {
+    let rows: Vec<_> = threads
+        .iter()
+        .map(|thread| {
+            vec![
+                thread.number.to_string(),
+                thread.state.as_str().to_owned(),
+                clean(&thread.channel_name),
+                dash(
+                    thread
+                        .active_lease
+                        .as_ref()
+                        .map(|lease| clean(&lease.actor)),
+                ),
+                clean(&thread.title),
+                clean(&thread.labels.join(",")),
+            ]
+        })
+        .collect();
+    table_or(
+        "no threads",
+        &["#", "STATE", "CHANNEL", "ACTOR", "TITLE", "LABELS"],
+        &rows,
+    )
+}
+
+fn detail_text(thread: &Thread, cards: &[Card], attempts: &[LeaseAttempt]) -> String {
+    let mut lines = vec![
+        format!("#{} {}", thread.number, clean(&thread.title)),
+        format!(
+            "state: {}   channel: {}   labels: {}",
+            thread.state.as_str(),
+            clean(&thread.channel_name),
+            if thread.labels.is_empty() {
+                "-".to_owned()
+            } else {
+                clean(&thread.labels.join(", "))
+            }
+        ),
+    ];
+    match &thread.active_lease {
+        Some(lease) => {
+            lines.push(format!(
+                "lease: {} (epoch {}), {} remaining",
+                clean(&lease.actor),
+                lease.epoch,
+                format_millis(lease.remaining_ms)
+            ));
+            if let Some(worktree) = &lease.worktree {
+                lines.push(format!("worktree: {}", clean(&worktree.path)));
+                lines.push(format!("branch: {}", clean(&worktree.branch)));
+            }
+        }
+        None => lines.push("lease: none".to_owned()),
+    }
+    lines.push(format!("cards ({}):", cards.len()));
+    for card in cards {
+        lines.push(format!(
+            "  [{}] {}  {}",
+            clean(&card.card_type),
+            clean(&card.actor),
+            card_body(&card.data)
+        ));
+    }
+    lines.push(format!("attempts ({}):", attempts.len()));
+    for attempt in attempts {
+        lines.push(format!(
+            "  epoch {}  {}  {}  {}",
+            attempt.epoch,
+            clean(&attempt.actor),
+            attempt.disposition.as_str(),
+            clean(attempt.attempt_id.as_str())
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Show a lone `text` field as prose and everything else as JSON.
+fn card_body(data: &serde_json::Value) -> String {
+    data.as_object()
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.get("text"))
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| compact(data), |text| clean_block(text, "      "))
+}
+
+fn posted_text(card: &Card, renewed: bool, remaining_ms: Option<u64>) -> String {
+    let lease = match (renewed, remaining_ms) {
+        (true, Some(remaining)) => {
+            format!(" (lease renewed, {} remaining)", format_millis(remaining))
+        }
+        (true, None) => " (lease renewed)".to_owned(),
+        (false, _) => String::new(),
+    };
+    format!(
+        "posted {} card {} on thread {}{lease}",
+        clean(&card.card_type),
+        clean(card.id.as_str()),
+        card.thread_number
+    )
+}
+
+fn claimed_text(
+    thread: ThreadNumber,
+    actor: &str,
+    proof: &LeaseProof,
+    remaining_ms: u64,
+    worktree: Option<&WorktreeBinding>,
+    session: Option<&SessionHandle>,
+) -> String {
+    let mut lines = vec![
+        format!("claimed thread {thread} as {}", clean(actor)),
+        format!(
+            "attempt: {} (epoch {})",
+            clean(proof.attempt_id.as_str()),
+            proof.epoch
+        ),
+        format!("lease: {} remaining", format_millis(remaining_ms)),
+    ];
+    if let Some(session) = session {
+        lines.push(format!(
+            "session: {} {} (run `slateyard attach {thread}`)",
+            session.kind.as_str(),
+            clean(&session.session_id)
+        ));
+    }
+    if let Some(worktree) = worktree {
+        lines.push(format!("worktree: {}", clean(&worktree.path)));
+        lines.push(format!("branch: {}", clean(&worktree.branch)));
+        lines.push("proof: picked up automatically inside the worktree".to_owned());
+    } else {
+        // Without a worktree nothing stores the proof, so this is the caller's only copy.
+        let json = serde_json::to_string(proof).unwrap_or_default();
+        lines.push(format!("proof (keep it and pass it with --proof): {json}"));
+    }
+    lines.join("\n")
+}
+
+fn session_text(state: Option<&SessionState>) -> String {
+    match state {
+        None => "-".to_owned(),
+        Some(SessionState::Alive) => "alive".to_owned(),
+        Some(SessionState::Exited { code: Some(code) }) => format!("exited({code})"),
+        Some(SessionState::Exited { code: None }) => "exited".to_owned(),
+        Some(SessionState::Missing) => "missing".to_owned(),
+        Some(SessionState::Unknown { reason }) => format!("unknown: {}", clean(reason)),
+    }
+}
+
+fn status_text(active: &[ActiveThreadStatus], attention: &[AttentionItem]) -> String {
+    let rows: Vec<_> = active
+        .iter()
+        .map(|item| {
+            let lease = item.thread.active_lease.as_ref();
+            vec![
+                clean(&item.board),
+                item.thread.number.to_string(),
+                dash(lease.map(|lease| clean(&lease.actor))),
+                dash(lease.map(|lease| format_millis(lease.remaining_ms))),
+                session_text(item.session_state.as_ref()),
+                dash(
+                    lease
+                        .and_then(|lease| lease.worktree.as_ref())
+                        .map(|worktree| clean(&worktree.branch)),
+                ),
+                clean(&item.thread.title),
+            ]
+        })
+        .collect();
+    let mut text = table_or(
+        "no active leases",
+        &[
+            "BOARD",
+            "#",
+            "ACTOR",
+            "REMAINING",
+            "SESSION",
+            "BRANCH",
+            "TITLE",
+        ],
+        &rows,
+    );
+    if !attention.is_empty() {
+        let rows: Vec<_> = attention
+            .iter()
+            .map(|item| {
+                vec![
+                    clean(&item.board),
+                    item.thread.to_string(),
+                    clean(&item.kind),
+                    clean(&item.summary),
+                ]
+            })
+            .collect();
+        // Writing into a `String` cannot fail.
+        let _ = write!(
+            text,
+            "\n\nneeds attention:\n{}",
+            table(&["BOARD", "#", "KIND", "SUMMARY"], &rows)
+        );
+    }
+    text
+}
+
+fn event_text(event: &BoardEvent) -> String {
+    let mut text = format!(
+        "seq {}  {}  by {}",
+        event.seq,
+        clean(&event.kind),
+        clean(&event.actor)
+    );
+    if let Some(channel) = &event.channel_name {
+        let _ = write!(text, "  channel {}", clean(channel));
+    }
+    if let Some(thread) = event.thread_number {
+        let _ = write!(text, "  thread {thread}");
+    }
+    let _ = write!(text, "\npayload: {}", compact(&event.payload));
+    text
+}
+
+fn doctor_text(checks: &[DoctorCheck]) -> String {
+    let rows: Vec<_> = checks
+        .iter()
+        .map(|check| {
+            vec![
+                if check.ok { "ok" } else { "FAIL" }.to_owned(),
+                clean(&check.name),
+                clean(&check.detail),
+            ]
+        })
+        .collect();
+    table_or("no checks reported", &["RESULT", "CHECK", "DETAIL"], &rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_characters_are_escaped() {
+        assert_eq!(clean("a\u{1b}[31mb\n"), "a\\u{1b}[31mb\\n");
+        assert_eq!(clean_block("one\r\ntwo\u{7}", "  "), "one\n  two\\u{7}");
+    }
+
+    #[test]
+    fn tables_align_columns() {
+        let rows = vec![
+            vec!["1".to_owned(), "x".to_owned()],
+            vec!["100".to_owned(), String::new()],
+        ];
+        assert_eq!(table(&["#", "T"], &rows), "#    T\n1    x\n100");
+    }
+
+    #[test]
+    fn error_codes_use_wire_names() {
+        assert_eq!(code_name(ErrorCode::LeaseHeld), "lease_held");
+    }
+}

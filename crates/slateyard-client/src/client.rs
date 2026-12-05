@@ -1,0 +1,941 @@
+//! The Unix-socket client: framing, timeouts, daemon auto-start, and typed methods.
+
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use slateyard_api::{
+    ApiError, DoctorCheck, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope,
+};
+use slateyard_model::{
+    Board, BoardEvent, CardSchema, Channel, ErrorCode, LeaseProof, RequestId, SchemaId, Thread,
+    ThreadNumber,
+};
+use thiserror::Error;
+
+use crate::types::{
+    AttachInfo, BoardInit, CardPosted, ClaimParams, Claimed, InitBoardParams, Pong, PostCardParams,
+    Released, Renewed, StatusSnapshot, ThreadDetail, ThreadFilter, ThreadList, WaitParams,
+};
+
+/// Largest response line the client accepts, excluding the terminating newline.
+pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Claims provision worktrees and backups copy the database, so they may take longer.
+const SLOW_TIMEOUT: Duration = Duration::from_mins(5);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
+const STARTUP_POLL: Duration = Duration::from_millis(20);
+const READ_CHUNK: usize = 64 * 1024;
+const DAEMON_BINARY: &str = "slateyard-daemon";
+
+/// Errors returned by [`SlateyardClient`] and the discovery helpers.
+#[derive(Debug, Error)]
+pub enum ClientError {
+    /// The daemon rejected the request.
+    #[error("{}", .0.message)]
+    Api(ApiError),
+    /// The daemon socket could not be reached.
+    #[error("cannot reach the slateyard daemon at {}: {source}", path.display())]
+    Connect {
+        /// Socket path that was tried.
+        path: PathBuf,
+        /// Underlying connection error.
+        source: io::Error,
+    },
+    /// Starting the daemon failed.
+    #[error("cannot start the slateyard daemon: {0}")]
+    AutoStart(String),
+    /// Reading from or writing to the socket failed.
+    #[error("transport error talking to the slateyard daemon: {0}")]
+    Transport(#[source] io::Error),
+    /// No complete reply arrived in time. The daemon may still have applied the request.
+    #[error(
+        "the slateyard daemon did not reply within {0:?}; the request may still have been applied"
+    )]
+    ResponseTimeout(Duration),
+    /// The daemon speaks a different wire protocol.
+    #[error("the daemon speaks protocol version {found}, this client speaks {expected}")]
+    ProtocolVersion {
+        /// Version this client speaks.
+        expected: u32,
+        /// Version the daemon sent.
+        found: u64,
+    },
+    /// The reply exceeded [`MAX_RESPONSE_BYTES`].
+    #[error("the daemon response exceeds {0} bytes")]
+    ResponseTooLarge(usize),
+    /// The reply was truncated, malformed, or of the wrong kind.
+    #[error("invalid daemon response: {0}")]
+    InvalidResponse(String),
+    /// The request could not be serialized.
+    #[error("cannot encode the request: {0}")]
+    Encode(#[source] serde_json::Error),
+    /// A local file could not be read.
+    #[error("cannot read {}: {source}", path.display())]
+    ReadFile {
+        /// File that could not be read.
+        path: PathBuf,
+        /// Underlying I/O error.
+        source: io::Error,
+    },
+    /// `.slateyard.toml` is not valid.
+    #[error("invalid repository config {}: {message}", path.display())]
+    InvalidConfig {
+        /// Configuration file path.
+        path: PathBuf,
+        /// Parser message.
+        message: String,
+    },
+    /// A lease proof is not valid.
+    #[error("invalid lease proof {origin}: {message}")]
+    InvalidProof {
+        /// File path or description of where the proof came from.
+        origin: String,
+        /// What was wrong, without echoing the proof.
+        message: String,
+    },
+}
+
+impl ClientError {
+    /// Stable error code, which also determines the CLI exit code.
+    #[must_use]
+    pub const fn code(&self) -> ErrorCode {
+        match self {
+            Self::Api(error) => error.code,
+            Self::Connect { .. }
+            | Self::AutoStart(_)
+            | Self::ResponseTimeout(_)
+            | Self::ProtocolVersion { .. } => ErrorCode::Unavailable,
+            Self::Transport(_) | Self::ReadFile { .. } => ErrorCode::Io,
+            Self::ResponseTooLarge(_) | Self::InvalidResponse(_) | Self::Encode(_) => {
+                ErrorCode::Internal
+            }
+            Self::InvalidConfig { .. } | Self::InvalidProof { .. } => ErrorCode::InvalidInput,
+        }
+    }
+
+    /// The structured error sent by the daemon, if this is one.
+    #[must_use]
+    pub const fn api_error(&self) -> Option<&ApiError> {
+        match self {
+            Self::Api(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// Convert into the wire error shape, preserving daemon-supplied details.
+    #[must_use]
+    pub fn to_api_error(&self) -> ApiError {
+        self.api_error().map_or_else(
+            || ApiError::new(self.code(), self.to_string()),
+            Clone::clone,
+        )
+    }
+}
+
+/// Blocking client for the local Slateyard daemon. Each request uses its own connection.
+#[derive(Debug, Clone)]
+pub struct SlateyardClient {
+    socket_path: PathBuf,
+    auto_start: bool,
+    timeout: Option<Duration>,
+    actor: Option<String>,
+    request_id: Option<RequestId>,
+    daemon_program: Option<PathBuf>,
+}
+
+impl SlateyardClient {
+    /// Create a client that never starts the daemon.
+    #[must_use]
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self::with_auto_start(socket_path, false)
+    }
+
+    /// Create a client that optionally starts the daemon when nothing is listening.
+    #[must_use]
+    pub fn with_auto_start(socket_path: impl Into<PathBuf>, auto_start: bool) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            auto_start,
+            timeout: None,
+            actor: None,
+            request_id: None,
+            daemon_program: None,
+        }
+    }
+
+    /// Override how long to wait for a reply. For [`Self::wait_event`] this is the grace period
+    /// added on top of the requested wait.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Set the actor label sent with every request.
+    #[must_use]
+    pub fn with_actor(mut self, actor: Option<String>) -> Self {
+        self.actor = actor;
+        self
+    }
+
+    /// Set the idempotency key sent with mutating requests. Reads never carry it, so lookups made
+    /// before a mutation cannot consume the key.
+    #[must_use]
+    pub fn with_request_id(mut self, request_id: Option<RequestId>) -> Self {
+        self.request_id = request_id;
+        self
+    }
+
+    /// Override the daemon executable used by auto-start.
+    #[must_use]
+    pub fn with_daemon_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.daemon_program = Some(program.into());
+        self
+    }
+
+    /// Socket path this client connects to.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Send one request and return the matching response variant.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Api`] when the daemon rejects the request, and other variants for
+    /// connection, framing, or protocol failures.
+    pub fn call(&self, request: Request) -> Result<Response, ClientError> {
+        self.send(request, self.actor.clone())
+    }
+
+    fn send(&self, request: Request, actor: Option<String>) -> Result<Response, ClientError> {
+        let expected = expected_kind(&request);
+        let limit = self.reply_limit(&request);
+        let request_id = if is_mutation(&request) {
+            self.request_id.clone()
+        } else {
+            None
+        };
+        let envelope = RequestEnvelope::new(request, actor, request_id);
+        let mut line = serde_json::to_vec(&envelope).map_err(ClientError::Encode)?;
+        line.push(b'\n');
+
+        let mut stream = self.connect()?;
+        let deadline = Instant::now().checked_add(limit);
+        stream
+            .set_write_timeout(Some(limit.max(Duration::from_millis(1))))
+            .map_err(ClientError::Transport)?;
+        stream
+            .write_all(&line)
+            .map_err(|error| transport_error(error, limit))?;
+        let frame = read_frame(&mut stream, deadline, limit)?;
+        let response = decode(&frame)?;
+        let found = response_kind(&response);
+        if found == expected {
+            Ok(response)
+        } else {
+            Err(unexpected(expected, &response))
+        }
+    }
+
+    fn reply_limit(&self, request: &Request) -> Duration {
+        match request {
+            Request::WaitEvent { timeout_ms, .. } => Duration::from_millis(*timeout_ms)
+                .saturating_add(self.timeout.unwrap_or(DEFAULT_TIMEOUT)),
+            Request::ClaimThread { .. } | Request::Backup { .. } => {
+                self.timeout.unwrap_or(SLOW_TIMEOUT)
+            }
+            _ => self.timeout.unwrap_or(DEFAULT_TIMEOUT),
+        }
+    }
+
+    fn connect(&self) -> Result<UnixStream, ClientError> {
+        match UnixStream::connect(&self.socket_path) {
+            Ok(stream) => Ok(stream),
+            Err(error)
+                if self.auto_start
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+            {
+                self.start_daemon()
+            }
+            Err(source) => Err(ClientError::Connect {
+                path: self.socket_path.clone(),
+                source,
+            }),
+        }
+    }
+
+    /// Spawn the daemon in its own process group and wait until the socket accepts connections.
+    fn start_daemon(&self) -> Result<UnixStream, ClientError> {
+        let socket = std::path::absolute(&self.socket_path)
+            .map_err(|error| ClientError::AutoStart(format!("invalid socket path: {error}")))?;
+        let program = self.daemon_program.clone().unwrap_or_else(locate_daemon);
+        let mut child = Command::new(&program)
+            .arg("--socket")
+            .arg(&socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .current_dir("/")
+            .process_group(0)
+            .spawn()
+            .map_err(|error| {
+                ClientError::AutoStart(format!("cannot run {}: {error}", program.display()))
+            })?;
+
+        let deadline = Instant::now().checked_add(STARTUP_TIMEOUT);
+        // An early exit is not fatal by itself: another client may have won the start race.
+        let mut exit = None;
+        loop {
+            let last_error = match UnixStream::connect(&socket) {
+                Ok(stream) => {
+                    reap(child);
+                    return Ok(stream);
+                }
+                Err(error) => error,
+            };
+            if exit.is_none() {
+                exit = child.try_wait().ok().flatten();
+            }
+            if deadline.is_none_or(|deadline| Instant::now() >= deadline) {
+                let state = exit.map_or_else(
+                    || "is still running".to_owned(),
+                    |status| format!("exited with {status}"),
+                );
+                reap(child);
+                return Err(ClientError::AutoStart(format!(
+                    "{} {state} but {} did not accept connections within {STARTUP_TIMEOUT:?} \
+                     ({last_error}); run `{DAEMON_BINARY} --socket {}` to see why",
+                    program.display(),
+                    socket.display(),
+                    socket.display()
+                )));
+            }
+            thread::sleep(STARTUP_POLL);
+        }
+    }
+
+    /// Check daemon health and instance identity.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn ping(&self) -> Result<Pong, ClientError> {
+        match self.call(Request::Ping)? {
+            Response::Pong {
+                instance_id,
+                cursor,
+            } => Ok(Pong {
+                instance_id,
+                cursor,
+            }),
+            other => Err(unexpected("pong", &other)),
+        }
+    }
+
+    /// Create or ensure a board exists.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn init_board(&self, params: InitBoardParams) -> Result<BoardInit, ClientError> {
+        let request = Request::InitBoard {
+            name: params.name,
+            repo_root: params.repo_root,
+            git_common_dir: params.git_common_dir,
+            default_channel: params.default_channel,
+        };
+        match self.call(request)? {
+            Response::Board {
+                board,
+                default_channel,
+            } => Ok(BoardInit {
+                board,
+                default_channel,
+            }),
+            other => Err(unexpected("board", &other)),
+        }
+    }
+
+    /// List all boards.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn list_boards(&self) -> Result<Vec<Board>, ClientError> {
+        match self.call(Request::ListBoards)? {
+            Response::Boards { boards } => Ok(boards),
+            other => Err(unexpected("boards", &other)),
+        }
+    }
+
+    /// Add a channel to a board.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn create_channel(
+        &self,
+        board: &str,
+        name: &str,
+        default_schema_id: Option<SchemaId>,
+    ) -> Result<Channel, ClientError> {
+        let request = Request::CreateChannel {
+            board: board.to_owned(),
+            name: name.to_owned(),
+            default_schema_id,
+        };
+        match self.call(request)? {
+            Response::Channel { channel } => Ok(channel),
+            other => Err(unexpected("channel", &other)),
+        }
+    }
+
+    /// List the channels of a board.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn list_channels(&self, board: &str) -> Result<Vec<Channel>, ClientError> {
+        let request = Request::ListChannels {
+            board: board.to_owned(),
+        };
+        match self.call(request)? {
+            Response::Channels { channels } => Ok(channels),
+            other => Err(unexpected("channels", &other)),
+        }
+    }
+
+    /// Register a custom JSON Schema revision for a card type.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn add_schema(
+        &self,
+        board: &str,
+        card_type: &str,
+        schema: serde_json::Value,
+    ) -> Result<CardSchema, ClientError> {
+        let request = Request::AddSchema {
+            board: board.to_owned(),
+            card_type: card_type.to_owned(),
+            schema,
+        };
+        match self.call(request)? {
+            Response::Schema { schema } => Ok(schema),
+            other => Err(unexpected("schema", &other)),
+        }
+    }
+
+    /// List built-in and board schemas.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn list_schemas(&self, board: &str) -> Result<Vec<CardSchema>, ClientError> {
+        let request = Request::ListSchemas {
+            board: board.to_owned(),
+        };
+        match self.call(request)? {
+            Response::Schemas { schemas } => Ok(schemas),
+            other => Err(unexpected("schemas", &other)),
+        }
+    }
+
+    /// Open a new thread.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn create_thread(
+        &self,
+        board: &str,
+        channel: &str,
+        title: &str,
+        labels: Vec<String>,
+    ) -> Result<Thread, ClientError> {
+        let request = Request::CreateThread {
+            board: board.to_owned(),
+            channel: channel.to_owned(),
+            title: title.to_owned(),
+            labels,
+        };
+        match self.call(request)? {
+            Response::Thread { thread } => Ok(thread),
+            other => Err(unexpected("thread", &other)),
+        }
+    }
+
+    /// List threads with optional filters.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn list_threads(
+        &self,
+        board: &str,
+        filter: ThreadFilter,
+    ) -> Result<ThreadList, ClientError> {
+        let request = Request::ListThreads {
+            board: board.to_owned(),
+            channel: filter.channel,
+            state: filter.state,
+            label: filter.label,
+        };
+        match self.call(request)? {
+            Response::Threads { threads, cursor } => Ok(ThreadList { threads, cursor }),
+            other => Err(unexpected("threads", &other)),
+        }
+    }
+
+    /// Fetch a thread with its cards and attempts.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn get_thread(
+        &self,
+        board: &str,
+        thread: ThreadNumber,
+    ) -> Result<ThreadDetail, ClientError> {
+        let request = Request::GetThread {
+            board: board.to_owned(),
+            thread,
+        };
+        match self.call(request)? {
+            Response::ThreadDetail {
+                thread,
+                cards,
+                attempts,
+                cursor,
+            } => Ok(ThreadDetail {
+                thread,
+                cards,
+                attempts,
+                cursor,
+            }),
+            other => Err(unexpected("thread_detail", &other)),
+        }
+    }
+
+    /// Post a typed card.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn post_card(&self, params: PostCardParams) -> Result<CardPosted, ClientError> {
+        let request = Request::PostCard {
+            board: params.board,
+            thread: params.thread,
+            card_type: params.card_type,
+            data: params.data,
+            proof: params.proof,
+        };
+        match self.call(request)? {
+            Response::CardPosted {
+                card,
+                renewed,
+                remaining_ms,
+            } => Ok(CardPosted {
+                card,
+                renewed,
+                remaining_ms,
+            }),
+            other => Err(unexpected("card_posted", &other)),
+        }
+    }
+
+    /// Add (`add == true`) or remove a label.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn label_thread(
+        &self,
+        board: &str,
+        thread: ThreadNumber,
+        label: &str,
+        add: bool,
+    ) -> Result<Thread, ClientError> {
+        let request = Request::LabelThread {
+            board: board.to_owned(),
+            thread,
+            label: label.to_owned(),
+            add,
+        };
+        match self.call(request)? {
+            Response::Thread { thread } => Ok(thread),
+            other => Err(unexpected("thread", &other)),
+        }
+    }
+
+    /// Claim a thread. The actor in `params` is also used as the envelope actor.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn claim_thread(&self, params: ClaimParams) -> Result<Claimed, ClientError> {
+        let actor = params.actor.clone();
+        let request = Request::ClaimThread {
+            board: params.board,
+            thread: params.thread,
+            channel: params.channel,
+            label: params.label,
+            actor: params.actor,
+            ttl_secs: params.ttl_secs,
+            worktree: params.worktree,
+            runner: params.runner,
+            command: params.command,
+            base_commit: params.base_commit,
+            from_attempt: params.from_attempt,
+            resume: params.resume,
+        };
+        match self.send(request, Some(actor))? {
+            Response::Claimed {
+                thread,
+                actor,
+                proof,
+                remaining_ms,
+                expires_at_ms,
+                worktree,
+                session,
+            } => Ok(Claimed {
+                thread,
+                actor,
+                proof,
+                remaining_ms,
+                expires_at_ms,
+                worktree,
+                session,
+            }),
+            other => Err(unexpected("claimed", &other)),
+        }
+    }
+
+    /// Renew an active lease.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn renew_lease(
+        &self,
+        board: &str,
+        thread: ThreadNumber,
+        proof: LeaseProof,
+        ttl_secs: Option<u64>,
+    ) -> Result<Renewed, ClientError> {
+        let request = Request::RenewLease {
+            board: board.to_owned(),
+            thread,
+            proof,
+            ttl_secs,
+        };
+        match self.call(request)? {
+            Response::Renewed {
+                thread,
+                remaining_ms,
+                expires_at_ms,
+            } => Ok(Renewed {
+                thread,
+                remaining_ms,
+                expires_at_ms,
+            }),
+            other => Err(unexpected("renewed", &other)),
+        }
+    }
+
+    /// Release a lease, optionally completing the thread.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn release_lease(
+        &self,
+        board: &str,
+        thread: ThreadNumber,
+        proof: LeaseProof,
+        done: bool,
+        keep_session: bool,
+    ) -> Result<Released, ClientError> {
+        let request = Request::ReleaseLease {
+            board: board.to_owned(),
+            thread,
+            proof,
+            done,
+            keep_session,
+        };
+        match self.call(request)? {
+            Response::Released { thread, state } => Ok(Released { thread, state }),
+            other => Err(unexpected("released", &other)),
+        }
+    }
+
+    /// Active leases and attention items for one board, or all boards with `None`.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn status(&self, board: Option<&str>) -> Result<StatusSnapshot, ClientError> {
+        let request = Request::Status {
+            board: board.map(str::to_owned),
+        };
+        match self.call(request)? {
+            Response::Status {
+                cursor,
+                active,
+                attention,
+            } => Ok(StatusSnapshot {
+                cursor,
+                active,
+                attention,
+            }),
+            other => Err(unexpected("status", &other)),
+        }
+    }
+
+    /// Command needed to attach to a thread's runner session.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn attach_info(
+        &self,
+        board: &str,
+        thread: ThreadNumber,
+    ) -> Result<AttachInfo, ClientError> {
+        let request = Request::AttachInfo {
+            board: board.to_owned(),
+            thread,
+        };
+        match self.call(request)? {
+            Response::Attach { thread, attach } => Ok(AttachInfo { thread, attach }),
+            other => Err(unexpected("attach", &other)),
+        }
+    }
+
+    /// Block until a matching event arrives or the wait times out.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Api`] with [`ErrorCode::Timeout`] when nothing matched in time.
+    /// See also [`Self::call`].
+    pub fn wait_event(&self, params: WaitParams) -> Result<BoardEvent, ClientError> {
+        let request = Request::WaitEvent {
+            board: params.board,
+            channel: params.channel,
+            kinds: params.kinds,
+            since: params.since,
+            timeout_ms: params.timeout_ms,
+        };
+        match self.call(request)? {
+            Response::Event { event } => Ok(event),
+            other => Err(unexpected("event", &other)),
+        }
+    }
+
+    /// Run daemon health checks.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn doctor(&self) -> Result<Vec<DoctorCheck>, ClientError> {
+        match self.call(Request::Doctor)? {
+            Response::Doctor { checks } => Ok(checks),
+            other => Err(unexpected("doctor", &other)),
+        }
+    }
+
+    /// Write a database backup. `destination` is interpreted by the daemon, so pass an absolute
+    /// path.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn backup(&self, destination: &str) -> Result<String, ClientError> {
+        let request = Request::Backup {
+            destination: destination.to_owned(),
+        };
+        match self.call(request)? {
+            Response::BackupComplete { destination } => Ok(destination),
+            other => Err(unexpected("backup_complete", &other)),
+        }
+    }
+
+    /// Ask the daemon to shut down.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn shutdown(&self) -> Result<(), ClientError> {
+        match self.call(Request::Shutdown)? {
+            Response::ShuttingDown => Ok(()),
+            other => Err(unexpected("shutting_down", &other)),
+        }
+    }
+}
+
+/// Prefer the daemon installed next to the current executable, then fall back to `PATH`.
+fn locate_daemon() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(DAEMON_BINARY)))
+        .filter(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from(DAEMON_BINARY))
+}
+
+/// Collect the child's exit status in the background so long-lived clients leave no zombie.
+fn reap(mut child: Child) {
+    thread::spawn(move || {
+        // Nothing useful can be done if waiting on a detached daemon fails.
+        let _ = child.wait();
+    });
+}
+
+fn transport_error(error: io::Error, limit: Duration) -> ClientError {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ) {
+        ClientError::ResponseTimeout(limit)
+    } else {
+        ClientError::Transport(error)
+    }
+}
+
+/// Read one newline-terminated frame, bounded in size and by an overall deadline.
+fn read_frame(
+    stream: &mut UnixStream,
+    deadline: Option<Instant>,
+    limit: Duration,
+) -> Result<Vec<u8>, ClientError> {
+    let mut frame = Vec::new();
+    let mut chunk = vec![0_u8; READ_CHUNK];
+    loop {
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ClientError::ResponseTimeout(limit));
+            }
+            match stream.set_read_timeout(Some(remaining)) {
+                Ok(()) => {}
+                // Some platforms reject socket options once the peer has closed; the read below
+                // then returns immediately.
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+                Err(error) => return Err(ClientError::Transport(error)),
+            }
+        }
+        let count = match stream.read(&mut chunk) {
+            Ok(0) => {
+                return Err(ClientError::InvalidResponse(
+                    "the connection closed before a complete response line".to_owned(),
+                ));
+            }
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(transport_error(error, limit)),
+        };
+        let received = chunk.get(..count).unwrap_or(&chunk);
+        let newline = received.iter().position(|byte| *byte == b'\n');
+        let part = newline
+            .and_then(|end| received.get(..end))
+            .unwrap_or(received);
+        if frame.len().saturating_add(part.len()) > MAX_RESPONSE_BYTES {
+            return Err(ClientError::ResponseTooLarge(MAX_RESPONSE_BYTES));
+        }
+        frame.extend_from_slice(part);
+        if newline.is_some() {
+            return Ok(frame);
+        }
+    }
+}
+
+/// Check the protocol version before interpreting the rest, so a newer daemon produces a version
+/// error instead of a confusing parse error.
+fn decode(frame: &[u8]) -> Result<Response, ClientError> {
+    let invalid = |error: serde_json::Error| ClientError::InvalidResponse(error.to_string());
+    let value: serde_json::Value = serde_json::from_slice(frame).map_err(invalid)?;
+    let found = value
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| ClientError::InvalidResponse("missing protocol version".to_owned()))?;
+    if found != u64::from(PROTOCOL_VERSION) {
+        return Err(ClientError::ProtocolVersion {
+            expected: PROTOCOL_VERSION,
+            found,
+        });
+    }
+    let envelope: ResponseEnvelope = serde_json::from_value(value).map_err(invalid)?;
+    envelope.result.map_err(ClientError::Api)
+}
+
+fn unexpected(expected: &str, response: &Response) -> ClientError {
+    ClientError::InvalidResponse(format!(
+        "expected a `{expected}` response, got `{}`",
+        response_kind(response)
+    ))
+}
+
+const fn is_mutation(request: &Request) -> bool {
+    match request {
+        Request::InitBoard { .. }
+        | Request::CreateChannel { .. }
+        | Request::AddSchema { .. }
+        | Request::CreateThread { .. }
+        | Request::PostCard { .. }
+        | Request::LabelThread { .. }
+        | Request::ClaimThread { .. }
+        | Request::RenewLease { .. }
+        | Request::ReleaseLease { .. }
+        | Request::Backup { .. }
+        | Request::Shutdown => true,
+        Request::Ping
+        | Request::ListBoards
+        | Request::ListChannels { .. }
+        | Request::ListSchemas { .. }
+        | Request::ListThreads { .. }
+        | Request::GetThread { .. }
+        | Request::Status { .. }
+        | Request::AttachInfo { .. }
+        | Request::WaitEvent { .. }
+        | Request::Doctor => false,
+    }
+}
+
+const fn expected_kind(request: &Request) -> &'static str {
+    match request {
+        Request::Ping => "pong",
+        Request::InitBoard { .. } => "board",
+        Request::ListBoards => "boards",
+        Request::CreateChannel { .. } => "channel",
+        Request::ListChannels { .. } => "channels",
+        Request::AddSchema { .. } => "schema",
+        Request::ListSchemas { .. } => "schemas",
+        Request::CreateThread { .. } | Request::LabelThread { .. } => "thread",
+        Request::ListThreads { .. } => "threads",
+        Request::GetThread { .. } => "thread_detail",
+        Request::PostCard { .. } => "card_posted",
+        Request::ClaimThread { .. } => "claimed",
+        Request::RenewLease { .. } => "renewed",
+        Request::ReleaseLease { .. } => "released",
+        Request::Status { .. } => "status",
+        Request::AttachInfo { .. } => "attach",
+        Request::WaitEvent { .. } => "event",
+        Request::Doctor => "doctor",
+        Request::Backup { .. } => "backup_complete",
+        Request::Shutdown => "shutting_down",
+    }
+}
+
+const fn response_kind(response: &Response) -> &'static str {
+    match response {
+        Response::Pong { .. } => "pong",
+        Response::Board { .. } => "board",
+        Response::Boards { .. } => "boards",
+        Response::Channel { .. } => "channel",
+        Response::Channels { .. } => "channels",
+        Response::Schema { .. } => "schema",
+        Response::Schemas { .. } => "schemas",
+        Response::Thread { .. } => "thread",
+        Response::Threads { .. } => "threads",
+        Response::ThreadDetail { .. } => "thread_detail",
+        Response::CardPosted { .. } => "card_posted",
+        Response::Claimed { .. } => "claimed",
+        Response::Renewed { .. } => "renewed",
+        Response::Released { .. } => "released",
+        Response::Status { .. } => "status",
+        Response::Attach { .. } => "attach",
+        Response::Event { .. } => "event",
+        Response::Doctor { .. } => "doctor",
+        Response::BackupComplete { .. } => "backup_complete",
+        Response::ShuttingDown => "shutting_down",
+    }
+}
