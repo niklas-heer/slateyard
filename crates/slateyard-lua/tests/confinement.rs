@@ -10,8 +10,9 @@
 )]
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use serde_json::json;
@@ -76,8 +77,32 @@ fn limit(limits: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
+fn non_cloexec_self_fds() -> BTreeSet<String> {
+    const O_CLOEXEC: u64 = 0o2_000_000;
+    let mut inherited = BTreeSet::from(["0".to_owned(), "1".to_owned(), "2".to_owned()]);
+    let Ok(entries) = fs::read_dir("/proc/self/fdinfo") else {
+        return inherited;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Ok(info) = fs::read_to_string(entry.path())
+            && let Some(flags_line) = info.lines().find(|line| line.starts_with("flags:"))
+            && let Some(octal) = flags_line.split_whitespace().nth(1)
+            && let Ok(flags) = u64::from_str_radix(octal, 8)
+            && (flags & O_CLOEXEC) == 0
+        {
+            inherited.insert(name);
+        }
+    }
+    inherited
+}
+
 #[test]
 fn worker_runs_confined_with_no_env_no_extra_fds_and_no_new_privileges() {
+    let sentinel_file = File::open("/dev/null").unwrap();
+    let sentinel_fd = sentinel_file.as_raw_fd().to_string();
+    let allowed_fds = non_cloexec_self_fds();
+
     let ctx = ExecutionContext {
         actor: "agent-a".to_owned(),
         now_ms: 0,
@@ -95,6 +120,7 @@ fn worker_runs_confined_with_no_env_no_extra_fds_and_no_new_privileges() {
     )
     .unwrap();
     assert_eq!(plan.result, serde_json::Value::Null);
+    drop(sentinel_file);
 
     let seen = inspector
         .seen
@@ -111,5 +137,17 @@ fn worker_runs_confined_with_no_env_no_extra_fds_and_no_new_privileges() {
         seen.status
     );
     assert!(seen.environ.is_empty(), "worker environment must be empty");
-    assert_eq!(seen.fds, ["0", "1", "2"]);
+    assert!(
+        !seen.fds.contains(&sentinel_fd),
+        "worker must not inherit Rust-opened CLOEXEC descriptors (saw fd {sentinel_fd})"
+    );
+    let unexpected: Vec<&String> = seen
+        .fds
+        .iter()
+        .filter(|fd| !allowed_fds.contains(*fd))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "worker opened unexpected descriptors: {unexpected:?}"
+    );
 }

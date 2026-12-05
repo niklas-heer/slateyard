@@ -1,0 +1,28 @@
+[package]
+name = "slateyard-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dioxus desktop UI for Slateyard"
+
+[[bin]]
+name = "slateyard-ui"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+dioxus = { workspace = true, features = ["minimal"] }
+serde.workspace = true
+serde_json.workspace = true
+slateyard-api.workspace = true
+slateyard-client.workspace = true
+slateyard-model.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

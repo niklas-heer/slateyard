@@ -1,0 +1,305 @@
+//! Thread view: header, attempt history, typed card timeline, and the human reply box.
+
+use std::time::Instant;
+
+use dioxus::prelude::*;
+use serde_json::json;
+use slateyard_client::PostCardParams;
+use slateyard_model::{Card, LeaseAttempt, Thread, ThreadNumber};
+
+use super::widgets::{Labels, LeaseBar, StateBadge};
+use super::{AppConfig, app_client, refresh};
+use crate::cards::{self, CardView};
+use crate::format;
+use crate::live;
+use crate::state::{Countdown, UiState};
+
+/// Selected thread with its timeline.
+#[component]
+pub fn ThreadView(state: Signal<UiState>, now: Signal<Instant>) -> Element {
+    let now = *now.read();
+    let (selected, page) = {
+        let ui = state.read();
+        let page = ui.selected_detail().map(|detail| {
+            let countdown = detail
+                .thread
+                .active_lease
+                .as_ref()
+                .map(|lease| ui.countdown(lease, now));
+            (
+                detail.thread.clone(),
+                countdown,
+                detail.cards.clone(),
+                detail.attempts.clone(),
+            )
+        });
+        (ui.selected_thread, page)
+    };
+    let board = state.read().selected_board.clone().unwrap_or_default();
+    let Some(number) = selected else {
+        return rsx! {
+            div { class: "empty", "Pick a thread on the Board tab to see its timeline." }
+        };
+    };
+    let Some((thread, countdown, cards, attempts)) = page else {
+        return rsx! {
+            div { class: "empty", "Loading thread #{number}…" }
+        };
+    };
+    let now_ms = format::now_utc_ms();
+    rsx! {
+        ThreadHeader { thread, countdown, attempts }
+        div { class: "section-title", "Timeline" }
+        if cards.is_empty() {
+            div { class: "empty", "No cards yet." }
+        } else {
+            div { class: "timeline",
+                for card in cards {
+                    CardItem { key: "{card.id}", card, now_ms }
+                }
+            }
+        }
+        ReplyBox { state, board, thread: number }
+    }
+}
+
+/// Number, title, state, labels, lease, worktree, and attempt history.
+#[component]
+fn ThreadHeader(
+    thread: Thread,
+    countdown: Option<Countdown>,
+    attempts: Vec<LeaseAttempt>,
+) -> Element {
+    let lease = thread.active_lease.clone();
+    let worktree = lease.as_ref().and_then(|lease| lease.worktree.clone());
+    rsx! {
+        section { class: "thread-head",
+            h1 {
+                span { class: "num", "#{thread.number}" }
+                span { "{thread.title}" }
+            }
+            div { class: "meta",
+                StateBadge { state: thread.state }
+                span { "#{thread.channel_name}" }
+                Labels { labels: thread.labels }
+            }
+            if let (Some(lease), Some(countdown)) = (lease, countdown) {
+                div { class: "kv",
+                    span { class: "k", "holder" }
+                    span { class: "v", "{lease.actor} · epoch {lease.epoch}" }
+                    span { class: "k", "lease" }
+                    LeaseBar { countdown }
+                    if let Some(worktree) = worktree {
+                        span { class: "k", "branch" }
+                        span { class: "v", "{worktree.branch}" }
+                        span { class: "k", "worktree" }
+                        span { class: "v", "{worktree.path}" }
+                    }
+                }
+            }
+            if !attempts.is_empty() {
+                div { class: "attempts",
+                    for attempt in attempts {
+                        AttemptChip { key: "{attempt.attempt_id}", attempt }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One attempt in the history strip.
+#[component]
+fn AttemptChip(attempt: LeaseAttempt) -> Element {
+    let (text, class) = format::disposition_badge(attempt.disposition);
+    rsx! {
+        span { class: "attempt", title: "{attempt.attempt_id}",
+            span { class: "mono", "e{attempt.epoch}" }
+            span { "{attempt.actor}" }
+            span { class: "badge {class}", "{text}" }
+        }
+    }
+}
+
+/// One typed card with its specialized renderer.
+#[component]
+fn CardItem(card: Card, now_ms: i64) -> Element {
+    let view = cards::card_view(&card.card_type, &card.data);
+    let age = format::age(card.created_at_ms, now_ms);
+    let kind_class = match &view {
+        CardView::Note { .. } => "note",
+        CardView::Status { .. } => "status",
+        CardView::Result { tests_failed, .. } if cards::has_failures(*tests_failed) => {
+            "result failing"
+        }
+        CardView::Result { .. } => "result",
+        CardView::Question { .. } => "question",
+        CardView::Handoff { .. } => "handoff",
+        CardView::PolicyDenied { .. } => "denied",
+        CardView::Json { .. } => "custom",
+    };
+    rsx! {
+        article { class: "card {kind_class}",
+            div { class: "card-head",
+                span { class: "card-type", "{card.card_type}" }
+                span { "{card.actor}" }
+                span { "· {age}" }
+            }
+            CardBody { view }
+        }
+    }
+}
+
+/// Body renderer for each [`CardView`].
+#[component]
+fn CardBody(view: CardView) -> Element {
+    match view {
+        CardView::Note { text } => rsx! {
+            div { class: "card-body", "{text}" }
+        },
+        CardView::Status { state, detail } => rsx! {
+            div { class: "pills",
+                span { class: "badge badge-open", "{state}" }
+            }
+            if let Some(detail) = detail {
+                div { class: "card-body", "{detail}" }
+            }
+        },
+        CardView::Result {
+            commit,
+            tests_passed,
+            tests_failed,
+            summary,
+        } => {
+            let short = format::short_hash(&commit).to_owned();
+            rsx! {
+                div { class: "pills",
+                    span { class: "pill neutral", title: "{commit}", "{short}" }
+                    if let Some(passed) = tests_passed {
+                        span { class: "pill pass", "{passed} passed" }
+                    }
+                    if let Some(failed) = tests_failed {
+                        span {
+                            class: if failed > 0 { "pill fail" } else { "pill neutral" },
+                            "{failed} failed"
+                        }
+                    }
+                }
+                if let Some(summary) = summary {
+                    div { class: "card-body", "{summary}" }
+                }
+            }
+        }
+        CardView::Question { to, text } => rsx! {
+            div { class: "pills",
+                span { class: "badge badge-question", "needs an answer" }
+                if let Some(to) = to {
+                    span { class: "pill neutral", "to {to}" }
+                }
+            }
+            div { class: "card-body", "{text}" }
+        },
+        CardView::Handoff {
+            summary,
+            branch,
+            commit,
+        } => rsx! {
+            div { class: "pills",
+                if let Some(branch) = branch {
+                    span { class: "pill neutral", "{branch}" }
+                }
+                if let Some(commit) = commit {
+                    span { class: "pill neutral", title: "{commit}", "{format::short_hash(&commit)}" }
+                }
+            }
+            div { class: "card-body", "{summary}" }
+        },
+        CardView::PolicyDenied {
+            alias,
+            operation_id,
+            reason,
+        } => {
+            let alias = alias.unwrap_or_else(|| "unknown alias".to_owned());
+            let operation = operation_id.unwrap_or_else(|| "unknown".to_owned());
+            let reason = reason.unwrap_or_else(|| "No reason given.".to_owned());
+            rsx! {
+                div { class: "pills",
+                    span { class: "badge badge-danger", "policy denied" }
+                    span { class: "pill fail", "{alias}" }
+                    span { class: "pill neutral", "op {operation}" }
+                }
+                div { class: "card-body", "{reason}" }
+            }
+        }
+        CardView::Json { pretty } => rsx! {
+            pre { class: "json", "{pretty}" }
+        },
+    }
+}
+
+/// Human reply box. Posts an unguarded `note` card without a lease proof, so it never
+/// touches or renews the holder's lease.
+#[component]
+fn ReplyBox(state: Signal<UiState>, board: String, thread: ThreadNumber) -> Element {
+    let actor = use_context::<AppConfig>().actor;
+    let mut draft = use_signal(String::new);
+    let mut posting = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+    let text = draft.read().clone();
+    let busy = *posting.read();
+    let failure = error.read().clone();
+    let empty = text.trim().is_empty();
+
+    let submit = move |_| {
+        let body = draft.peek().trim().to_owned();
+        if body.is_empty() || *posting.peek() {
+            return;
+        }
+        posting.set(true);
+        error.set(None);
+        let client = app_client();
+        let params = PostCardParams {
+            board: board.clone(),
+            thread,
+            card_type: "note".to_owned(),
+            data: json!({ "text": body }),
+            proof: None,
+        };
+        spawn(async move {
+            match live::fetch(client.clone(), move |client| client.post_card(params)).await {
+                Ok(_) => {
+                    draft.set(String::new());
+                    refresh(client, state).await;
+                }
+                Err(failure) => error.set(Some(failure.to_string())),
+            }
+            posting.set(false);
+        });
+    };
+
+    rsx! {
+        div { class: "reply",
+            textarea {
+                placeholder: "Reply as {actor}…",
+                value: "{text}",
+                disabled: busy,
+                oninput: move |event: Event<FormData>| draft.set(event.value()),
+            }
+            div { class: "reply-bar",
+                span { class: "grow",
+                    if let Some(message) = failure {
+                        span { class: "error-text", "{message}" }
+                    } else {
+                        "Posts a note card. Replies never touch the holder's lease."
+                    }
+                }
+                button {
+                    class: "btn primary",
+                    disabled: busy || empty,
+                    onclick: submit,
+                    if busy { "Posting…" } else { "Post note" }
+                }
+            }
+        }
+    }
+}

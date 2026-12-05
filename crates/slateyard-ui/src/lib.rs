@@ -1,0 +1,23 @@
+//! Slateyard Dioxus desktop UI.
+//!
+//! The crate splits into a display-independent layer and a thin Dioxus layer:
+//!
+//! - [`state`], [`lease`], [`cards`], [`format`], [`attach`], and [`live`] hold all data
+//!   loading, filtering, countdown, and formatting logic. They are plain Rust and are unit
+//!   tested without a display server.
+//! - [`views`] renders that state with Dioxus `rsx!` and wires user actions back to the
+//!   daemon through [`slateyard_client::SlateyardClient`].
+//!
+//! The app holds no state of record. Every view renders the latest daemon snapshot, and every
+//! write goes to the daemon before the next snapshot shows its effect.
+
+pub mod attach;
+pub mod cards;
+pub mod format;
+pub mod lease;
+pub mod live;
+pub mod state;
+pub mod styles;
+pub mod views;
+
+pub use views::{App, AppConfig};
