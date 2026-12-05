@@ -1,0 +1,25 @@
+[package]
+name = "slateyard-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SQLite authority, JSON Schema validation, and fenced lease state machine for Slateyard"
+
+[dependencies]
+jiff.workspace = true
+jsonschema.workspace = true
+rusqlite.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slateyard-model.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

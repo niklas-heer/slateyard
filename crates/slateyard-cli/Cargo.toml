@@ -1,0 +1,28 @@
+[package]
+name = "slateyard-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI for Slateyard coding-agent coordination board"
+
+[[bin]]
+name = "slateyard"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slateyard-api.workspace = true
+slateyard-client.workspace = true
+slateyard-model.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

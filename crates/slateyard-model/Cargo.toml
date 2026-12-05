@@ -1,0 +1,18 @@
+[package]
+name = "slateyard-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared domain types, IDs, events, and clock/ID traits for Slateyard"
+
+[dependencies]
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ulid.workspace = true
+
+[lints]
+workspace = true

@@ -3,7 +3,7 @@ schema_version = 1
 id = "01M93HTF6SSY12R3P7E80A4AGX"
 title = "Run Lua scripts via snapshot and plan"
 date = "2026-12-05"
-status = "proposed"
+status = "accepted"
 tags = ["lua", "sandbox", "automation"]
 +++
 

@@ -1,0 +1,28 @@
+[package]
+name = "slateyard-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Local Slateyard background daemon owning SQLite, leases, worktrees, and runners"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slateyard-api.workspace = true
+slateyard-core.workspace = true
+slateyard-model.workspace = true
+slateyard-workbench.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+slateyard-client.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -3,7 +3,7 @@ schema_version = 1
 id = "01M93HTF6X44M47NCH3EY4MPWH"
 title = "Keep Latchrun credentials outside Slateyard processes"
 date = "2026-12-05"
-status = "proposed"
+status = "accepted"
 tags = ["latchrun", "security", "credentials"]
 +++
 

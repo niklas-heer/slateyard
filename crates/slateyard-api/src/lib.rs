@@ -1,0 +1,476 @@
+//! Versioned wire protocol envelopes, requests, responses, and errors for Slateyard.
+
+use serde::{Deserialize, Serialize};
+use slateyard_model::{
+    AttachSpec, AttemptId, Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, EventSeq,
+    InstanceId, LeaseAttempt, LeaseProof, RequestId, RunnerKind, SchemaId, SessionHandle,
+    SessionState, Thread, ThreadNumber, ThreadState, WorktreeBinding,
+};
+
+/// Wire protocol version.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Request envelope sent as a single JSON line over the local Unix socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestEnvelope {
+    /// Wire protocol version (`PROTOCOL_VERSION`).
+    pub version: u32,
+    /// Optional client idempotency key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<RequestId>,
+    /// Optional caller actor label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// Concrete RPC request payload.
+    pub request: Request,
+}
+
+impl RequestEnvelope {
+    /// Construct a protocol-v1 request envelope.
+    #[must_use]
+    pub const fn new(
+        request: Request,
+        actor: Option<String>,
+        request_id: Option<RequestId>,
+    ) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            request_id,
+            actor,
+            request,
+        }
+    }
+}
+
+/// Response envelope returned as a single JSON line over the local Unix socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseEnvelope {
+    /// Wire protocol version (`PROTOCOL_VERSION`).
+    pub version: u32,
+    /// Successful response payload or structured error.
+    pub result: Result<Response, ApiError>,
+}
+
+impl ResponseEnvelope {
+    /// Construct a successful response envelope.
+    #[must_use]
+    pub const fn ok(response: Response) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            result: Ok(response),
+        }
+    }
+
+    /// Construct an error response envelope.
+    #[must_use]
+    pub const fn err(error: ApiError) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            result: Err(error),
+        }
+    }
+}
+
+/// Structured wire error with stable error code and optional machine-readable details.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiError {
+    /// Machine-readable error code.
+    pub code: ErrorCode,
+    /// Human-readable error message.
+    pub message: String,
+    /// Optional structured context (for example, current lease holder and expiry).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
+}
+
+impl ApiError {
+    /// Create a new API error without extra details.
+    #[must_use]
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            details: None,
+        }
+    }
+
+    /// Attach structured JSON details to this error.
+    #[must_use]
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+}
+
+/// Wire RPC request variants for Release 0.1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    /// Check daemon health and instance identity.
+    Ping,
+    /// Create or ensure a board exists.
+    InitBoard {
+        /// Board name.
+        name: String,
+        /// Optional repository root path.
+        repo_root: Option<String>,
+        /// Optional canonical Git common directory.
+        git_common_dir: Option<String>,
+        /// Initial channel name (defaults to `"general"`).
+        default_channel: Option<String>,
+    },
+    /// List all boards.
+    ListBoards,
+    /// Add a channel to a board.
+    CreateChannel {
+        /// Board name.
+        board: String,
+        /// Channel name.
+        name: String,
+        /// Optional default schema ID.
+        default_schema_id: Option<SchemaId>,
+    },
+    /// List channels in a board.
+    ListChannels {
+        /// Board name.
+        board: String,
+    },
+    /// Register an immutable custom JSON Schema revision for a card type.
+    AddSchema {
+        /// Board name.
+        board: String,
+        /// Card type name.
+        card_type: String,
+        /// JSON Schema Draft 2020-12 document.
+        schema: serde_json::Value,
+    },
+    /// List built-in and board-registered schemas.
+    ListSchemas {
+        /// Board name.
+        board: String,
+    },
+    /// Open a new thread in a channel.
+    CreateThread {
+        /// Board name.
+        board: String,
+        /// Channel name.
+        channel: String,
+        /// Thread title.
+        title: String,
+        /// Initial labels.
+        #[serde(default)]
+        labels: Vec<String>,
+    },
+    /// List threads in a board with optional filters.
+    ListThreads {
+        /// Board name.
+        board: String,
+        /// Optional channel name filter.
+        channel: Option<String>,
+        /// Optional lifecycle state filter.
+        state: Option<ThreadState>,
+        /// Optional label filter.
+        label: Option<String>,
+    },
+    /// Fetch a thread, its cards, and its attempt history.
+    GetThread {
+        /// Board name.
+        board: String,
+        /// Board-local thread number.
+        thread: ThreadNumber,
+    },
+    /// Post a typed card to a thread.
+    PostCard {
+        /// Board name.
+        board: String,
+        /// Board-local thread number.
+        thread: ThreadNumber,
+        /// Card type (`note`, `status`, `result`, `question`, `handoff`, or custom).
+        card_type: String,
+        /// Card JSON payload.
+        data: serde_json::Value,
+        /// Optional lease proof (required for progress cards; renews the lease atomically).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<LeaseProof>,
+    },
+    /// Add or remove a label on a thread.
+    LabelThread {
+        /// Board name.
+        board: String,
+        /// Board-local thread number.
+        thread: ThreadNumber,
+        /// Label text.
+        label: String,
+        /// `true` to add, `false` to remove.
+        add: bool,
+    },
+    /// Claim a specific thread or the oldest open matching thread (`thread: None`).
+    ClaimThread {
+        /// Board name.
+        board: String,
+        /// Specific thread number, or `None` for `--next`.
+        thread: Option<ThreadNumber>,
+        /// Optional channel filter when `thread` is `None`.
+        channel: Option<String>,
+        /// Optional label filter when `thread` is `None`.
+        label: Option<String>,
+        /// Explicit non-empty actor name.
+        actor: String,
+        /// Optional lease TTL in seconds.
+        ttl_secs: Option<u64>,
+        /// Whether to provision a Git worktree when the board is Git-backed.
+        worktree: bool,
+        /// Runner backend (`none` or `tmux`).
+        runner: RunnerKind,
+        /// Optional command argv to launch inside the runner session.
+        #[serde(default)]
+        command: Vec<String>,
+        /// Optional explicit base commit SHA for the worktree.
+        base_commit: Option<String>,
+        /// Optional prior attempt ID to carry forward commits from.
+        from_attempt: Option<AttemptId>,
+        /// Allow the same actor to resume from its own immediately prior expired attempt.
+        #[serde(default)]
+        resume: bool,
+    },
+    /// Explicitly renew an active lease.
+    RenewLease {
+        /// Board name.
+        board: String,
+        /// Board-local thread number.
+        thread: ThreadNumber,
+        /// Active lease proof.
+        proof: LeaseProof,
+        /// Optional TTL in seconds.
+        ttl_secs: Option<u64>,
+    },
+    /// Release or complete an active lease.
+    ReleaseLease {
+        /// Board name.
+        board: String,
+        /// Board-local thread number.
+        thread: ThreadNumber,
+        /// Active lease proof.
+        proof: LeaseProof,
+        /// Mark thread `done` if `true`.
+        done: bool,
+        /// Keep managed runner session alive for inspection if `true`.
+        #[serde(default)]
+        keep_session: bool,
+    },
+    /// Return active leases, attention items, and event cursor for a board or all boards.
+    Status {
+        /// Optional board name filter.
+        board: Option<String>,
+    },
+    /// Return the command needed to attach to a thread's active runner session.
+    AttachInfo {
+        /// Board name.
+        board: String,
+        /// Board-local thread number.
+        thread: ThreadNumber,
+    },
+    /// Block until a matching event arrives after `since` or `timeout_ms` elapses.
+    WaitEvent {
+        /// Optional board name filter.
+        board: Option<String>,
+        /// Optional channel name filter.
+        channel: Option<String>,
+        /// Optional event kind allowlist (empty matches all).
+        #[serde(default)]
+        kinds: Vec<String>,
+        /// Resume strictly after this sequence number.
+        since: Option<EventSeq>,
+        /// Maximum wait time in milliseconds.
+        timeout_ms: u64,
+    },
+    /// Inspect local daemon and runner health.
+    Doctor,
+    /// Write a consistent `SQLite` online backup to `destination`.
+    Backup {
+        /// Destination file path.
+        destination: String,
+    },
+    /// Gracefully stop the daemon (leaving running tmux sessions intact).
+    Shutdown,
+}
+
+/// Summary of an item requiring human attention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionItem {
+    /// Board name.
+    pub board: String,
+    /// Board-local thread number.
+    pub thread: ThreadNumber,
+    /// Category (`question`, `expired_dirty`, `unresolved_effect`).
+    pub kind: String,
+    /// Human-readable summary.
+    pub summary: String,
+    /// Creation timestamp (UTC epoch milliseconds).
+    pub created_at_ms: i64,
+}
+
+/// Single diagnostic check reported by `doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    /// Component name (for example, `daemon`, `sqlite`, `git`, `tmux`).
+    pub name: String,
+    /// Whether the check passed.
+    pub ok: bool,
+    /// Detail message or version info.
+    pub detail: String,
+}
+
+/// Wire RPC response variants for Release 0.1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Response {
+    /// Daemon liveness response.
+    Pong {
+        /// Current daemon instance ID.
+        instance_id: InstanceId,
+        /// Current event cursor.
+        cursor: EventSeq,
+    },
+    /// Created or existing board.
+    Board {
+        /// Board metadata.
+        board: Board,
+        /// Initial channel metadata.
+        default_channel: Channel,
+    },
+    /// List of boards.
+    Boards {
+        /// Boards ordered by creation time.
+        boards: Vec<Board>,
+    },
+    /// Created channel.
+    Channel {
+        /// Channel metadata.
+        channel: Channel,
+    },
+    /// List of channels.
+    Channels {
+        /// Channels in the board.
+        channels: Vec<Channel>,
+    },
+    /// Registered schema.
+    Schema {
+        /// Schema metadata.
+        schema: CardSchema,
+    },
+    /// List of schemas.
+    Schemas {
+        /// Built-in and board schemas.
+        schemas: Vec<CardSchema>,
+    },
+    /// Created or updated thread.
+    Thread {
+        /// Thread metadata.
+        thread: Thread,
+    },
+    /// List of threads.
+    Threads {
+        /// Matching threads.
+        threads: Vec<Thread>,
+        /// Snapshot event cursor.
+        cursor: EventSeq,
+    },
+    /// Full thread view with cards and attempt history.
+    ThreadDetail {
+        /// Thread metadata.
+        thread: Thread,
+        /// Cards in chronological order.
+        cards: Vec<Card>,
+        /// Lease attempts in chronological order.
+        attempts: Vec<LeaseAttempt>,
+        /// Snapshot event cursor.
+        cursor: EventSeq,
+    },
+    /// Posted card plus updated lease remaining time if renewed.
+    CardPosted {
+        /// Created card.
+        card: Card,
+        /// Whether posting this card renewed the active lease.
+        renewed: bool,
+        /// Remaining lease time in milliseconds if renewed.
+        remaining_ms: Option<u64>,
+    },
+    /// Result of claiming a thread.
+    Claimed {
+        /// Claimed thread number.
+        thread: ThreadNumber,
+        /// Actor holding the lease.
+        actor: String,
+        /// Issued lease proof.
+        proof: LeaseProof,
+        /// Remaining lease time in milliseconds.
+        remaining_ms: u64,
+        /// Approximate UTC expiry timestamp in milliseconds.
+        expires_at_ms: i64,
+        /// Provisioned worktree, if any.
+        worktree: Option<WorktreeBinding>,
+        /// Started runner session, if any.
+        session: Option<SessionHandle>,
+    },
+    /// Result of renewing a lease.
+    Renewed {
+        /// Thread number.
+        thread: ThreadNumber,
+        /// Remaining lease time in milliseconds.
+        remaining_ms: u64,
+        /// Approximate UTC expiry timestamp in milliseconds.
+        expires_at_ms: i64,
+    },
+    /// Result of releasing or completing a lease.
+    Released {
+        /// Thread number.
+        thread: ThreadNumber,
+        /// Updated thread lifecycle state.
+        state: ThreadState,
+    },
+    /// Snapshot of active leases and attention items.
+    Status {
+        /// Snapshot event cursor.
+        cursor: EventSeq,
+        /// Active threads with leases (plus observed session states when available).
+        active: Vec<ActiveThreadStatus>,
+        /// Items waiting for human attention.
+        attention: Vec<AttentionItem>,
+    },
+    /// Attach instructions for a thread's runner session.
+    Attach {
+        /// Thread number.
+        thread: ThreadNumber,
+        /// Command invocation to attach.
+        attach: AttachSpec,
+    },
+    /// Event returned by `wait`.
+    Event {
+        /// Matched board event.
+        event: BoardEvent,
+    },
+    /// Health diagnostics.
+    Doctor {
+        /// Individual component checks.
+        checks: Vec<DoctorCheck>,
+    },
+    /// Backup confirmation.
+    BackupComplete {
+        /// Destination file path written.
+        destination: String,
+    },
+    /// Shutdown acknowledgement.
+    ShuttingDown,
+}
+
+/// Active thread and observed runner state returned in [`Response::Status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveThreadStatus {
+    /// Board name.
+    pub board: String,
+    /// Thread summary (including active lease).
+    pub thread: Thread,
+    /// Live observed runner state, if a runner session is bound.
+    pub session_state: Option<SessionState>,
+}

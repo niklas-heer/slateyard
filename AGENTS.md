@@ -2,13 +2,17 @@
 
 Slateyard is a local-first Rust coordination board, sandboxed Lua script runtime, and workbench for coding agents and humans. See [README.md](README.md) for the product overview and [docs/design.md](docs/design.md) for the architecture.
 
-## Current status
+## Verification
 
-The repository is in the design stage. No Cargo workspace exists yet; update `mise.toml` with `fmt`, `check`, `test`, `build`, `clean-debug`, and `clean` tasks when the initial Rust crates land.
+Run the full check suite before committing:
+
+```sh
+mise run check
+```
+
+Individual tasks: `mise run fmt`, `mise run test`, `mise run build`, `mise run check-decisions`, `mise run clean-debug`, and `mise run clean`.
 
 ## Rust standards
-
-When adding Rust crates:
 
 - Target stable Rust `1.97.1` and edition `2024`, matching `rust-toolchain.toml` and `mise.toml`.
 - Inherit strict workspace lints: `unsafe_code = "forbid"`, `unused_must_use = "deny"`, Clippy `pedantic` and `nursery` at `priority = -1`, plus `unwrap_used`, `expect_used`, `indexing_slicing`, `arithmetic_side_effects`, `unreachable`, `unimplemented`, `unchecked_time_subtraction`, `todo`, `string_slice`, `panic_in_result_fn`, `panic`, `exit`, and `as_conversions` denied.

@@ -1,0 +1,22 @@
+[package]
+name = "slateyard-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Typed local Unix-socket client for Slateyard"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+slateyard-api.workspace = true
+slateyard-model.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

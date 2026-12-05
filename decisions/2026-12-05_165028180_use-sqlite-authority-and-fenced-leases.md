@@ -3,7 +3,7 @@ schema_version = 1
 id = "01M93HTF6MPBYQQXK35MPKRSBP"
 title = "Use SQLite authority and fenced leases"
 date = "2026-12-05"
-status = "proposed"
+status = "accepted"
 tags = ["architecture", "sqlite", "leases"]
 +++
 

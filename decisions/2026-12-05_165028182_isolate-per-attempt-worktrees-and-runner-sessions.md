@@ -3,7 +3,7 @@ schema_version = 1
 id = "01M93HTF6PCJ2TP1DNZ3GBCH2V"
 title = "Isolate per-attempt worktrees and runner sessions"
 date = "2026-12-05"
-status = "proposed"
+status = "accepted"
 tags = ["worktrees", "runners", "recovery"]
 +++
 

@@ -2,6 +2,32 @@
 # Keep this pin in sync with rust-toolchain.toml.
 rust = { version = "1.97.1", profile = "minimal", components = ["clippy", "rustfmt", "rust-analyzer", "rust-src"] }
 
+[tasks.fmt]
+description = "Format Rust workspace and vrdx decisions"
+run = [
+  "cargo fmt --all",
+  "vrdx fmt",
+]
+
+[tasks.check]
+description = "Check formatting, compilation, strict lints, tests, and decisions"
+run = [
+  "cargo fmt --all -- --check",
+  "cargo check --locked --all-targets --all-features",
+  "cargo clippy --locked --all-targets --all-features -- -D warnings",
+  "cargo test --locked --all-features",
+  "vrdx validate --json",
+  "vrdx fmt --check",
+]
+
+[tasks.test]
+description = "Run workspace tests"
+run = "cargo test --locked --all-features"
+
+[tasks.build]
+description = "Build optimized binaries with overflow checks"
+run = "cargo build --locked --release"
+
 [tasks.check-decisions]
 description = "Validate and check formatting of vrdx decision records"
 run = [
@@ -9,6 +35,10 @@ run = [
   "vrdx fmt --check",
 ]
 
-[tasks.fmt-decisions]
-description = "Format vrdx decision records"
-run = "vrdx fmt"
+[tasks.clean-debug]
+description = "Remove debug build artifacts to reclaim disk space"
+run = "cargo clean --profile dev"
+
+[tasks.clean]
+description = "Remove all Cargo build artifacts"
+run = "cargo clean"
