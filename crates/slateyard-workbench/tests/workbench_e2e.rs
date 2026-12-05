@@ -326,6 +326,7 @@ mod e2e {
             actor: "codex-2;".to_owned(),
             working_dir: working_dir.to_path_buf(),
             proof_path: working_dir.join("proof"),
+            socket_path: None,
             command: command.iter().map(|arg| (*arg).to_owned()).collect(),
         }
     }

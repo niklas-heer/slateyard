@@ -12,6 +12,7 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 slateyard-api.workspace = true
+slateyard-client.workspace = true
 slateyard-core.workspace = true
 slateyard-model.workspace = true
 slateyard-workbench.workspace = true
@@ -21,7 +22,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-slateyard-client.workspace = true
 tempfile.workspace = true
 
 [lints]

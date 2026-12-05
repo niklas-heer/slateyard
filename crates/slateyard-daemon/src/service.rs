@@ -1,0 +1,1254 @@
+//! Request handling.
+//!
+//! Database work runs on the store actor in short transactions. Git and tmux work runs on
+//! Tokio's blocking pool between those transactions, guided by the durable effect intents the
+//! store persisted first: an intent is admitted, the external action runs, and the outcome is
+//! recorded as `succeeded` or `failed`.
+
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use slateyard_api::{
+    ActiveThreadStatus, ApiError, AttentionItem, DoctorCheck, PROTOCOL_VERSION, Request,
+    RequestEnvelope, Response,
+};
+use slateyard_core::{
+    AddSchema, BoardStore, ClaimThread, Claimed, CreateChannel, CreateThread, EventQuery,
+    InitBoard, LabelThread, PostCard, ReleaseLease, RenewLease, SYSTEM_ACTOR, ThreadFilter,
+    WriteContext,
+};
+use slateyard_model::{
+    AttemptId, Board, EffectIntent, EffectKind, EffectStatus, ErrorCode, EventSeq, LeaseProof,
+    RequestId, RunnerKind, SessionHandle, SessionState, ThreadNumber, ThreadState, WorktreeBinding,
+};
+use slateyard_workbench::{
+    SessionBackend as _, SessionStartSpec, TmuxBackend, WorkbenchError, WorktreeManager,
+    WorktreeProvisionSpec,
+};
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use crate::error::{core_error, internal, invalid, unavailable, workbench_error};
+use crate::store::StoreHandle;
+
+/// Everything a request handler needs. Shared by all connections.
+#[derive(Debug)]
+pub struct Service {
+    store: StoreHandle,
+    cursor: watch::Receiver<EventSeq>,
+    shutdown: watch::Receiver<bool>,
+    worktrees: WorktreeManager,
+    tmux: TmuxBackend,
+    proofs_dir: PathBuf,
+    socket_path: PathBuf,
+    default_actor: String,
+}
+
+/// Construction parameters for [`Service`].
+#[derive(Debug)]
+pub struct ServiceParts {
+    /// Store actor handle.
+    pub store: StoreHandle,
+    /// Event cursor feed from the store actor.
+    pub cursor: watch::Receiver<EventSeq>,
+    /// Becomes `true` when the daemon is shutting down.
+    pub shutdown: watch::Receiver<bool>,
+    /// Managed worktree root.
+    pub worktrees: WorktreeManager,
+    /// Dedicated tmux backend.
+    pub tmux: TmuxBackend,
+    /// Directory for proofs of runner sessions without a worktree.
+    pub proofs_dir: PathBuf,
+    /// Daemon Unix socket path exported to managed runner sessions.
+    pub socket_path: PathBuf,
+    /// Actor for requests that do not name one.
+    pub default_actor: String,
+}
+
+/// Parameters of a `runner_stop` intent.
+#[derive(Debug, Deserialize)]
+struct StopParams {
+    #[serde(default)]
+    session: Option<SessionHandle>,
+}
+
+/// Parameters of a `worktree_provision` intent.
+#[derive(Debug, Deserialize)]
+struct ProvisionParams {
+    board: String,
+    repo_root: String,
+    git_common_dir: String,
+    #[serde(default)]
+    base_commit: Option<String>,
+}
+
+/// Parameters of a `runner_start` intent.
+#[derive(Debug, Deserialize)]
+struct StartParams {
+    runner: RunnerKind,
+    #[serde(default)]
+    command: Vec<String>,
+}
+
+impl Service {
+    /// Assemble a service.
+    #[must_use]
+    pub fn new(parts: ServiceParts) -> Self {
+        Self {
+            store: parts.store,
+            cursor: parts.cursor,
+            shutdown: parts.shutdown,
+            worktrees: parts.worktrees,
+            tmux: parts.tmux,
+            proofs_dir: parts.proofs_dir,
+            socket_path: parts.socket_path,
+            default_actor: parts.default_actor,
+        }
+    }
+
+    /// Answer one request.
+    ///
+    /// # Errors
+    /// Returns the structured wire error for a rejected or failed request.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per protocol request keeps the dispatch table in one place"
+    )]
+    pub async fn handle(&self, envelope: RequestEnvelope) -> Result<Response, ApiError> {
+        let RequestEnvelope {
+            actor,
+            request_id,
+            request,
+            ..
+        } = envelope;
+        match request {
+            Request::Ping => {
+                let (instance_id, cursor) = self
+                    .store
+                    .run(|store| Ok((store.instance_id()?, store.cursor()?)))
+                    .await?;
+                Ok(Response::Pong {
+                    instance_id,
+                    cursor,
+                })
+            }
+            Request::InitBoard {
+                name,
+                repo_root,
+                git_common_dir,
+                default_channel,
+            } => {
+                let ctx = self.context(actor, request_id, None)?;
+                let input = InitBoard {
+                    name,
+                    repo_root,
+                    git_common_dir,
+                    default_channel,
+                };
+                let init = self
+                    .store
+                    .run(move |store| store.init_board(&ctx, &input))
+                    .await?;
+                Ok(Response::Board {
+                    board: init.board,
+                    default_channel: init.default_channel,
+                })
+            }
+            Request::ListBoards => {
+                let boards = self.store.run(|store| store.list_boards()).await?;
+                Ok(Response::Boards { boards })
+            }
+            Request::CreateChannel {
+                board,
+                name,
+                default_schema_id,
+            } => {
+                let ctx = self.context(actor, request_id, None)?;
+                let input = CreateChannel {
+                    board,
+                    name,
+                    default_schema_id,
+                };
+                let channel = self
+                    .store
+                    .run(move |store| store.create_channel(&ctx, &input))
+                    .await?;
+                Ok(Response::Channel { channel })
+            }
+            Request::ListChannels { board } => {
+                let channels = self
+                    .store
+                    .run(move |store| store.list_channels(&board))
+                    .await?;
+                Ok(Response::Channels { channels })
+            }
+            Request::AddSchema {
+                board,
+                card_type,
+                schema,
+            } => {
+                let ctx = self.context(actor, request_id, None)?;
+                let input = AddSchema {
+                    board,
+                    card_type,
+                    schema,
+                };
+                let schema = self
+                    .store
+                    .run(move |store| store.add_schema(&ctx, &input))
+                    .await?;
+                Ok(Response::Schema { schema })
+            }
+            Request::ListSchemas { board } => {
+                let schemas = self
+                    .store
+                    .run(move |store| store.list_schemas(&board))
+                    .await?;
+                Ok(Response::Schemas { schemas })
+            }
+            Request::CreateThread {
+                board,
+                channel,
+                title,
+                labels,
+            } => {
+                let ctx = self.context(actor, request_id, None)?;
+                let input = CreateThread {
+                    board,
+                    channel,
+                    title,
+                    labels,
+                };
+                let thread = self
+                    .store
+                    .run(move |store| store.create_thread(&ctx, &input))
+                    .await?;
+                Ok(Response::Thread { thread })
+            }
+            Request::ListThreads {
+                board,
+                channel,
+                state,
+                label,
+            } => {
+                let filter = ThreadFilter {
+                    channel,
+                    state,
+                    label,
+                };
+                let list = self
+                    .store
+                    .run(move |store| store.list_threads(&board, &filter))
+                    .await?;
+                Ok(Response::Threads {
+                    threads: list.threads,
+                    cursor: list.cursor,
+                })
+            }
+            Request::GetThread { board, thread } => {
+                let detail = self
+                    .store
+                    .run(move |store| store.get_thread(&board, thread))
+                    .await?;
+                Ok(Response::ThreadDetail {
+                    thread: detail.thread,
+                    cards: detail.cards,
+                    attempts: detail.attempts,
+                    cursor: detail.cursor,
+                })
+            }
+            Request::PostCard {
+                board,
+                thread,
+                card_type,
+                data,
+                proof,
+            } => {
+                let ctx = self.context(actor, request_id, proof.as_ref())?;
+                let input = PostCard {
+                    board,
+                    thread,
+                    card_type,
+                    data,
+                    proof,
+                };
+                let posted = self
+                    .store
+                    .run(move |store| store.post_card(&ctx, &input))
+                    .await?;
+                Ok(Response::CardPosted {
+                    card: posted.card,
+                    renewed: posted.renewed,
+                    remaining_ms: posted.remaining_ms,
+                })
+            }
+            Request::LabelThread {
+                board,
+                thread,
+                label,
+                add,
+            } => {
+                let ctx = self.context(actor, request_id, None)?;
+                let input = LabelThread {
+                    board,
+                    thread,
+                    label,
+                    add,
+                };
+                let thread = self
+                    .store
+                    .run(move |store| store.label_thread(&ctx, &input))
+                    .await?;
+                Ok(Response::Thread { thread })
+            }
+            Request::ClaimThread {
+                board,
+                thread,
+                channel,
+                label,
+                actor,
+                ttl_secs,
+                worktree,
+                runner,
+                command,
+                base_commit,
+                from_attempt,
+                resume,
+            } => {
+                let ctx = self.context(Some(actor), request_id, None)?;
+                let input = ClaimThread {
+                    board,
+                    thread,
+                    channel,
+                    label,
+                    ttl_secs,
+                    worktree,
+                    runner,
+                    command,
+                    base_commit,
+                    from_attempt,
+                    resume,
+                };
+                self.claim(ctx, input).await
+            }
+            Request::RenewLease {
+                board,
+                thread,
+                proof,
+                ttl_secs,
+            } => {
+                let ctx = self.context(actor, request_id, Some(&proof))?;
+                let input = RenewLease {
+                    board,
+                    thread,
+                    proof,
+                    ttl_secs,
+                };
+                let renewed = self
+                    .store
+                    .run(move |store| store.renew_lease(&ctx, &input))
+                    .await?;
+                Ok(Response::Renewed {
+                    thread: renewed.thread,
+                    remaining_ms: renewed.remaining_ms,
+                    expires_at_ms: renewed.expires_at_ms,
+                })
+            }
+            Request::ReleaseLease {
+                board,
+                thread,
+                proof,
+                done,
+                keep_session,
+            } => {
+                let ctx = self.context(actor, request_id, Some(&proof))?;
+                let input = ReleaseLease {
+                    board,
+                    thread,
+                    proof,
+                    done,
+                    keep_session,
+                };
+                let (thread, state) = self.release(ctx, input).await?;
+                Ok(Response::Released { thread, state })
+            }
+            Request::Status { board } => self.status(board).await,
+            Request::AttachInfo { board, thread } => self.attach_info(board, thread).await,
+            Request::WaitEvent {
+                board,
+                channel,
+                kinds,
+                since,
+                timeout_ms,
+            } => {
+                let query = EventQuery {
+                    board,
+                    channel,
+                    kinds,
+                    since,
+                    limit: 1,
+                };
+                self.wait_event(query, timeout_ms).await
+            }
+            Request::Doctor => Ok(Response::Doctor {
+                checks: self.doctor().await,
+            }),
+            Request::Backup { destination } => {
+                let path = PathBuf::from(&destination);
+                if !path.is_absolute() {
+                    return Err(invalid("the backup destination must be an absolute path"));
+                }
+                self.store.run(move |store| store.backup_to(&path)).await?;
+                Ok(Response::BackupComplete { destination })
+            }
+            Request::Shutdown => Ok(Response::ShuttingDown),
+        }
+    }
+
+    /// Writer identity: the request's actor, else the proof's actor, else the default actor.
+    fn context(
+        &self,
+        actor: Option<String>,
+        request_id: Option<RequestId>,
+        proof: Option<&LeaseProof>,
+    ) -> Result<WriteContext, ApiError> {
+        let actor = actor
+            .or_else(|| proof.map(|proof| proof.actor.clone()))
+            .unwrap_or_else(|| self.default_actor.clone());
+        let ctx = WriteContext::new(actor).map_err(|error| core_error(&error))?;
+        Ok(match request_id {
+            Some(id) => ctx.with_request_id(id),
+            None => ctx,
+        })
+    }
+
+    /// Startup recovery: invalidate attempts from an earlier boot, finish runner stops, and
+    /// flag effects whose outcome was lost in a crash.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be reconciled.
+    pub async fn recover(&self) -> Result<(), ApiError> {
+        let report = self.store.run(BoardStore::reconcile_on_startup).await?;
+        if !report.invalidated.is_empty() {
+            tracing::info!(
+                count = report.invalidated.len(),
+                "invalidated leases from an earlier boot"
+            );
+        }
+        for attempt in &report.invalidated {
+            self.forget_proof(&attempt.attempt_id);
+        }
+        for effect in &report.open_effects {
+            match effect.kind {
+                EffectKind::RunnerStop => {
+                    if let Err(error) = self.run_stop(effect, true).await {
+                        tracing::warn!(effect = %effect.id, error = %error.message, "runner stop failed");
+                    }
+                }
+                EffectKind::WorktreeProvision
+                | EffectKind::RunnerStart
+                | EffectKind::WorktreeCleanup => {
+                    if matches!(
+                        effect.status,
+                        EffectStatus::Pending | EffectStatus::Admitted
+                    ) {
+                        let outcome = json!({
+                            "reason": "the daemon stopped before this effect finished",
+                        });
+                        if let Err(error) =
+                            self.record(effect, EffectStatus::Unresolved, outcome).await
+                        {
+                            tracing::warn!(effect = %effect.id, error = %error.message, "cannot flag effect");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Expire dead leases and stop their runner sessions.
+    ///
+    /// # Errors
+    /// Returns an error if the sweep transaction fails.
+    pub async fn sweep(&self) -> Result<(), ApiError> {
+        let report = self.store.run(BoardStore::sweep_expired).await?;
+        for attempt in &report.expired {
+            tracing::info!(
+                attempt = %attempt.attempt_id,
+                thread = %attempt.thread_number,
+                actor = %attempt.actor,
+                "lease expired"
+            );
+            self.forget_proof(&attempt.attempt_id);
+        }
+        self.run_stops(&report.effects).await;
+        Ok(())
+    }
+
+    async fn claim(&self, ctx: WriteContext, mut input: ClaimThread) -> Result<Response, ApiError> {
+        let board_name = input.board.clone();
+        let board = self
+            .store
+            .run(move |store| store.get_board_by_name(&board_name))
+            .await?;
+        input.base_commit = self.resolve_base_commit(&board, &input).await?;
+
+        let claimant = ctx.actor().to_owned();
+        let claimed = self
+            .store
+            .run(move |store| store.claim_thread(&ctx, &input))
+            .await?;
+        let attempt_id = claimed.attempt.attempt_id.clone();
+
+        // A takeover of a dead lease enqueues a stop for the previous holder's session.
+        let takeover: Vec<EffectIntent> = claimed
+            .effects
+            .iter()
+            .filter(|effect| effect.attempt_id != attempt_id)
+            .cloned()
+            .collect();
+        self.run_stops(&takeover).await;
+
+        let mut worktree = None;
+        if let Some(effect) = own_effect(&claimed, EffectKind::WorktreeProvision)
+            && self.admit(effect, false).await?
+        {
+            match self.provision(&claimed, effect).await {
+                Ok(binding) => worktree = Some(binding),
+                Err(error) => {
+                    self.abandon(&claimant, &board.name, &claimed).await;
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(effect) = own_effect(&claimed, EffectKind::RunnerStart)
+            && self.admit(effect, false).await?
+        {
+            let worktree = match worktree {
+                Some(binding) => Some(binding),
+                None => self.attempt_worktree(&board.name, &claimed).await?,
+            };
+            if let Err(error) = self
+                .start_runner(&board, &claimed, effect, worktree.as_ref())
+                .await
+            {
+                self.abandon(&claimant, &board.name, &claimed).await;
+                return Err(error);
+            }
+        }
+
+        // Re-read the attempt so an idempotent retry reports the same bindings.
+        let effects = self
+            .store
+            .run({
+                let attempt_id = attempt_id.clone();
+                move |store| store.list_attempt_effects(&attempt_id)
+            })
+            .await?;
+        if let Some(failed) = effects.iter().find(|effect| {
+            effect.status == EffectStatus::Failed
+                && matches!(
+                    effect.kind,
+                    EffectKind::WorktreeProvision | EffectKind::RunnerStart
+                )
+        }) {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                format!(
+                    "claim of thread {} failed: {} did not succeed",
+                    claimed.thread,
+                    failed.kind.as_str()
+                ),
+            )
+            .with_details(json!({ "effect": failed })));
+        }
+        let attempt = self.attempt(&board.name, &claimed).await?;
+        Ok(Response::Claimed {
+            thread: claimed.thread,
+            actor: claimed.actor,
+            proof: claimed.proof,
+            remaining_ms: claimed.remaining_ms,
+            expires_at_ms: claimed.expires_at_ms,
+            worktree: attempt.as_ref().and_then(|a| a.worktree.clone()),
+            session: attempt.and_then(|a| a.session),
+        })
+    }
+
+    /// Resolve the base commit outside `SQLite`: an explicit commit, the prior attempt's
+    /// worktree `HEAD` for `--resume` / `--from-attempt`, or the repository `HEAD`.
+    async fn resolve_base_commit(
+        &self,
+        board: &Board,
+        input: &ClaimThread,
+    ) -> Result<Option<String>, ApiError> {
+        if input.base_commit.is_some() || !input.worktree {
+            return Ok(input.base_commit.clone());
+        }
+        let (Some(repo_root), Some(_)) = (board.repo_root.clone(), &board.git_common_dir) else {
+            return Ok(None);
+        };
+        let prior = if input.resume || input.from_attempt.is_some() {
+            self.prior_worktree(input).await?
+        } else {
+            None
+        };
+        let commit = blocking(move || {
+            if let Some(binding) = prior {
+                return match WorktreeManager::inspect_worktree(Path::new(&binding.path)) {
+                    Ok(inspection) if inspection.exists => Ok(inspection
+                        .head_commit
+                        .unwrap_or_else(|| binding.branch.clone())),
+                    // The worktree is gone; its branch keeps the carried-forward commits.
+                    Ok(_) | Err(_) => Ok(binding.branch),
+                };
+            }
+            WorktreeManager::resolve_head_commit(Path::new(&repo_root))
+        })
+        .await?
+        .map_err(|error| workbench_error(&error))?;
+        Ok(Some(commit))
+    }
+
+    async fn prior_worktree(
+        &self,
+        input: &ClaimThread,
+    ) -> Result<Option<WorktreeBinding>, ApiError> {
+        let Some(number) = input.thread else {
+            return Ok(None);
+        };
+        let board = input.board.clone();
+        let detail = self
+            .store
+            .run(move |store| store.get_thread(&board, number))
+            .await?;
+        let prior = match &input.from_attempt {
+            Some(from) => detail
+                .attempts
+                .iter()
+                .find(|attempt| &attempt.attempt_id == from),
+            None => detail.attempts.last(),
+        };
+        Ok(prior.and_then(|attempt| attempt.worktree.clone()))
+    }
+
+    async fn provision(
+        &self,
+        claimed: &Claimed,
+        effect: &EffectIntent,
+    ) -> Result<WorktreeBinding, ApiError> {
+        let params: ProvisionParams = match serde_json::from_value(effect.payload.clone()) {
+            Ok(params) => params,
+            Err(error) => {
+                let message = format!("unreadable worktree intent: {error}");
+                self.record(effect, EffectStatus::Failed, json!({ "error": message }))
+                    .await?;
+                return Err(internal(message));
+            }
+        };
+        let manager = self.worktrees.clone();
+        let spec_proof = claimed.proof.clone();
+        let thread_number = claimed.thread;
+        let attempt_id = claimed.attempt.attempt_id.clone();
+        let result = blocking(move || {
+            let repo_root = PathBuf::from(&params.repo_root);
+            let base_commit = match params.base_commit {
+                Some(commit) => commit,
+                None => WorktreeManager::resolve_head_commit(&repo_root)?,
+            };
+            manager.provision(&WorktreeProvisionSpec {
+                repo_root,
+                git_common_dir: PathBuf::from(params.git_common_dir),
+                board_name: params.board,
+                thread_number,
+                attempt_id,
+                base_commit,
+                proof: spec_proof,
+            })
+        })
+        .await?;
+        match result {
+            Ok(binding) => {
+                self.attach_worktree(&claimed.attempt.attempt_id, &binding)
+                    .await?;
+                self.record(
+                    effect,
+                    EffectStatus::Succeeded,
+                    json!({ "worktree": binding }),
+                )
+                .await?;
+                Ok(binding)
+            }
+            Err(error) => {
+                if let WorkbenchError::SetupFailed { binding, .. } = &error
+                    && let Err(attach) = self
+                        .attach_worktree(&claimed.attempt.attempt_id, binding)
+                        .await
+                {
+                    tracing::warn!(error = %attach.message, "cannot record the preserved worktree");
+                }
+                self.record(
+                    effect,
+                    EffectStatus::Failed,
+                    json!({ "error": error.to_string() }),
+                )
+                .await?;
+                Err(workbench_error(&error))
+            }
+        }
+    }
+
+    async fn attach_worktree(
+        &self,
+        attempt_id: &AttemptId,
+        binding: &WorktreeBinding,
+    ) -> Result<(), ApiError> {
+        let attempt_id = attempt_id.clone();
+        let binding = binding.clone();
+        self.store
+            .run(move |store| {
+                store.attach_worktree(&WriteContext::new(SYSTEM_ACTOR)?, &attempt_id, &binding)
+            })
+            .await
+            .map(|_| ())
+    }
+
+    async fn start_runner(
+        &self,
+        board: &Board,
+        claimed: &Claimed,
+        effect: &EffectIntent,
+        worktree: Option<&WorktreeBinding>,
+    ) -> Result<(), ApiError> {
+        let params: StartParams = match serde_json::from_value(effect.payload.clone()) {
+            Ok(params) => params,
+            Err(error) => {
+                let message = format!("unreadable runner intent: {error}");
+                self.record(effect, EffectStatus::Failed, json!({ "error": message }))
+                    .await?;
+                return Err(internal(message));
+            }
+        };
+        if params.runner != RunnerKind::Tmux {
+            self.record(
+                effect,
+                EffectStatus::Succeeded,
+                json!({ "session": null, "runner": params.runner }),
+            )
+            .await?;
+            return Ok(());
+        }
+        let proofs_dir = self.proofs_dir.clone();
+        let fallback_dir = board.repo_root.clone().map(PathBuf::from);
+        let worktree_path = worktree.map(|binding| PathBuf::from(&binding.path));
+        let tmux = self.tmux.clone();
+        let proof = claimed.proof.clone();
+        let spec_board = board.name.clone();
+        let thread_number = claimed.thread;
+        let attempt_id = claimed.attempt.attempt_id.clone();
+        let actor = claimed.actor.clone();
+        let socket_path = self.socket_path.clone();
+        let result = blocking(move || {
+            let (working_dir, proof_path) = if let Some(path) = worktree_path {
+                let proof_path = WorktreeManager::proof_path_for_worktree(&path)?;
+                (path, proof_path)
+            } else {
+                let proof_path = write_proof_file(&proofs_dir, &proof)?;
+                let working_dir = fallback_dir
+                    .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                (working_dir, proof_path)
+            };
+            tmux.start(&SessionStartSpec {
+                board_name: spec_board,
+                thread_number,
+                attempt_id,
+                actor,
+                working_dir,
+                proof_path,
+                socket_path: Some(socket_path),
+                command: params.command,
+            })
+        })
+        .await?;
+        match result {
+            Ok(session) => {
+                if let Some(handle) = &session {
+                    let attempt_id = claimed.attempt.attempt_id.clone();
+                    let handle = handle.clone();
+                    self.store
+                        .run(move |store| {
+                            store.attach_session(
+                                &WriteContext::new(SYSTEM_ACTOR)?,
+                                &attempt_id,
+                                &handle,
+                            )
+                        })
+                        .await?;
+                }
+                self.record(
+                    effect,
+                    EffectStatus::Succeeded,
+                    json!({ "session": session }),
+                )
+                .await
+            }
+            Err(error) => {
+                self.record(
+                    effect,
+                    EffectStatus::Failed,
+                    json!({ "error": error.to_string() }),
+                )
+                .await?;
+                Err(workbench_error(&error))
+            }
+        }
+    }
+
+    /// A claim whose worktree or runner could not be set up gives its lease back, so the
+    /// thread does not stay locked behind a proof nobody received.
+    async fn abandon(&self, claimant: &str, board: &str, claimed: &Claimed) {
+        let ctx = match WriteContext::new(claimant) {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                tracing::warn!(%error, "cannot release the failed claim");
+                return;
+            }
+        };
+        let input = ReleaseLease {
+            board: board.to_owned(),
+            thread: claimed.thread,
+            proof: claimed.proof.clone(),
+            done: false,
+            keep_session: false,
+        };
+        if let Err(error) = self.release(ctx, input).await {
+            tracing::warn!(error = %error.message, "cannot release the failed claim");
+        }
+    }
+
+    async fn release(
+        &self,
+        ctx: WriteContext,
+        input: ReleaseLease,
+    ) -> Result<(ThreadNumber, ThreadState), ApiError> {
+        let released = self
+            .store
+            .run(move |store| store.release_lease(&ctx, &input))
+            .await?;
+        self.forget_proof(&released.attempt.attempt_id);
+        self.run_stops(&released.effects).await;
+        Ok((released.thread, released.state))
+    }
+
+    async fn attempt(
+        &self,
+        board: &str,
+        claimed: &Claimed,
+    ) -> Result<Option<slateyard_model::LeaseAttempt>, ApiError> {
+        let board = board.to_owned();
+        let number = claimed.thread;
+        let attempt_id = claimed.attempt.attempt_id.clone();
+        let detail = self
+            .store
+            .run(move |store| store.get_thread(&board, number))
+            .await?;
+        Ok(detail
+            .attempts
+            .into_iter()
+            .find(|attempt| attempt.attempt_id == attempt_id))
+    }
+
+    async fn attempt_worktree(
+        &self,
+        board: &str,
+        claimed: &Claimed,
+    ) -> Result<Option<WorktreeBinding>, ApiError> {
+        Ok(self
+            .attempt(board, claimed)
+            .await?
+            .and_then(|attempt| attempt.worktree))
+    }
+
+    async fn run_stops(&self, effects: &[EffectIntent]) {
+        for effect in effects {
+            if effect.kind != EffectKind::RunnerStop {
+                continue;
+            }
+            if let Err(error) = self.run_stop(effect, false).await {
+                tracing::warn!(effect = %effect.id, error = %error.message, "runner stop failed");
+            }
+        }
+    }
+
+    async fn run_stop(&self, effect: &EffectIntent, recovering: bool) -> Result<(), ApiError> {
+        if !self.admit(effect, recovering).await? {
+            return Ok(());
+        }
+        let params: StopParams = match serde_json::from_value(effect.payload.clone()) {
+            Ok(params) => params,
+            Err(error) => {
+                let outcome = json!({ "error": format!("unreadable stop intent: {error}") });
+                return self.record(effect, EffectStatus::Failed, outcome).await;
+            }
+        };
+        let outcome = match params.session {
+            Some(handle) if handle.kind == RunnerKind::Tmux => {
+                let tmux = self.tmux.clone();
+                blocking(move || tmux.request_stop(&handle))
+                    .await?
+                    .map(|()| json!({ "stopped": true }))
+            }
+            Some(_) | None => Ok(json!({
+                "stopped": false,
+                "reason": "no managed runner session was bound",
+            })),
+        };
+        match outcome {
+            Ok(outcome) => self.record(effect, EffectStatus::Succeeded, outcome).await,
+            Err(error) => {
+                let message = error.to_string();
+                self.record(effect, EffectStatus::Failed, json!({ "error": message }))
+                    .await?;
+                Err(workbench_error(&error))
+            }
+        }
+    }
+
+    /// Move a pending intent to `admitted` in one actor job, so only one caller dispatches it.
+    /// During recovery, admitted and unresolved intents are dispatched again as well.
+    async fn admit(&self, effect: &EffectIntent, recovering: bool) -> Result<bool, ApiError> {
+        let id = effect.id.clone();
+        let attempt_id = effect.attempt_id.clone();
+        self.store
+            .run(move |store| {
+                let Some(current) = store
+                    .list_attempt_effects(&attempt_id)?
+                    .into_iter()
+                    .find(|candidate| candidate.id == id)
+                else {
+                    return Ok(false);
+                };
+                match current.status {
+                    EffectStatus::Pending => {
+                        store.record_effect_status(
+                            &WriteContext::new(SYSTEM_ACTOR)?,
+                            &id,
+                            EffectStatus::Admitted,
+                            None,
+                        )?;
+                        Ok(true)
+                    }
+                    EffectStatus::Admitted | EffectStatus::Unresolved => Ok(recovering),
+                    EffectStatus::Succeeded | EffectStatus::Failed => Ok(false),
+                }
+            })
+            .await
+    }
+
+    async fn record(
+        &self,
+        effect: &EffectIntent,
+        status: EffectStatus,
+        outcome: Value,
+    ) -> Result<(), ApiError> {
+        let id = effect.id.clone();
+        self.store
+            .run(move |store| {
+                store.record_effect_status(
+                    &WriteContext::new(SYSTEM_ACTOR)?,
+                    &id,
+                    status,
+                    Some(&outcome),
+                )
+            })
+            .await
+            .map(|_| ())
+    }
+
+    /// Remove the proof file written for a runner session without a worktree, if any.
+    fn forget_proof(&self, attempt_id: &AttemptId) {
+        let path = self.proofs_dir.join(proof_file_name(attempt_id));
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "cannot remove lease proof");
+            }
+        }
+    }
+
+    async fn status(&self, board: Option<String>) -> Result<Response, ApiError> {
+        let snapshot = self
+            .store
+            .run(move |store| store.status_snapshot(board.as_deref()))
+            .await?;
+        let handles: Vec<Option<SessionHandle>> = snapshot
+            .active
+            .iter()
+            .map(|active| {
+                active
+                    .thread
+                    .active_lease
+                    .as_ref()
+                    .and_then(|lease| lease.session.clone())
+            })
+            .collect();
+        let tmux = self.tmux.clone();
+        let states = blocking(move || {
+            handles
+                .iter()
+                .map(|handle| handle.as_ref().map(|handle| observe(&tmux, handle)))
+                .collect::<Vec<_>>()
+        })
+        .await?;
+        let active = snapshot
+            .active
+            .into_iter()
+            .zip(states)
+            .map(|(active, session_state)| ActiveThreadStatus {
+                board: active.board,
+                thread: active.thread,
+                session_state,
+            })
+            .collect();
+        let attention = snapshot
+            .attention
+            .into_iter()
+            .map(|item| AttentionItem {
+                board: item.board,
+                thread: item.thread,
+                kind: item.kind.as_str().to_owned(),
+                summary: item.summary,
+                created_at_ms: item.created_at_ms,
+            })
+            .collect();
+        Ok(Response::Status {
+            cursor: snapshot.cursor,
+            active,
+            attention,
+        })
+    }
+
+    async fn attach_info(&self, board: String, thread: ThreadNumber) -> Result<Response, ApiError> {
+        let detail = self
+            .store
+            .run(move |store| store.get_thread(&board, thread))
+            .await?;
+        let handle = detail
+            .thread
+            .active_lease
+            .and_then(|lease| lease.session)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("thread {thread} has no active runner session"),
+                )
+            })?;
+        if handle.kind != RunnerKind::Tmux {
+            return Err(ApiError::new(
+                ErrorCode::NotFound,
+                format!("thread {thread} has no attachable runner session"),
+            ));
+        }
+        let tmux = self.tmux.clone();
+        let attach = blocking(move || tmux.attach_command(&handle))
+            .await?
+            .map_err(|error| workbench_error(&error))?;
+        Ok(Response::Attach { thread, attach })
+    }
+
+    /// Return the first matching event after the cursor, waiting on cursor notifications
+    /// from the store actor rather than polling.
+    async fn wait_event(
+        &self,
+        mut query: EventQuery,
+        timeout_ms: u64,
+    ) -> Result<Response, ApiError> {
+        let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms));
+        let mut cursor = self.cursor.clone();
+        let mut shutdown = self.shutdown.clone();
+        let mut since = match query.since {
+            Some(since) => since,
+            None => self.store.run(|store| store.cursor()).await?,
+        };
+        loop {
+            if *shutdown.borrow_and_update() {
+                return Err(unavailable("the daemon is shutting down; wait"));
+            }
+            let observed = *cursor.borrow_and_update();
+            query.since = Some(since);
+            let page = query.clone();
+            let events = self
+                .store
+                .run(move |store| store.list_events_since(&page))
+                .await?;
+            if let Some(event) = events.into_iter().next() {
+                return Ok(Response::Event { event });
+            }
+            // Everything up to the cursor seen before the read was covered by it.
+            since = since.max(observed);
+            tokio::select! {
+                changed = cursor.changed() => {
+                    if changed.is_err() {
+                        return Err(unavailable("the board store"));
+                    }
+                }
+                () = sleep_until(deadline) => {
+                    return Err(ApiError::new(
+                        ErrorCode::Timeout,
+                        format!("no matching event arrived within {timeout_ms} ms"),
+                    ));
+                }
+                _ = shutdown.changed() => {
+                    return Err(unavailable("the daemon is shutting down; wait"));
+                }
+            }
+        }
+    }
+
+    async fn doctor(&self) -> Vec<DoctorCheck> {
+        let mut checks = vec![DoctorCheck {
+            name: "daemon".to_owned(),
+            ok: true,
+            detail: format!(
+                "pid {}, protocol {PROTOCOL_VERSION}, version {}",
+                std::process::id(),
+                env!("CARGO_PKG_VERSION")
+            ),
+        }];
+        let sqlite = self
+            .store
+            .run(|store| Ok((store.instance_id()?, store.cursor()?)))
+            .await;
+        checks.push(match sqlite {
+            Ok((instance_id, cursor)) => check(
+                "sqlite",
+                Ok(format!("instance {instance_id}, cursor {cursor}")),
+            ),
+            Err(error) => check("sqlite", Err(error.message)),
+        });
+        let git = tokio::process::Command::new("git")
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await;
+        checks.push(check(
+            "git",
+            match git {
+                Ok(output) if output.status.success() => {
+                    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                }
+                Ok(output) => Err(format!(
+                    "git --version failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )),
+                Err(error) => Err(format!("cannot run git: {error}")),
+            },
+        ));
+        let tmux = self.tmux.clone();
+        let tmux_check = match blocking(move || tmux.check_available()).await {
+            Ok(Ok(version)) => Ok(format!("{version} (socket -L {})", self.tmux.socket_name())),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(error) => Err(error.message),
+        };
+        checks.push(check("tmux", tmux_check));
+        checks
+    }
+}
+
+fn own_effect(claimed: &Claimed, kind: EffectKind) -> Option<&EffectIntent> {
+    claimed
+        .effects
+        .iter()
+        .find(|effect| effect.kind == kind && effect.attempt_id == claimed.attempt.attempt_id)
+}
+
+fn observe(tmux: &TmuxBackend, handle: &SessionHandle) -> SessionState {
+    match handle.kind {
+        RunnerKind::Tmux => tmux.observe(handle),
+        RunnerKind::None => SessionState::Missing,
+    }
+}
+
+fn check(name: &str, result: Result<String, String>) -> DoctorCheck {
+    let (ok, detail) = match result {
+        Ok(detail) => (true, detail),
+        Err(detail) => (false, detail),
+    };
+    DoctorCheck {
+        name: name.to_owned(),
+        ok,
+        detail,
+    }
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Run blocking Git, tmux, or file work on Tokio's blocking pool.
+async fn blocking<T, F>(work: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| internal(format!("background task failed: {error}")))
+}
+
+fn proof_file_name(attempt_id: &AttemptId) -> String {
+    format!("{attempt_id}.json")
+}
+
+/// Write the proof for a runner session that has no worktree, readable only by this user.
+fn write_proof_file(dir: &Path, proof: &LeaseProof) -> Result<PathBuf, WorkbenchError> {
+    let attempt = slateyard_model::AttemptId::new(proof.attempt_id.as_str())
+        .map_err(|error| WorkbenchError::InvalidInput(error.to_string()))?;
+    if !attempt
+        .as_str()
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(WorkbenchError::InvalidInput(
+            "attempt id is not safe to use as a file name".to_owned(),
+        ));
+    }
+    let io_error = |action: &'static str, path: &Path, source: std::io::Error| WorkbenchError::Io {
+        action,
+        path: path.to_path_buf(),
+        source,
+    };
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|source| io_error("create directory", dir, source))?;
+    let path = dir.join(proof_file_name(&attempt));
+    let staging = dir.join(format!(".{}.tmp", proof_file_name(&attempt)));
+    let body = serde_json::to_vec(proof).map_err(|source| WorkbenchError::Proof {
+        path: path.clone(),
+        source,
+    })?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&staging)
+        .map_err(|source| io_error("create", &staging, source))?;
+    file.write_all(&body)
+        .and_then(|()| file.sync_all())
+        .map_err(|source| io_error("write", &staging, source))?;
+    fs::rename(&staging, &path).map_err(|source| io_error("rename", &staging, source))?;
+    Ok(path)
+}

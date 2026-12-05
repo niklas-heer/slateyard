@@ -30,6 +30,8 @@ pub struct SessionStartSpec {
     pub working_dir: PathBuf,
     /// Lease proof location, exported as `SLATEYARD_PROOF_PATH`.
     pub proof_path: PathBuf,
+    /// Optional daemon Unix socket path, exported as `SLATEYARD_SOCKET`.
+    pub socket_path: Option<PathBuf>,
     /// Literal argument vector to run; empty starts the default shell.
     pub command: Vec<String>,
 }
@@ -252,12 +254,15 @@ impl TmuxBackend {
         let proof_path = utf8_path(&spec.proof_path)?;
         let mut args = owned(&["new-session", "-d", "-s", name, "-c"]);
         args.push(literal(&working_dir));
-        let environment = [
+        let mut environment = vec![
             ("SLATEYARD_BOARD", spec.board_name.clone()),
             ("SLATEYARD_THREAD", spec.thread_number.to_string()),
             ("SLATEYARD_AGENT", spec.actor.clone()),
             ("SLATEYARD_PROOF_PATH", proof_path),
         ];
+        if let Some(socket_path) = &spec.socket_path {
+            environment.push(("SLATEYARD_SOCKET", utf8_path(socket_path)?));
+        }
         for (key, value) in environment {
             args.push("-e".to_owned());
             args.push(literal(&format!("{key}={value}")));
