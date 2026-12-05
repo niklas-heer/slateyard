@@ -8,13 +8,20 @@ mod sessions;
 mod thread;
 mod widgets;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Instant;
 
 use dioxus::prelude::*;
 use slateyard_client::SlateyardClient;
+use tokio::sync::mpsc;
 
 use crate::live::{self, WaitOutcome};
 use crate::state::{Connection, Tab, UiState, load_snapshot};
+
+/// Root-owned refresh channel so refreshes survive child tab unmounts.
+#[derive(Clone)]
+struct RefreshTrigger(mpsc::UnboundedSender<()>);
 
 /// Launch-time configuration shared with every component through Dioxus context.
 #[derive(Debug, Clone)]
@@ -59,12 +66,13 @@ async fn refresh(client: SlateyardClient, mut state: Signal<UiState>) -> bool {
     }
 }
 
-/// Start a refresh in the background (after a local selection change or a write).
-fn refresh_now(state: Signal<UiState>) {
-    let client = app_client();
-    spawn(async move {
-        refresh(client, state).await;
-    });
+/// Ask the root `App` task to reload the snapshot immediately.
+///
+/// Using a root-owned channel instead of `spawn` inside a child component guarantees that
+/// switching tabs (which unmounts the clicking view) never cancels the in-flight reload.
+fn refresh_now(_state: Signal<UiState>) {
+    let trigger = consume_context::<RefreshTrigger>();
+    let _ = trigger.0.send(());
 }
 
 /// Keep the snapshot current: reload, then long-poll for the next event and reload again.
@@ -107,8 +115,28 @@ pub fn App() -> Element {
     let initial_board = config.initial_board.clone();
     let state = use_signal(move || UiState::new(initial_board, Instant::now()));
     let mut now = use_signal(Instant::now);
+    let refresh_rx = use_hook(|| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        provide_context(RefreshTrigger(tx));
+        Rc::new(RefCell::new(Some(rx)))
+    });
 
-    use_future(move || live_loop(config.client.clone(), state));
+    let live_client = config.client.clone();
+    use_future(move || live_loop(live_client.clone(), state));
+    let trigger_client = config.client;
+    use_future(move || {
+        let client = trigger_client.clone();
+        let rx = refresh_rx.borrow_mut().take();
+        async move {
+            let Some(mut rx) = rx else {
+                return;
+            };
+            while rx.recv().await.is_some() {
+                while rx.try_recv().is_ok() {}
+                refresh(client.clone(), state).await;
+            }
+        }
+    });
     use_future(move || async move {
         loop {
             tokio::time::sleep(live::TICK).await;

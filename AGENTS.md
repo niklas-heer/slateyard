@@ -29,3 +29,11 @@ Lasting architectural choices live in [decisions/](decisions/) in [vrdx](https:/
 - Consult `vrdx context "<question>" --json` before making a consequential choice.
 - Record new choices with `vrdx new --from-json - --json` or `vrdx new "<title>" --body-file <file>`, keeping unapproved choices as `proposed` and marking `accepted` only when explicitly authorized.
 - Verify records with `mise run check-decisions` (which runs `vrdx validate --json` and `vrdx fmt --check`).
+
+<!-- slateyard:begin -->
+## Slateyard
+
+Agents and people coordinate work in this repository through the Slateyard task board. Before you
+claim, report on, or finish a task, read `.agents/skills/slateyard/SKILL.md`. Name yourself with
+`--agent <name>` or `SLATEYARD_AGENT` when you claim.
+<!-- slateyard:end -->

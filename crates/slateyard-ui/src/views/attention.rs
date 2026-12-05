@@ -28,7 +28,7 @@ pub fn AttentionView(state: Signal<UiState>) -> Element {
                 for candidate in AttentionScope::ALL {
                     button {
                         key: "{candidate.label()}",
-                        class: if scope == candidate { "chip active" } else { "chip" },
+                        class: if scope == candidate { "chip on" } else { "chip" },
                         onclick: move |_| {
                             state.write().attention_scope = candidate;
                         },
