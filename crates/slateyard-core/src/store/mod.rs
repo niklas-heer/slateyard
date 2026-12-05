@@ -3,6 +3,7 @@
 mod boards;
 mod effects;
 mod hooks;
+mod latchrun;
 mod leases;
 mod migrations;
 mod plan;
@@ -28,6 +29,7 @@ use rows::TxEnv;
 
 pub use hooks::MAX_HOOK_RUN_PAGE;
 pub use migrations::SCHEMA_VERSION;
+pub use scripts::MAX_BUNDLE_SOURCE_BYTES;
 pub use snapshot::ReadSnapshot;
 
 /// Busy timeout applied to every connection.
@@ -225,28 +227,12 @@ impl BoardStore {
         I: Serialize,
         F: FnOnce(&Transaction<'_>, &TxEnv<'_>) -> CoreResult<T>,
     {
-        let fingerprint = format!("{op}:{}", serde_json::to_string(input)?);
+        let fingerprint = fingerprint(op, input)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(request_id) = ctx.request_id() {
-            let saved: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT fingerprint, response_json FROM request_receipts
-                     WHERE actor = ?1 AND request_id = ?2",
-                    params![ctx.actor(), request_id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            if let Some((saved_fingerprint, response)) = saved {
-                if saved_fingerprint != fingerprint {
-                    return Err(CoreError::RequestConflict {
-                        actor: ctx.actor().to_owned(),
-                        request_id: request_id.as_str().to_owned(),
-                    });
-                }
-                return Ok(serde_json::from_str(&response)?);
-            }
+        if let Some(saved) = saved_receipt(&tx, ctx, &fingerprint)? {
+            return Ok(saved);
         }
         let env = TxEnv {
             now: self.clock.now(),
@@ -271,6 +257,33 @@ impl BoardStore {
         }
         tx.commit()?;
         Ok(output)
+    }
+
+    /// The saved response of an earlier request with the same `(actor, request_id)`.
+    ///
+    /// Returns `None` when `ctx` has no request ID or the ID was never used, so the caller
+    /// can check a receipt before doing expensive or non-repeatable work (such as running a
+    /// script) whose result would then be committed through [`BoardStore::write`] with the
+    /// same `op` and `input`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::RequestConflict`] if the request ID was used for a different
+    /// request, or a storage error.
+    fn lookup_receipt<T, I>(
+        &self,
+        ctx: &WriteContext,
+        op: &'static str,
+        input: &I,
+    ) -> CoreResult<Option<T>>
+    where
+        T: DeserializeOwned,
+        I: Serialize,
+    {
+        if ctx.request_id().is_none() {
+            return Ok(None);
+        }
+        let fingerprint = fingerprint(op, input)?;
+        self.read(|conn, _| saved_receipt(conn, ctx, &fingerprint))
     }
 
     /// Run `body` inside a `BEGIN IMMEDIATE` transaction as the system actor.
@@ -301,5 +314,43 @@ impl BoardStore {
         let output = body(&tx, &now)?;
         tx.commit()?;
         Ok(output)
+    }
+}
+
+/// Idempotency fingerprint of one operation's request.
+fn fingerprint<I: Serialize>(op: &str, input: &I) -> CoreResult<String> {
+    Ok(format!("{op}:{}", serde_json::to_string(input)?))
+}
+
+/// The response saved for `ctx`'s request ID, if any.
+///
+/// # Errors
+/// Returns [`CoreError::RequestConflict`] when the saved request has a different
+/// fingerprint.
+fn saved_receipt<T: DeserializeOwned>(
+    conn: &Connection,
+    ctx: &WriteContext,
+    fingerprint: &str,
+) -> CoreResult<Option<T>> {
+    let Some(request_id) = ctx.request_id() else {
+        return Ok(None);
+    };
+    let saved: Option<(String, String)> = conn
+        .query_row(
+            "SELECT fingerprint, response_json FROM request_receipts
+             WHERE actor = ?1 AND request_id = ?2",
+            params![ctx.actor(), request_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match saved {
+        None => Ok(None),
+        Some((saved_fingerprint, _)) if saved_fingerprint != fingerprint => {
+            Err(CoreError::RequestConflict {
+                actor: ctx.actor().to_owned(),
+                request_id: request_id.as_str().to_owned(),
+            })
+        }
+        Some((_, response)) => Ok(Some(serde_json::from_str(&response)?)),
     }
 }

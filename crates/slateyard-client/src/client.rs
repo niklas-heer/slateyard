@@ -12,15 +12,17 @@ use slateyard_api::{
     ApiError, DoctorCheck, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope,
 };
 use slateyard_model::{
-    Board, BoardEvent, CardSchema, Channel, ErrorCode, Hook, LeaseProof, RequestId, SchemaId,
-    ScriptKind, ScriptPackage, ScriptRevision, Thread, ThreadNumber,
+    Board, BoardEvent, CardSchema, Channel, ErrorCode, Hook, LatchrunAliasRecord,
+    LatchrunSessionInfo, LeaseProof, RequestId, SchemaId, ScriptKind, ScriptPackage,
+    ScriptRevision, Thread, ThreadNumber,
 };
 use thiserror::Error;
 
 use crate::types::{
-    AddHookParams, AttachInfo, BoardInit, CardPosted, ClaimParams, Claimed, HookList,
-    InitBoardParams, Pong, PostCardParams, Released, Renewed, RunScriptParams, ScriptDetail,
-    ScriptRun, StatusSnapshot, ThreadDetail, ThreadFilter, ThreadList, WaitParams,
+    AddHookParams, AddLatchrunAliasParams, AttachInfo, BoardInit, CardPosted, ClaimParams, Claimed,
+    ExecLatchrunParams, HookList, InitBoardParams, LatchrunExec, Pong, PostCardParams, Released,
+    Renewed, RunScriptParams, ScriptDetail, ScriptRun, StatusSnapshot, ThreadDetail, ThreadFilter,
+    ThreadList, WaitParams,
 };
 
 /// Largest response line the client accepts, excluding the terminating newline.
@@ -29,6 +31,10 @@ pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Claims provision worktrees and backups copy the database, so they may take longer.
 const SLOW_TIMEOUT: Duration = Duration::from_mins(5);
+
+/// Default reply limit for a Latchrun command, which may legitimately run for hours; it sits
+/// just above Latchrun's own 24-hour operation limit.
+const LATCHRUN_EXEC_TIMEOUT: Duration = Duration::from_mins(1442);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
 const STARTUP_POLL: Duration = Duration::from_millis(20);
 const READ_CHUNK: usize = 64 * 1024;
@@ -253,6 +259,7 @@ impl SlateyardClient {
             Request::ClaimThread { .. } | Request::Backup { .. } => {
                 self.timeout.unwrap_or(SLOW_TIMEOUT)
             }
+            Request::ExecLatchrun { .. } => self.timeout.unwrap_or(LATCHRUN_EXEC_TIMEOUT),
             _ => self.timeout.unwrap_or(DEFAULT_TIMEOUT),
         }
     }
@@ -654,6 +661,99 @@ impl SlateyardClient {
         }
     }
 
+    /// Approve an alias for one exact command in one Latchrun session.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn add_latchrun_alias(
+        &self,
+        params: AddLatchrunAliasParams,
+    ) -> Result<LatchrunAliasRecord, ClientError> {
+        let request = Request::AddLatchrunAlias {
+            board: params.board,
+            name: params.name,
+            session: params.session,
+            argv: params.argv,
+            worktree_root_prefix: params.worktree_root_prefix,
+        };
+        match self.call(request)? {
+            Response::LatchrunAlias { alias } => Ok(alias),
+            other => Err(unexpected("latchrun_alias", &other)),
+        }
+    }
+
+    /// List a board's Latchrun aliases.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn list_latchrun_aliases(
+        &self,
+        board: &str,
+    ) -> Result<Vec<LatchrunAliasRecord>, ClientError> {
+        let request = Request::ListLatchrunAliases {
+            board: board.to_owned(),
+        };
+        match self.call(request)? {
+            Response::LatchrunAliases { aliases } => Ok(aliases),
+            other => Err(unexpected("latchrun_aliases", &other)),
+        }
+    }
+
+    /// Remove a Latchrun alias; returns its name.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn remove_latchrun_alias(&self, board: &str, name: &str) -> Result<String, ClientError> {
+        let request = Request::RemoveLatchrunAlias {
+            board: board.to_owned(),
+            name: name.to_owned(),
+        };
+        match self.call(request)? {
+            Response::LatchrunAliasRemoved { name } => Ok(name),
+            other => Err(unexpected("latchrun_alias_removed", &other)),
+        }
+    }
+
+    /// Sessions of the local Latchrun service.
+    ///
+    /// # Errors
+    /// Returns [`ErrorCode::Unavailable`] when Latchrun is not running. See also
+    /// [`Self::call`].
+    pub fn list_latchrun_sessions(&self) -> Result<Vec<LatchrunSessionInfo>, ClientError> {
+        match self.call(Request::ListLatchrunSessions)? {
+            Response::LatchrunSessions { sessions } => Ok(sessions),
+            other => Err(unexpected("latchrun_sessions", &other)),
+        }
+    }
+
+    /// Run an alias through Latchrun as the holder of a live lease. Only the status comes
+    /// back, never the command's output.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn exec_latchrun(&self, params: ExecLatchrunParams) -> Result<LatchrunExec, ClientError> {
+        let request = Request::ExecLatchrun {
+            board: params.board,
+            thread: params.thread,
+            alias: params.alias,
+            proof: params.proof,
+        };
+        match self.call(request)? {
+            Response::LatchrunExecuted {
+                alias,
+                operation_id,
+                outcome,
+                policy_denied_card,
+            } => Ok(LatchrunExec {
+                alias,
+                operation_id,
+                outcome,
+                policy_denied_card,
+            }),
+            other => Err(unexpected("latchrun_executed", &other)),
+        }
+    }
+
     /// Post a typed card.
     ///
     /// # Errors
@@ -814,10 +914,12 @@ impl SlateyardClient {
                 cursor,
                 active,
                 attention,
+                latchrun_sessions,
             } => Ok(StatusSnapshot {
                 cursor,
                 active,
                 attention,
+                latchrun_sessions,
             }),
             other => Err(unexpected("status", &other)),
         }
@@ -1016,6 +1118,9 @@ const fn is_mutation(request: &Request) -> bool {
         | Request::RunScript { .. }
         | Request::AddHook { .. }
         | Request::RemoveHook { .. }
+        | Request::AddLatchrunAlias { .. }
+        | Request::RemoveLatchrunAlias { .. }
+        | Request::ExecLatchrun { .. }
         | Request::Shutdown => true,
         Request::Ping
         | Request::ListBoards
@@ -1029,6 +1134,8 @@ const fn is_mutation(request: &Request) -> bool {
         | Request::ListScripts { .. }
         | Request::GetScript { .. }
         | Request::ListHooks { .. }
+        | Request::ListLatchrunAliases { .. }
+        | Request::ListLatchrunSessions
         | Request::Doctor => false,
     }
 }
@@ -1062,6 +1169,11 @@ const fn expected_kind(request: &Request) -> &'static str {
         Request::AddHook { .. } => "hook",
         Request::ListHooks { .. } => "hooks",
         Request::RemoveHook { .. } => "hook_removed",
+        Request::AddLatchrunAlias { .. } => "latchrun_alias",
+        Request::ListLatchrunAliases { .. } => "latchrun_aliases",
+        Request::RemoveLatchrunAlias { .. } => "latchrun_alias_removed",
+        Request::ListLatchrunSessions => "latchrun_sessions",
+        Request::ExecLatchrun { .. } => "latchrun_executed",
     }
 }
 
@@ -1094,6 +1206,11 @@ const fn response_kind(response: &Response) -> &'static str {
         Response::Hook { .. } => "hook",
         Response::Hooks { .. } => "hooks",
         Response::HookRemoved { .. } => "hook_removed",
+        Response::LatchrunAlias { .. } => "latchrun_alias",
+        Response::LatchrunAliases { .. } => "latchrun_aliases",
+        Response::LatchrunAliasRemoved { .. } => "latchrun_alias_removed",
+        Response::LatchrunSessions { .. } => "latchrun_sessions",
+        Response::LatchrunExecuted { .. } => "latchrun_executed",
     }
 }
 

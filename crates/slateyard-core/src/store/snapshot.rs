@@ -7,7 +7,8 @@ use slateyard_model::{Board, Card, CardSchema, ClockReading, EventSeq, Thread, T
 
 use super::BUSY_TIMEOUT;
 use super::rows::{
-    board_by_name, build_thread, current_cursor, resolve_schema, thread_cards, thread_row,
+    CardQuery, board_by_name, build_thread, current_cursor, query_thread_cards, resolve_schema,
+    thread_row,
 };
 use super::threads::query_threads;
 use crate::error::{CoreError, CoreResult};
@@ -112,17 +113,15 @@ impl ReadSnapshot {
         limit: Option<u32>,
     ) -> CoreResult<Vec<Card>> {
         let row = thread_row(&self.conn, &self.board.id, number)?;
-        let mut cards: Vec<Card> = thread_cards(&self.conn, &row)?
-            .into_iter()
-            .filter(|card| card_type.is_none_or(|wanted| card.card_type == wanted))
-            .collect();
-        if newest_first {
-            cards.reverse();
-        }
-        if let Some(limit) = limit {
-            cards.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        }
-        Ok(cards)
+        query_thread_cards(
+            &self.conn,
+            &row,
+            &CardQuery {
+                card_type,
+                newest_first,
+                limit,
+            },
+        )
     }
 
     /// The schema revision a card of `card_type` is validated against.

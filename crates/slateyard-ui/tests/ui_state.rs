@@ -20,9 +20,9 @@ use slateyard_api::{
 use slateyard_client::SlateyardClient;
 use slateyard_model::{
     AttemptId, Board, BoardId, Card, CardId, Channel, ChannelId, Epoch, ErrorCode, EventSeq, Hook,
-    HookId, HookRun, HookRunId, InstanceId, LeaseSummary, RunnerKind, SchemaId, ScriptId,
-    ScriptKind, ScriptPackage, SessionHandle, SessionState, Thread, ThreadId, ThreadNumber,
-    ThreadState, WorktreeBinding,
+    HookId, HookRun, HookRunId, InstanceId, LatchrunSessionInfo, LeaseSummary, RunnerKind,
+    SchemaId, ScriptId, ScriptKind, ScriptPackage, SessionHandle, SessionState, Thread, ThreadId,
+    ThreadNumber, ThreadState, WorktreeBinding,
 };
 use slateyard_ui::cards::{self, CardView};
 use slateyard_ui::lease::Urgency;
@@ -210,20 +210,32 @@ fn respond(request: &Request) -> Result<Response, ApiError> {
             let active = threads()
                 .into_iter()
                 .filter(|thread| thread.active_lease.is_some())
-                .map(|thread| ActiveThreadStatus {
-                    board: "beta".to_owned(),
-                    session_state: thread
+                .map(|thread| {
+                    let has_session = thread
                         .active_lease
                         .as_ref()
-                        .and_then(|lease| lease.session.as_ref())
-                        .map(|_| SessionState::Exited { code: Some(1) }),
-                    thread,
+                        .is_some_and(|lease| lease.session.is_some());
+                    ActiveThreadStatus {
+                        board: "beta".to_owned(),
+                        session_state: has_session
+                            .then_some(SessionState::Exited { code: Some(1) }),
+                        session_preview: has_session.then(|| "$ cargo test\nok".to_owned()),
+                        thread,
+                    }
                 })
                 .collect();
             Ok(Response::Status {
                 cursor,
                 active,
                 attention: attention(),
+                latchrun_sessions: vec![LatchrunSessionInfo {
+                    name: "work".to_owned(),
+                    state: "active".to_owned(),
+                    unattended: true,
+                    command_scope: "exact".to_owned(),
+                    cache_expires_at: None,
+                    sandbox_state: None,
+                }],
             })
         }
         Request::GetThread { thread: number, .. } if number.get() == 7 => {
@@ -469,9 +481,14 @@ fn badges_sessions_and_selection_follow_the_snapshot() {
         tmux.session_state,
         Some(SessionState::Exited { code: Some(1) })
     );
+    assert_eq!(tmux.preview.as_deref(), Some("$ cargo test\nok"));
     let unmanaged = sessions.get(1).unwrap();
     assert_eq!(unmanaged.runner, RunnerKind::None);
     assert!(!unmanaged.has_session);
+    assert_eq!(unmanaged.preview, None);
+    let latchrun = state.latchrun_sessions();
+    assert_eq!(latchrun.len(), 1);
+    assert_eq!(latchrun.first().unwrap().name, "work");
 
     assert_eq!(state.tab, Tab::Thread);
     assert_eq!(state.selected_detail().unwrap().thread.number, number(7));

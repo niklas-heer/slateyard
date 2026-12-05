@@ -19,11 +19,11 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use slateyard_api::Response;
-use slateyard_client::{InitBoardParams, SlateyardClient};
-use slateyard_model::{Card, HookRun, RunnerKind, ScriptKind, ThreadNumber};
+use slateyard_client::{InitBoardParams, RunScriptParams, SlateyardClient};
+use slateyard_model::{Card, HookRun, RequestId, RunnerKind, ScriptKind, ThreadNumber};
 
 use support::{
-    Harness, POLL, claim, cli_binary, deadline, init_git_board, lua_worker_path, path_str,
+    Harness, POLL, claim, cli_binary, deadline, init_git_board, lua_worker_path, path_str, post,
     thread_number,
 };
 
@@ -621,5 +621,70 @@ fn a_missing_worker_fails_runs_and_doctor_but_not_the_daemon() {
     assert_eq!(code, 1, "{error}");
     assert_eq!(error["code"], "internal", "{error}");
     client.ping().expect("the daemon keeps serving");
+    harness.stop_daemon();
+}
+
+/// Counts the notes it can see, then adds one.
+const COUNT_AND_NOTE: &str = r#"local slateyard = require("slateyard")
+
+return function(args)
+	local seen = #slateyard.cards(args.thread, { type = "note" })
+	slateyard.post(args.thread, "note", { text = "counted" })
+	return { seen = seen }
+end
+"#;
+
+#[test]
+fn retried_publishes_and_runs_return_the_first_outcome_without_running_again() {
+    if binaries().is_none() {
+        return;
+    }
+    let mut harness = Harness::new();
+    harness.spawn_daemon();
+    let client = harness.client();
+    client
+        .init_board(InitBoardParams {
+            name: "retry".to_owned(),
+            repo_root: None,
+            git_common_dir: None,
+            default_channel: None,
+        })
+        .expect("init board");
+    client
+        .create_thread("retry", "general", "Count notes", Vec::new())
+        .expect("thread");
+
+    let publisher = harness
+        .client()
+        .with_request_id(Some(RequestId::new("publish-1").expect("request id")));
+    let first = publisher
+        .publish_script("retry", "count", ScriptKind::Runnable, COUNT_AND_NOTE)
+        .expect("publish");
+    let again = publisher
+        .publish_script("retry", "count", ScriptKind::Runnable, COUNT_AND_NOTE)
+        .expect("identical publish retry");
+    assert_eq!(again.revision, first.revision);
+    assert_eq!(again.digest, first.digest);
+
+    let runner = harness
+        .client()
+        .with_request_id(Some(RequestId::new("run-1").expect("request id")));
+    let params = RunScriptParams {
+        board: "retry".to_owned(),
+        name: "count".to_owned(),
+        revision: None,
+        args: json!({ "thread": 1 }),
+        proof: None,
+    };
+    let ran = runner.run_script(params.clone()).expect("run");
+    assert_eq!(ran.plan.result, json!({ "seen": 0 }));
+
+    // The board changes, so running the script again would see two notes and plan differently.
+    client
+        .post_card(post("retry", 1, "note", json!({ "text": "by hand" }), None))
+        .expect("post note");
+    let replayed = runner.run_script(params).expect("identical run retry");
+    assert_eq!(replayed.plan.result, json!({ "seen": 0 }));
+    assert_eq!(cards_of(&client, "retry", thread_number(1)).len(), 2);
     harness.stop_daemon();
 }

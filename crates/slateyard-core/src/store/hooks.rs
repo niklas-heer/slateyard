@@ -368,7 +368,7 @@ impl BoardStore {
                     hook.created_at_ms,
                 ],
             )?;
-            insert_event(
+            let added = insert_event(
                 tx,
                 &env.now,
                 &NewEvent {
@@ -390,6 +390,12 @@ impl BoardStore {
                         "approved_by": hook.approved_by,
                     }),
                 },
+            )?;
+            // Only events after the approval trigger the hook, so a dispatcher backlog never
+            // runs a newly approved hook on history.
+            tx.execute(
+                "UPDATE hooks SET activated_at_seq = ?2 WHERE id = ?1",
+                params![hook.id.as_str(), to_i64(added.get(), "event seq")?],
             )?;
             Ok(hook)
         })
@@ -471,8 +477,11 @@ impl BoardStore {
         })
     }
 
-    /// Enabled, live hooks on a board that an event of `event_kind` in `channel_name`
-    /// triggers, ordered by name.
+    /// Enabled, live hooks on a board that the event `event_seq` of `event_kind` in
+    /// `channel_name` triggers, ordered by name.
+    ///
+    /// A hook only matches events written after it was approved (its `hook.added` event),
+    /// so a dispatcher catching up on a backlog never runs it on older events.
     ///
     /// # Errors
     /// Returns a storage error.
@@ -481,14 +490,17 @@ impl BoardStore {
         board_id: &BoardId,
         event_kind: &str,
         channel_name: Option<&str>,
+        event_seq: EventSeq,
     ) -> CoreResult<Vec<Hook>> {
+        let seq = to_i64(event_seq.get(), "event seq")?;
         self.read(|conn, _| {
             query_hooks(
                 conn,
                 "board_id = ?1 AND event_kind = ?2 AND enabled = 1 AND removed_at_ms IS NULL
                  AND (channel_filter IS NULL OR channel_filter = ?3)
+                 AND activated_at_seq < ?4
                  ORDER BY name",
-                params![board_id.as_str(), event_kind, channel_name],
+                params![board_id.as_str(), event_kind, channel_name, seq],
             )
         })
     }

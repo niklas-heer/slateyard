@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use slateyard_model::{
@@ -19,8 +20,35 @@ use crate::types::{PublishScript, ScriptBundle, ScriptDetail, WriteContext};
 /// Largest accepted package source in bytes.
 pub const MAX_SCRIPT_SOURCE_BYTES: usize = 256 * 1024;
 
+/// Largest total source of a revision plus every library it locks, in bytes. It keeps every
+/// published bundle well inside the worker's 8 MiB init frame.
+pub const MAX_BUNDLE_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Most locked dependencies one revision may carry.
 const MAX_DEPENDENCIES: usize = 64;
+
+/// The fields of a publish request that identify it for idempotency.
+///
+/// Locked dependencies are left out: the daemon resolves them from the latest libraries, so
+/// an identical retry after a library update must still return the first revision.
+#[derive(Serialize)]
+struct PublishKey<'a> {
+    board: &'a str,
+    name: &'a str,
+    kind: ScriptKind,
+    source: &'a str,
+}
+
+impl<'a> From<&'a PublishScript> for PublishKey<'a> {
+    fn from(input: &'a PublishScript) -> Self {
+        Self {
+            board: &input.board,
+            name: &input.name,
+            kind: input.kind,
+            source: &input.source,
+        }
+    }
+}
 
 pub fn parse_script_kind(raw: &str) -> CoreResult<ScriptKind> {
     match raw {
@@ -208,13 +236,14 @@ fn check_publish(input: &PublishScript) -> CoreResult<()> {
     Ok(())
 }
 
-/// Check one locked dependency against the published library revision it names.
+/// Check one locked dependency against the published library revision it names and
+/// return that revision's source size in bytes.
 fn check_dependency(
     tx: &Transaction<'_>,
     board_id: &BoardId,
     owner: &str,
     dependency: &LockedDependency,
-) -> CoreResult<()> {
+) -> CoreResult<usize> {
     if dependency.name == owner {
         return Err(CoreError::invalid(format!(
             "script `{owner}` cannot depend on itself"
@@ -234,6 +263,27 @@ fn check_dependency(
             dependency.name, dependency.revision
         )));
     }
+    Ok(locked.source.len())
+}
+
+/// Check every locked dependency and cap the source of the whole bundle.
+fn check_dependencies(
+    tx: &Transaction<'_>,
+    board_id: &BoardId,
+    input: &PublishScript,
+) -> CoreResult<()> {
+    let mut bundle_bytes = input.source.len();
+    for dependency in &input.dependencies {
+        let bytes = check_dependency(tx, board_id, &input.name, dependency)?;
+        bundle_bytes = bundle_bytes.saturating_add(bytes);
+    }
+    if bundle_bytes > MAX_BUNDLE_SOURCE_BYTES {
+        return Err(CoreError::invalid(format!(
+            "`{}` and its locked libraries total {bundle_bytes} bytes of source; the limit is \
+             {MAX_BUNDLE_SOURCE_BYTES} bytes",
+            input.name
+        )));
+    }
     Ok(())
 }
 
@@ -243,9 +293,7 @@ fn publish_in_tx(
     input: &PublishScript,
 ) -> CoreResult<ScriptRevision> {
     let board = board_by_name(tx, &input.board)?;
-    for dependency in &input.dependencies {
-        check_dependency(tx, &board.id, &input.name, dependency)?;
-    }
+    check_dependencies(tx, &board.id, input)?;
     let package = if let Some(package) = find_package(tx, &board.id, &input.name)? {
         if package.kind != input.kind {
             return Err(CoreError::invalid(format!(
@@ -341,21 +389,45 @@ impl BoardStore {
     /// Publish the next immutable revision of a package (`1`, `2`, ...).
     ///
     /// The store re-verifies the source digest and every locked dependency (it must be a
-    /// published library revision with the recorded digest) and refuses to change a
-    /// package's kind. Emits `script.published`.
+    /// published library revision with the recorded digest), caps the source of the
+    /// revision and all its locked libraries at [`MAX_BUNDLE_SOURCE_BYTES`], and refuses to
+    /// change a package's kind. Emits `script.published`.
+    ///
+    /// The idempotency fingerprint covers the board, name, kind, and source but not the
+    /// resolved dependencies, so an identical retry returns the first revision even if a
+    /// library was updated in between.
     ///
     /// # Errors
-    /// Returns [`CoreError::InvalidInput`] for a bad name, digest, kind change, or
-    /// dependency, and [`CoreError::NotFound`] for an unknown board or dependency.
+    /// Returns [`CoreError::InvalidInput`] for a bad name, digest, kind change, dependency,
+    /// or oversized bundle, and [`CoreError::NotFound`] for an unknown board or dependency.
     pub fn publish_script_revision(
         &mut self,
         ctx: &WriteContext,
         input: &PublishScript,
     ) -> CoreResult<ScriptRevision> {
         check_publish(input)?;
-        self.write(ctx, "publish_script", input, |tx, env| {
-            publish_in_tx(tx, env, input)
-        })
+        self.write(
+            ctx,
+            "publish_script",
+            &PublishKey::from(input),
+            |tx, env| publish_in_tx(tx, env, input),
+        )
+    }
+
+    /// The revision an earlier publish with `ctx`'s request ID created, if any.
+    ///
+    /// Only the board, name, kind, and source of `input` are compared, matching
+    /// [`BoardStore::publish_script_revision`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::RequestConflict`] if the request ID was used for a different
+    /// request, or a storage error.
+    pub fn publish_receipt(
+        &self,
+        ctx: &WriteContext,
+        input: &PublishScript,
+    ) -> CoreResult<Option<ScriptRevision>> {
+        self.lookup_receipt(ctx, "publish_script", &PublishKey::from(input))
     }
 
     /// Packages published on a board, ordered by name.

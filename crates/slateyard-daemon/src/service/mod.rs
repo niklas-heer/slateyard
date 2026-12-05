@@ -19,9 +19,9 @@ use slateyard_api::{
     RequestEnvelope, Response,
 };
 use slateyard_core::{
-    AddHook, AddSchema, Admission, BoardStore, ClaimThread, Claimed, CreateChannel, CreateThread,
-    EventQuery, InitBoard, LabelThread, PostCard, ReleaseLease, RenewLease, SYSTEM_ACTOR,
-    SystemClock, ThreadFilter, WriteContext,
+    AddHook, AddLatchrunAlias, AddSchema, Admission, BoardStore, ClaimThread, Claimed,
+    CreateChannel, CreateThread, EventQuery, InitBoard, LabelThread, PostCard, ReleaseLease,
+    RenewLease, SYSTEM_ACTOR, SystemClock, ThreadFilter, WriteContext,
 };
 use slateyard_model::{
     AttemptDisposition, AttemptId, Board, EffectIntent, EffectKind, EffectStatus, ErrorCode,
@@ -38,8 +38,11 @@ use tokio::time::Instant;
 use crate::error::{core_error, internal, invalid, unavailable, workbench_error};
 use crate::store::StoreHandle;
 
+mod latchrun;
 mod scripts;
 
+use latchrun::ExecRequest;
+pub use latchrun::LatchrunHandle;
 use scripts::RunRequest;
 
 /// Everything a request handler needs. Shared by all connections.
@@ -56,6 +59,7 @@ pub struct Service {
     db_path: PathBuf,
     clock: Arc<SystemClock>,
     lua_worker: PathBuf,
+    latchrun: LatchrunHandle,
 }
 
 /// Construction parameters for [`Service`].
@@ -83,7 +87,12 @@ pub struct ServiceParts {
     pub clock: Arc<SystemClock>,
     /// Confined Lua worker executable.
     pub lua_worker: PathBuf,
+    /// Client for the local Latchrun service.
+    pub latchrun: LatchrunHandle,
 }
+
+/// Terminal lines shown in a runner session's status preview.
+const SESSION_PREVIEW_LINES: u16 = 8;
 
 /// How long a claim retry waits for worktree or runner effects that an earlier request for
 /// the same attempt is still running.
@@ -157,6 +166,7 @@ impl Service {
             db_path: parts.db_path,
             clock: parts.clock,
             lua_worker: parts.lua_worker,
+            latchrun: parts.latchrun,
         }
     }
 
@@ -541,6 +551,44 @@ impl Service {
                     .await?;
                 Ok(Response::HookRemoved { name: hook.name })
             }
+            Request::AddLatchrunAlias {
+                board,
+                name,
+                session,
+                argv,
+                worktree_root_prefix,
+            } => {
+                let ctx = self.context(actor, request_id, None)?;
+                let input = AddLatchrunAlias {
+                    board,
+                    name,
+                    session,
+                    argv,
+                    worktree_root_prefix,
+                };
+                self.add_latchrun_alias(ctx, input).await
+            }
+            Request::ListLatchrunAliases { board } => self.list_latchrun_aliases(board).await,
+            Request::RemoveLatchrunAlias { board, name } => {
+                let ctx = self.context(actor, request_id, None)?;
+                self.remove_latchrun_alias(ctx, board, name).await
+            }
+            Request::ListLatchrunSessions => self.list_latchrun_sessions().await,
+            Request::ExecLatchrun {
+                board,
+                thread,
+                alias,
+                proof,
+            } => {
+                let ctx = self.context(actor, request_id, Some(&proof))?;
+                let request = ExecRequest {
+                    board,
+                    thread,
+                    alias,
+                    proof,
+                };
+                self.exec_latchrun(ctx, request).await
+            }
         }
     }
 
@@ -603,9 +651,11 @@ impl Service {
                         tracing::warn!(effect = %effect.id, error = %error.message, "runner stop failed");
                     }
                 }
+                // A Latchrun command whose outcome was lost is flagged, never replayed.
                 EffectKind::WorktreeProvision
                 | EffectKind::RunnerStart
-                | EffectKind::WorktreeCleanup => {
+                | EffectKind::WorktreeCleanup
+                | EffectKind::LatchrunExec => {
                     let status = match self.flag_unresolved(effect).await {
                         Ok(status) => status,
                         Err(error) => {
@@ -1312,22 +1362,35 @@ impl Service {
             })
             .collect();
         let tmux = self.tmux.clone();
-        let states = blocking(move || {
+        let observed = blocking(move || {
             handles
                 .iter()
-                .map(|handle| handle.as_ref().map(|handle| observe(&tmux, handle)))
+                .map(|handle| {
+                    let Some(handle) = handle.as_ref() else {
+                        return (None, None);
+                    };
+                    let state = observe(&tmux, handle);
+                    let preview =
+                        matches!(state, SessionState::Alive | SessionState::Exited { .. })
+                            .then(|| tmux.preview(handle, SESSION_PREVIEW_LINES).ok())
+                            .flatten();
+                    (Some(state), preview)
+                })
                 .collect::<Vec<_>>()
         })
         .await?;
         let active = snapshot
             .active
             .into_iter()
-            .zip(states)
-            .map(|(active, session_state)| ActiveThreadStatus {
-                board: active.board,
-                thread: active.thread,
-                session_state,
-            })
+            .zip(observed)
+            .map(
+                |(active, (session_state, session_preview))| ActiveThreadStatus {
+                    board: active.board,
+                    thread: active.thread,
+                    session_state,
+                    session_preview,
+                },
+            )
             .collect();
         let attention = snapshot
             .attention
@@ -1344,6 +1407,7 @@ impl Service {
             cursor: snapshot.cursor,
             active,
             attention,
+            latchrun_sessions: self.latchrun_sessions().await,
         })
     }
 
@@ -1481,6 +1545,7 @@ impl Service {
         };
         checks.push(check("tmux", tmux_check));
         checks.push(self.lua_worker_check().await);
+        checks.push(self.latchrun_check().await);
         checks
     }
 

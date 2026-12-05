@@ -224,6 +224,48 @@ ALTER TABLE events ADD COLUMN causal_hooks TEXT;
 INSERT INTO meta (key, value)
 SELECT 'hook_cursor', CAST(ifnull(max(seq), 0) AS TEXT) FROM events;
 ",
+    r"
+ALTER TABLE hooks ADD COLUMN activated_at_seq INTEGER NOT NULL DEFAULT 0
+    CHECK (activated_at_seq >= 0);
+
+CREATE INDEX cards_thread_type ON cards(thread_id, card_type);
+CREATE INDEX events_board_seq ON events(board_id, seq);
+
+CREATE TABLE effect_intents_v3 (
+    id TEXT PRIMARY KEY NOT NULL,
+    board_id TEXT NOT NULL REFERENCES boards(id),
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    attempt_id TEXT NOT NULL REFERENCES lease_attempts(attempt_id),
+    kind TEXT NOT NULL
+        CHECK (kind IN ('worktree_provision', 'runner_start', 'runner_stop', 'worktree_cleanup',
+                        'latchrun_exec')),
+    status TEXT NOT NULL
+        CHECK (status IN ('pending', 'admitted', 'succeeded', 'failed', 'unresolved')),
+    payload_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+INSERT INTO effect_intents_v3 SELECT id, board_id, thread_id, attempt_id, kind, status,
+    payload_json, created_at_ms, updated_at_ms FROM effect_intents;
+DROP TABLE effect_intents;
+ALTER TABLE effect_intents_v3 RENAME TO effect_intents;
+CREATE INDEX effect_intents_open
+    ON effect_intents(status) WHERE status IN ('pending', 'admitted', 'unresolved');
+CREATE INDEX effect_intents_attempt ON effect_intents(attempt_id);
+
+CREATE TABLE latchrun_aliases (
+    id TEXT PRIMARY KEY NOT NULL,
+    board_id TEXT NOT NULL REFERENCES boards(id),
+    name TEXT NOT NULL,
+    session TEXT NOT NULL,
+    argv_json TEXT NOT NULL,
+    repo_common_dir TEXT,
+    worktree_root_prefix TEXT,
+    approved_by TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE (board_id, name)
+) STRICT;
+",
 ];
 
 /// Number of migrations shipped with this build.

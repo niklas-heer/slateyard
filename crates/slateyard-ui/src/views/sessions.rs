@@ -1,9 +1,10 @@
-//! Sessions view: active worktrees and runner sessions with an Attach action.
+//! Sessions view: active worktrees and runner sessions with an Attach action, a read-only
+//! terminal preview, and the local Latchrun sessions.
 
 use std::time::Instant;
 
 use dioxus::prelude::*;
-use slateyard_model::ThreadNumber;
+use slateyard_model::{LatchrunSessionInfo, ThreadNumber};
 
 use super::widgets::LeaseBar;
 use super::{app_client, refresh_now};
@@ -16,9 +17,13 @@ use crate::state::{AttachPanel, SessionRow, UiState};
 #[component]
 pub fn SessionsView(state: Signal<UiState>, now: Signal<Instant>) -> Element {
     let now = *now.read();
-    let (rows, panel) = {
+    let (rows, panel, latchrun) = {
         let ui = state.read();
-        (ui.session_rows(now), ui.attach.clone())
+        (
+            ui.session_rows(now),
+            ui.attach.clone(),
+            ui.latchrun_sessions().to_vec(),
+        )
     };
     rsx! {
         if rows.is_empty() {
@@ -32,6 +37,38 @@ pub fn SessionsView(state: Signal<UiState>, now: Signal<Instant>) -> Element {
         }
         if let Some(panel) = panel {
             AttachBox { state, panel }
+        }
+        if !latchrun.is_empty() {
+            LatchrunSessions { sessions: latchrun }
+        }
+    }
+}
+
+/// Sessions of the local Latchrun service. Metadata only; never secrets or command output.
+#[component]
+fn LatchrunSessions(sessions: Vec<LatchrunSessionInfo>) -> Element {
+    rsx! {
+        section { class: "latchrun",
+            div { class: "section-title", "Latchrun sessions" }
+            div { class: "rows",
+                for session in sessions {
+                    div { key: "{session.name}", class: "session",
+                        div {
+                            div { class: "title", "{session.name}" }
+                            div { class: "meta",
+                                span { class: "badge badge-muted", "{session.state}" }
+                                span { class: "badge badge-muted", "scope: {session.command_scope}" }
+                                if session.unattended {
+                                    span { class: "badge badge-muted", "unattended" }
+                                }
+                                if let Some(expires) = &session.cache_expires_at {
+                                    span { class: "meta", "cache expires {format::cache_expiry(expires, format::now_utc_ms())}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -70,6 +107,9 @@ fn SessionItem(state: Signal<UiState>, row: SessionRow) -> Element {
                     div { class: "path", "{path}" }
                 } else {
                     div { class: "path", "no worktree" }
+                }
+                if let Some(preview) = &row.preview {
+                    pre { class: "terminal-tail", title: "Last lines of the runner terminal (read-only)", "{preview}" }
                 }
             }
             div {

@@ -135,7 +135,7 @@ fn plan(
         mutations,
         pinned_schemas: BTreeMap::new(),
         hook: None,
-        snapshot_cursor: None,
+        expected_board_seq: None,
     }
 }
 
@@ -531,7 +531,12 @@ fn hooks_are_pinned_non_holders_that_run_once_per_event() {
         .find(|event| event.entity_id == posted.card.id.as_str())
         .unwrap();
     let matching = store
-        .list_matching_hooks(&trigger.board_id, "card.posted", Some("general"))
+        .list_matching_hooks(
+            &trigger.board_id,
+            "card.posted",
+            Some("general"),
+            trigger.seq,
+        )
         .unwrap();
     assert_eq!(matching, vec![hook.clone()]);
 
@@ -668,7 +673,12 @@ fn hooks_are_pinned_non_holders_that_run_once_per_event() {
     assert!(!removed.enabled);
     assert!(
         store
-            .list_matching_hooks(&trigger.board_id, "card.posted", Some("general"))
+            .list_matching_hooks(
+                &trigger.board_id,
+                "card.posted",
+                Some("general"),
+                trigger.seq
+            )
             .unwrap()
             .is_empty()
     );
@@ -827,5 +837,309 @@ fn read_snapshots_stay_pinned_while_the_writer_moves_on() {
             .unwrap_err()
             .code(),
         ErrorCode::NotFound
+    );
+}
+
+fn post_note(store: &mut BoardStore, thread: u64, text: &str) {
+    store
+        .post_card(
+            &ctx("human"),
+            &PostCard {
+                board: BOARD.into(),
+                thread: n(thread),
+                card_type: "note".into(),
+                data: json!({ "text": text }),
+                proof: None,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_plan_that_read_a_stale_board_is_rejected_at_commit() {
+    let mut store = setup();
+    let script = runnable(&mut store);
+    // Two runs read the same snapshot, both saw no card, and both propose to post one.
+    let snapshot_seq = store.cursor().unwrap();
+    let first = ApplyScriptPlan {
+        expected_board_seq: Some(snapshot_seq),
+        ..plan(
+            &script,
+            None,
+            vec![post(1, "note", json!({ "text": "only once" }))],
+        )
+    };
+    let second = first.clone();
+    store.apply_script_plan(&ctx("agent-a"), &first).unwrap();
+    let conflict = store
+        .apply_script_plan(&ctx("agent-b"), &second)
+        .unwrap_err();
+    assert_eq!(conflict.code(), ErrorCode::RequestConflict);
+    assert!(
+        conflict
+            .to_string()
+            .contains("board changed while script ran"),
+        "{conflict}"
+    );
+    assert_eq!(card_types(&store, 1), vec!["note"]);
+
+    // A plan without mutations commits nothing, so a stale snapshot does not matter.
+    let read_only = ApplyScriptPlan {
+        expected_board_seq: Some(snapshot_seq),
+        ..plan(&script, None, Vec::new())
+    };
+    store
+        .apply_script_plan(&ctx("agent-b"), &read_only)
+        .unwrap();
+
+    // Re-reading the board (a fresh cursor) lets the retry through.
+    let retry = ApplyScriptPlan {
+        expected_board_seq: Some(store.cursor().unwrap()),
+        ..second
+    };
+    store.apply_script_plan(&ctx("agent-b"), &retry).unwrap();
+    assert_eq!(card_types(&store, 1), vec!["note", "note"]);
+}
+
+#[test]
+fn a_script_run_receipt_is_found_before_the_script_runs_again() {
+    let mut store = setup();
+    let script = runnable(&mut store);
+    let input = plan(&script, None, vec![post(1, "note", json!({ "text": "x" }))]);
+    let key = ApplyScriptPlan {
+        board: input.board.clone(),
+        script_name: input.script_name.clone(),
+        requested_revision: input.requested_revision,
+        args: input.args.clone(),
+        proof: None,
+        ..ApplyScriptPlan::default()
+    };
+    assert_eq!(
+        store
+            .script_run_receipt(&ctx_req("agent-a", "run-1"), &key)
+            .unwrap(),
+        None
+    );
+    // No request ID means no receipt.
+    assert_eq!(
+        store.script_run_receipt(&ctx("agent-a"), &key).unwrap(),
+        None
+    );
+    let applied = store
+        .apply_script_plan(&ctx_req("agent-a", "run-1"), &input)
+        .unwrap();
+    assert_eq!(
+        store
+            .script_run_receipt(&ctx_req("agent-a", "run-1"), &key)
+            .unwrap(),
+        Some(applied)
+    );
+    let other_args = ApplyScriptPlan {
+        args: json!({ "different": true }),
+        ..key.clone()
+    };
+    assert_eq!(
+        store
+            .script_run_receipt(&ctx_req("agent-a", "run-1"), &other_args)
+            .unwrap_err()
+            .code(),
+        ErrorCode::RequestConflict
+    );
+    // Receipts belong to one actor.
+    assert_eq!(
+        store
+            .script_run_receipt(&ctx_req("agent-b", "run-1"), &key)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn an_identical_publish_retry_ignores_newly_resolved_dependencies() {
+    let mut store = setup();
+    let lib_v1 = publish(
+        &mut store,
+        "lib.util",
+        ScriptKind::Library,
+        "return {}\n",
+        Vec::new(),
+    )
+    .unwrap();
+    let source = "local util = require(\"lib.util\")\n\nreturn function()\n\treturn util\nend\n";
+    let request = |dependencies| PublishScript {
+        board: BOARD.into(),
+        name: "app.main".into(),
+        kind: ScriptKind::Runnable,
+        source: source.into(),
+        digest: digest(source),
+        dependencies,
+    };
+    let first = store
+        .publish_script_revision(
+            &ctx_req("agent-a", "pub-1"),
+            &request(vec![locked(&lib_v1)]),
+        )
+        .unwrap();
+    // The library moves on; a retry of the same publish resolves the newer revision.
+    let lib_v2 = publish(
+        &mut store,
+        "lib.util",
+        ScriptKind::Library,
+        "return { v = 2 }\n",
+        Vec::new(),
+    )
+    .unwrap();
+    let retry = request(vec![locked(&lib_v2)]);
+    assert_eq!(
+        store
+            .publish_receipt(&ctx_req("agent-a", "pub-1"), &retry)
+            .unwrap(),
+        Some(first.clone())
+    );
+    let second = store
+        .publish_script_revision(&ctx_req("agent-a", "pub-1"), &retry)
+        .unwrap();
+    assert_eq!(second, first);
+    assert_eq!(second.dependencies, vec![locked(&lib_v1)]);
+    // Changing the source under the same request ID is still a conflict.
+    let changed = "return function() end\n";
+    let conflict = store
+        .publish_script_revision(
+            &ctx_req("agent-a", "pub-1"),
+            &PublishScript {
+                source: changed.into(),
+                digest: digest(changed),
+                dependencies: Vec::new(),
+                ..request(Vec::new())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(conflict.code(), ErrorCode::RequestConflict);
+}
+
+#[test]
+fn published_bundles_are_capped_in_total_source_size() {
+    let mut store = setup();
+    // Each library stays under the per-source limit, but together they exceed the bundle cap.
+    let chunk = slateyard_core::MAX_BUNDLE_SOURCE_BYTES / 16;
+    let mut locks = Vec::new();
+    for index in 0..17 {
+        let source = format!("return \"{}\"\n", "x".repeat(chunk.saturating_sub(16)));
+        let library = publish(
+            &mut store,
+            &format!("lib.big{index:02}"),
+            ScriptKind::Library,
+            &source,
+            Vec::new(),
+        )
+        .unwrap();
+        locks.push(locked(&library));
+    }
+    let entry = "return function() end\n";
+    assert_eq!(
+        publish(
+            &mut store,
+            "app.huge",
+            ScriptKind::Runnable,
+            entry,
+            locks.clone()
+        ),
+        Err(ErrorCode::InvalidInput)
+    );
+    locks.truncate(15);
+    assert!(
+        publish(&mut store, "app.huge", ScriptKind::Runnable, entry, locks).is_ok(),
+        "a bundle under the cap publishes"
+    );
+}
+
+#[test]
+fn a_new_hook_never_matches_events_from_before_its_approval() {
+    let mut store = setup();
+    runnable(&mut store);
+    post_note(&mut store, 1, "before the hook");
+    let before = store.cursor().unwrap();
+    let hook = add_hook(&mut store, "late", "card.posted");
+    let board_id = store
+        .list_events_since(&EventQuery::default())
+        .unwrap()
+        .remove(0)
+        .board_id;
+    // A dispatcher backlog still holding the older event must not run the new hook on it.
+    assert!(
+        store
+            .list_matching_hooks(&board_id, "card.posted", Some("general"), before)
+            .unwrap()
+            .is_empty()
+    );
+    post_note(&mut store, 1, "after the hook");
+    let after = store.cursor().unwrap();
+    assert_eq!(
+        store
+            .list_matching_hooks(&board_id, "card.posted", Some("general"), after)
+            .unwrap(),
+        vec![hook]
+    );
+}
+
+#[test]
+fn snapshot_card_queries_filter_order_and_limit_in_sql() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.db");
+    let clock = SimClock::new();
+    let mut store = BoardStore::open(&path, clock.clone(), SimIds::new()).unwrap();
+    seed(&mut store);
+    for text in ["n1", "n2", "n3"] {
+        post_note(&mut store, 1, text);
+        store
+            .post_card(
+                &ctx("human"),
+                &PostCard {
+                    board: BOARD.into(),
+                    thread: n(1),
+                    card_type: "question".into(),
+                    data: json!({ "text": format!("q-{text}") }),
+                    proof: None,
+                },
+            )
+            .unwrap();
+    }
+    let snapshot = ReadSnapshot::open(&path, BOARD, slateyard_model::Clock::now(&*clock)).unwrap();
+    let texts = |cards: Vec<slateyard_model::Card>| -> Vec<String> {
+        cards
+            .into_iter()
+            .map(|card| {
+                card.data
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+    assert_eq!(
+        texts(snapshot.cards(n(1), Some("note"), true, Some(1)).unwrap()),
+        ["n3"]
+    );
+    assert_eq!(
+        texts(snapshot.cards(n(1), Some("note"), false, Some(2)).unwrap()),
+        ["n1", "n2"]
+    );
+    assert_eq!(
+        texts(snapshot.cards(n(1), Some("question"), true, None).unwrap()),
+        ["q-n3", "q-n2", "q-n1"]
+    );
+    assert_eq!(snapshot.cards(n(1), None, false, None).unwrap().len(), 6);
+    assert!(
+        snapshot
+            .cards(n(1), Some("note"), true, Some(0))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        snapshot
+            .cards(n(1), Some("missing"), true, Some(5))
+            .unwrap()
+            .is_empty()
     );
 }

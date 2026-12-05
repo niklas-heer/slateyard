@@ -40,6 +40,24 @@ pub fn age(created_at_ms: i64, now_ms: i64) -> String {
     }
 }
 
+/// Describe a Latchrun cache expiry, given as decimal Unix seconds, relative to `now_ms`
+/// (for example, `in 14m 22s`). Text that is not a timestamp is shown as is.
+#[must_use]
+pub fn cache_expiry(expires_at: &str, now_ms: i64) -> String {
+    let whole = expires_at.split('.').next().unwrap_or(expires_at);
+    let Some(expires_ms) = whole
+        .parse::<i64>()
+        .ok()
+        .and_then(|secs| secs.checked_mul(1_000))
+    else {
+        return expires_at.to_owned();
+    };
+    match u64::try_from(expires_ms.saturating_sub(now_ms)) {
+        Ok(ms) if ms >= 1_000 => format!("in {}", duration_ms(ms)),
+        _ => "now".to_owned(),
+    }
+}
+
 /// Shorten a commit SHA or digest for display, keeping the full value when it is short.
 #[must_use]
 pub fn short_hash(hash: &str) -> &str {
@@ -108,6 +126,13 @@ pub fn hook_run_class(status: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_expiry_counts_down_from_unix_seconds() {
+        assert_eq!(cache_expiry("1000.25", 100_000), "in 15m 00s");
+        assert_eq!(cache_expiry("90", 100_000), "now");
+        assert_eq!(cache_expiry("soon", 0), "soon");
+    }
 
     #[test]
     fn durations_render_compactly() {

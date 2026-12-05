@@ -5,9 +5,10 @@ use std::fmt::Write as _;
 use serde::Serialize;
 use slateyard_api::{ActiveThreadStatus, ApiError, AttentionItem, DoctorCheck, Response};
 use slateyard_model::{
-    Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, Hook, HookRun, LeaseAttempt,
-    LeaseProof, ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle, SessionState, Thread,
-    ThreadNumber, WorktreeBinding,
+    Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, EventSeq, Hook, HookRun,
+    LatchrunAliasRecord, LatchrunExecResult, LatchrunSessionInfo, LeaseAttempt, LeaseProof,
+    ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle, SessionState, Thread, ThreadNumber,
+    WorktreeBinding,
 };
 
 use crate::duration::format_millis;
@@ -192,7 +193,8 @@ pub fn response_text(response: &Response) -> String {
             cursor,
             active,
             attention,
-        } => format!("{}\ncursor: {cursor}", status_text(active, attention)),
+            latchrun_sessions,
+        } => status_response_text(*cursor, active, attention, latchrun_sessions),
         Response::Attach { thread, attach } => format!(
             "thread {thread}: {} {}",
             clean(&attach.program),
@@ -204,6 +206,24 @@ pub fn response_text(response: &Response) -> String {
             format!("backup written to {}", clean(destination))
         }
         Response::ShuttingDown => "daemon shutting down".to_owned(),
+        Response::ScriptPublished { .. }
+        | Response::Scripts { .. }
+        | Response::ScriptDetail { .. }
+        | Response::ScriptRan { .. }
+        | Response::Hook { .. }
+        | Response::Hooks { .. }
+        | Response::HookRemoved { .. } => script_response_text(response),
+        Response::LatchrunAlias { .. }
+        | Response::LatchrunAliases { .. }
+        | Response::LatchrunAliasRemoved { .. }
+        | Response::LatchrunSessions { .. }
+        | Response::LatchrunExecuted { .. } => latchrun_response_text(response),
+    }
+}
+
+/// Text for the script and hook responses; other responses are rendered by [`response_text`].
+fn script_response_text(response: &Response) -> String {
+    match response {
         Response::ScriptPublished { revision } => published_text(revision),
         Response::Scripts { scripts } => scripts_text(scripts),
         Response::ScriptDetail { package, revision } => script_detail_text(package, revision),
@@ -216,7 +236,128 @@ pub fn response_text(response: &Response) -> String {
         Response::Hook { hook } => hook_text(hook),
         Response::Hooks { hooks, recent_runs } => hooks_text(hooks, recent_runs),
         Response::HookRemoved { name } => format!("removed hook {}", clean(name)),
+        _ => String::new(),
     }
+}
+
+/// Text for the Latchrun responses; other responses are rendered by [`response_text`].
+fn latchrun_response_text(response: &Response) -> String {
+    match response {
+        Response::LatchrunAlias { alias } => format!(
+            "alias {} runs {} in Latchrun session {} (approved by {})",
+            clean(&alias.name),
+            argv_text(&alias.argv),
+            clean(&alias.session),
+            clean(&alias.approved_by)
+        ),
+        Response::LatchrunAliases { aliases } => aliases_text(aliases),
+        Response::LatchrunAliasRemoved { name } => format!("removed alias {}", clean(name)),
+        Response::LatchrunSessions { sessions } => latchrun_sessions_text(sessions),
+        Response::LatchrunExecuted {
+            alias,
+            operation_id,
+            outcome,
+            policy_denied_card,
+        } => exec_text(alias, operation_id, outcome, policy_denied_card.as_ref()),
+        _ => String::new(),
+    }
+}
+
+fn status_response_text(
+    cursor: EventSeq,
+    active: &[ActiveThreadStatus],
+    attention: &[AttentionItem],
+    sessions: &[LatchrunSessionInfo],
+) -> String {
+    format!(
+        "{}{}\ncursor: {cursor}",
+        status_text(active, attention),
+        status_sessions_text(sessions)
+    )
+}
+
+fn argv_text(argv: &[String]) -> String {
+    clean(&argv.join(" "))
+}
+
+fn aliases_text(aliases: &[LatchrunAliasRecord]) -> String {
+    let rows: Vec<_> = aliases
+        .iter()
+        .map(|alias| {
+            vec![
+                clean(&alias.name),
+                clean(&alias.session),
+                dash(alias.worktree_root_prefix.as_deref().map(clean)),
+                argv_text(&alias.argv),
+            ]
+        })
+        .collect();
+    table_or(
+        "no Latchrun aliases",
+        &["NAME", "SESSION", "WORKTREE ROOT", "COMMAND"],
+        &rows,
+    )
+}
+
+fn latchrun_sessions_text(sessions: &[LatchrunSessionInfo]) -> String {
+    let rows: Vec<_> = sessions
+        .iter()
+        .map(|session| {
+            vec![
+                clean(&session.name),
+                clean(&session.state),
+                if session.unattended { "yes" } else { "no" }.to_owned(),
+                clean(&session.command_scope),
+                dash(session.cache_expires_at.as_deref().map(clean)),
+            ]
+        })
+        .collect();
+    table_or(
+        "no Latchrun sessions",
+        &["SESSION", "STATE", "UNATTENDED", "SCOPE", "CACHE EXPIRES"],
+        &rows,
+    )
+}
+
+fn status_sessions_text(sessions: &[LatchrunSessionInfo]) -> String {
+    if sessions.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\nLatchrun sessions:\n{}",
+        latchrun_sessions_text(sessions)
+    )
+}
+
+fn exec_text(
+    alias: &str,
+    operation_id: &str,
+    outcome: &LatchrunExecResult,
+    denied: Option<&Card>,
+) -> String {
+    let result = match outcome {
+        LatchrunExecResult::Completed { exit_code } => format!("exited with status {exit_code}"),
+        LatchrunExecResult::PolicyDenied { reason } => {
+            format!("refused by Latchrun policy: {}", clean(reason))
+        }
+        LatchrunExecResult::UnknownOutcome { reason } => format!(
+            "outcome unknown, check Latchrun before retrying: {}",
+            clean(reason)
+        ),
+    };
+    let mut text = format!(
+        "{} (operation {}) {result}",
+        clean(alias),
+        clean(operation_id)
+    );
+    if let Some(card) = denied {
+        let _ = write!(
+            text,
+            "\nposted policy_denied card on thread {}",
+            card.thread_number
+        );
+    }
+    text
 }
 
 fn dependencies_text(revision: &ScriptRevision) -> String {
@@ -607,6 +748,20 @@ fn status_text(active: &[ActiveThreadStatus], attention: &[AttentionItem]) -> St
             "\n\nneeds attention:\n{}",
             table(&["BOARD", "#", "KIND", "SUMMARY"], &rows)
         );
+    }
+    for item in active {
+        if let Some(preview) = item
+            .session_preview
+            .as_deref()
+            .filter(|tail| !tail.is_empty())
+        {
+            let _ = write!(
+                text,
+                "\n\nthread {} terminal:\n  {}",
+                item.thread.number,
+                clean_block(preview, "  ")
+            );
+        }
     }
     text
 }

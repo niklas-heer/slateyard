@@ -139,7 +139,7 @@ fn admission_gate(
     Ok(Gate::Open)
 }
 
-fn effect_by_id(conn: &Connection, effect_id: &EffectId) -> CoreResult<EffectIntent> {
+pub(super) fn effect_by_id(conn: &Connection, effect_id: &EffectId) -> CoreResult<EffectIntent> {
     conn.query_row(
         &format!("SELECT {EFFECT_COLUMNS} FROM effect_intents WHERE id = ?1"),
         [effect_id.as_str()],
@@ -154,7 +154,7 @@ fn effect_by_id(conn: &Connection, effect_id: &EffectId) -> CoreResult<EffectInt
 /// Store a new status (and optional outcome) on `intent` and log `effect.updated`.
 ///
 /// The caller has already checked that the transition is allowed.
-fn set_status_in_tx(
+pub(super) fn set_status_in_tx(
     conn: &Connection,
     env: &TxEnv<'_>,
     intent: &mut EffectIntent,

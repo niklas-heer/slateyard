@@ -106,9 +106,65 @@ pub enum Command {
     /// Run approved scripts automatically on board events
     #[command(subcommand)]
     Hook(HookCommand),
+    /// Run an approved Latchrun alias as the lease holder (status only, never output)
+    Exec(ExecArgs),
+    /// Manage Latchrun aliases and inspect Latchrun sessions
+    #[command(subcommand)]
+    Latchrun(LatchrunCommand),
+    /// Open the desktop board (`slateyard-ui`) in the background
+    Ui,
     /// Manage the background daemon
     #[command(subcommand)]
     Daemon(DaemonCommand),
+}
+
+/// Arguments of `exec`.
+#[derive(Debug, Args)]
+pub struct ExecArgs {
+    /// Alias to run, as listed by `slateyard latchrun alias list`
+    pub alias: String,
+    /// Thread number (defaults to `SLATEYARD_THREAD` or the proof's thread)
+    #[arg(value_parser = parse_thread)]
+    pub thread: Option<ThreadNumber>,
+    /// Lease proof: a file path or inline JSON
+    #[arg(long, value_name = "PATH|JSON")]
+    pub proof: Option<String>,
+}
+
+/// `latchrun` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum LatchrunCommand {
+    /// Manage the commands agents may run through Latchrun
+    #[command(subcommand)]
+    Alias(LatchrunAliasCommand),
+    /// List the sessions of the local Latchrun service
+    Sessions,
+}
+
+/// `latchrun alias` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum LatchrunAliasCommand {
+    /// Approve one exact command in one Latchrun session under a name
+    Add {
+        /// Alias name agents pass to `slateyard exec`
+        name: String,
+        /// Latchrun session name or ID
+        #[arg(long, value_name = "SESSION")]
+        session: String,
+        /// Only allow worktrees inside this directory
+        #[arg(long, value_name = "PATH")]
+        worktree_root: Option<PathBuf>,
+        /// Exact command; the first word must be an absolute executable path
+        #[arg(last = true, required = true, value_name = "ARGV")]
+        argv: Vec<String>,
+    },
+    /// List aliases
+    List,
+    /// Remove an alias
+    Remove {
+        /// Alias name
+        name: String,
+    },
 }
 
 /// Arguments of `claim`.

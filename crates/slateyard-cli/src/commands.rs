@@ -9,13 +9,14 @@ use slateyard_api::{Request, Response};
 use slateyard_client::SlateyardClient;
 use slateyard_client::paths::REPO_CONFIG_FILE;
 use slateyard_model::{
-    AttachSpec, ErrorCode, EventSeq, LeaseProof, PROGRESS_CARD_TYPES, ScriptKind, ThreadNumber,
+    AttachSpec, ErrorCode, EventSeq, LatchrunExecResult, LeaseProof, PROGRESS_CARD_TYPES,
+    ScriptKind, ThreadNumber,
 };
 
 use crate::cli::{
-    BoardCommand, ChannelCommand, ClaimArgs, Cli, Command, DaemonCommand, HookCommand, PostArgs,
-    ReleaseArgs, RenewArgs, RunArgs, RunnerArg, SchemaCommand, ScriptCommand, ThreadCommand,
-    WaitArgs, parse_thread,
+    BoardCommand, ChannelCommand, ClaimArgs, Cli, Command, DaemonCommand, ExecArgs, HookCommand,
+    LatchrunAliasCommand, LatchrunCommand, PostArgs, ReleaseArgs, RenewArgs, RunArgs, RunnerArg,
+    SchemaCommand, ScriptCommand, ThreadCommand, WaitArgs, parse_thread,
 };
 use crate::context::{Context, THREAD_ENV, env_text};
 use crate::error::CliError;
@@ -75,6 +76,9 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Command::Run(args) => run_script(&context, args),
         Command::Script(command) => script(&context, command),
         Command::Hook(command) => hook(&context, command),
+        Command::Exec(args) => exec(&context, &args),
+        Command::Latchrun(command) => latchrun(&context, command),
+        Command::Ui => ui(&context),
         Command::Daemon(command) => daemon(&context, &command),
     }
 }
@@ -722,6 +726,137 @@ fn hook(context: &Context, command: HookCommand) -> Result<Outcome, CliError> {
             HookCommand::Remove { name } => Request::RemoveHook { board, name },
         })
     })
+}
+
+fn exec(context: &Context, args: &ExecArgs) -> Result<Outcome, CliError> {
+    let lease = guarded(context, args.thread, args.proof.as_deref())?;
+    let response = lease.client.call(Request::ExecLatchrun {
+        board: lease.board,
+        thread: lease.thread,
+        alias: args.alias.clone(),
+        proof: lease.proof,
+    })?;
+    let mut outcome = render(context, &response)?;
+    if let Response::LatchrunExecuted {
+        outcome: result, ..
+    } = &response
+    {
+        outcome.exit_code = exec_exit_code(result);
+    }
+    Ok(outcome)
+}
+
+/// `exec` exits with the command's own status; a refusal or an unknown outcome exits 1.
+fn exec_exit_code(result: &LatchrunExecResult) -> u8 {
+    match result {
+        LatchrunExecResult::Completed { exit_code } => u8::try_from(*exit_code).unwrap_or(1),
+        LatchrunExecResult::PolicyDenied { .. } | LatchrunExecResult::UnknownOutcome { .. } => 1,
+    }
+}
+
+fn latchrun(context: &Context, command: LatchrunCommand) -> Result<Outcome, CliError> {
+    match command {
+        LatchrunCommand::Sessions => {
+            let client = context.client(context.explicit_agent()?);
+            send(context, &client, Request::ListLatchrunSessions)
+        }
+        LatchrunCommand::Alias(command) => {
+            let worktree_root = match &command {
+                LatchrunAliasCommand::Add {
+                    worktree_root: Some(root),
+                    ..
+                } => Some(utf8_path(&context.cwd.join(root))?),
+                LatchrunAliasCommand::Add { .. }
+                | LatchrunAliasCommand::List
+                | LatchrunAliasCommand::Remove { .. } => None,
+            };
+            on_board(context, |board| {
+                Ok(match command {
+                    LatchrunAliasCommand::Add {
+                        name,
+                        session,
+                        argv,
+                        ..
+                    } => Request::AddLatchrunAlias {
+                        board,
+                        name,
+                        session,
+                        argv,
+                        worktree_root_prefix: worktree_root,
+                    },
+                    LatchrunAliasCommand::List => Request::ListLatchrunAliases { board },
+                    LatchrunAliasCommand::Remove { name } => {
+                        Request::RemoveLatchrunAlias { board, name }
+                    }
+                })
+            })
+        }
+    }
+}
+
+/// File name of the desktop board executable.
+const UI_BINARY: &str = "slateyard-ui";
+
+/// The desktop board next to this executable, else the first one on `PATH`.
+fn locate_ui() -> Option<std::path::PathBuf> {
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(UI_BINARY)))
+        .filter(|candidate| candidate.is_file());
+    sibling.or_else(|| {
+        std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(UI_BINARY))
+                .find(|candidate| candidate.is_absolute() && candidate.is_file())
+        })
+    })
+}
+
+/// Start the desktop board detached from this terminal and return right away.
+fn ui(context: &Context) -> Result<Outcome, CliError> {
+    let program = locate_ui().ok_or_else(|| {
+        CliError::new(
+            ErrorCode::NotFound,
+            format!(
+                "{UI_BINARY} is not installed next to slateyard or on PATH; build it with \
+                 `cargo build --release -p slateyard-ui` (needs webkit2gtk and libxdo on Linux)"
+            ),
+        )
+    })?;
+    let mut command = Process::new(&program);
+    if let Some(socket) = &context.global.socket {
+        command.arg("--socket").arg(context.cwd.join(socket));
+    }
+    if let Some(board) = &context.global.board {
+        command.arg("--board").arg(board);
+    }
+    if let Some(agent) = context.explicit_agent()? {
+        command.arg("--actor").arg(agent);
+    }
+    let child = command
+        .current_dir(&context.cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            CliError::new(
+                ErrorCode::Unavailable,
+                format!("cannot start {}: {error}", program.display()),
+            )
+        })?;
+    let pid = child.id();
+    // Reap the window process when it closes, without blocking this command.
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+    let text = if context.global.json {
+        output::to_json(&serde_json::json!({ "ui": program.display().to_string(), "pid": pid }))?
+    } else {
+        format!("opened {} (pid {pid})", program.display())
+    };
+    Ok(Outcome::success(text))
 }
 
 fn daemon(context: &Context, command: &DaemonCommand) -> Result<Outcome, CliError> {

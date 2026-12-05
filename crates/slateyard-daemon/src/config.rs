@@ -61,6 +61,10 @@ pub struct DaemonArgs {
     /// then on `PATH`]
     #[arg(long, value_name = "PATH")]
     pub lua_worker: Option<PathBuf>,
+    /// Latchrun runtime directory holding its `service.sock` [default:
+    /// `LATCHRUN_RUNTIME_DIR`, then `/tmp/latchrun-<uid>`]
+    #[arg(long, value_name = "PATH")]
+    pub latchrun_runtime_dir: Option<PathBuf>,
 }
 
 /// Fully resolved daemon configuration with absolute paths.
@@ -84,6 +88,8 @@ pub struct DaemonConfig {
     pub default_actor: String,
     /// Confined Lua worker executable.
     pub lua_worker: PathBuf,
+    /// Latchrun runtime directory.
+    pub latchrun_runtime_dir: PathBuf,
 }
 
 impl DaemonArgs {
@@ -124,6 +130,10 @@ impl DaemonArgs {
             sweep_interval: Duration::from_millis(self.sweep_interval_ms),
             default_actor: default_actor(std::env::var_os("USER")),
             lua_worker,
+            latchrun_runtime_dir: match self.latchrun_runtime_dir {
+                Some(path) => absolute(&path)?,
+                None => slateyard_latchrun::default_runtime_dir(),
+            },
         })
     }
 }

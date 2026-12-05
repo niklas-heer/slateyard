@@ -4699,6 +4699,7 @@ dependencies = [
  "slateyard-api",
  "slateyard-client",
  "slateyard-core",
+ "slateyard-latchrun",
  "slateyard-lua",
  "slateyard-model",
  "slateyard-workbench",

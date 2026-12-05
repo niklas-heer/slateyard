@@ -630,7 +630,7 @@ fn runner_without_worktree_gets_a_private_proof_file() {
         "/bin/sh".to_owned(),
         "-c".to_owned(),
         format!(
-            "cp \"$SLATEYARD_PROOF_PATH\" '{}' && sleep 30",
+            "cp \"$SLATEYARD_PROOF_PATH\" '{}' && echo preview-marker && sleep 30",
             path_str(&copy)
         ),
     ];
@@ -638,10 +638,10 @@ fn runner_without_worktree_gets_a_private_proof_file() {
     assert!(claimed.worktree.is_none(), "a plain board has no worktree");
     let session = claimed.session.clone().expect("tmux session");
 
-    let deadline = deadline(READY_TIMEOUT);
+    let proof_deadline = deadline(READY_TIMEOUT);
     while !copy.is_file() {
         assert!(
-            Instant::now() < deadline,
+            Instant::now() < proof_deadline,
             "the session never read its proof"
         );
         thread::sleep(POLL);
@@ -649,6 +649,25 @@ fn runner_without_worktree_gets_a_private_proof_file() {
     let seen: LeaseProof =
         serde_json::from_str(&fs::read_to_string(&copy).expect("copied proof")).expect("proof");
     assert_eq!(seen, claimed.proof);
+
+    // Status carries a read-only tail of the runner's terminal.
+    let preview_deadline = deadline(READY_TIMEOUT);
+    loop {
+        let status = client.status(Some("plain")).expect("status");
+        let preview = status
+            .active
+            .first()
+            .and_then(|active| active.session_preview.clone())
+            .unwrap_or_default();
+        if preview.contains("preview-marker") {
+            break;
+        }
+        assert!(
+            Instant::now() < preview_deadline,
+            "the session preview never showed the output: {preview:?}"
+        );
+        thread::sleep(POLL);
+    }
     let proof_file = harness
         .root()
         .join("data")

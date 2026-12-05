@@ -10,8 +10,8 @@ use std::time::Instant;
 use slateyard_api::{ActiveThreadStatus, AttentionItem};
 use slateyard_client::{ClientError, ScriptDetail, SlateyardClient, ThreadDetail, ThreadFilter};
 use slateyard_model::{
-    AttachSpec, Board, Channel, ErrorCode, EventSeq, Hook, HookId, HookRun, LeaseSummary,
-    RunnerKind, ScriptPackage, SessionState, Thread, ThreadNumber, ThreadState,
+    AttachSpec, Board, Channel, ErrorCode, EventSeq, Hook, HookId, HookRun, LatchrunSessionInfo,
+    LeaseSummary, RunnerKind, ScriptPackage, SessionState, Thread, ThreadNumber, ThreadState,
 };
 
 use crate::lease;
@@ -132,6 +132,8 @@ pub struct UiSnapshot {
     pub active: Vec<ActiveThreadStatus>,
     /// Items waiting on a human.
     pub attention: Vec<AttentionItem>,
+    /// Sessions of the local Latchrun service, empty when it is not running.
+    pub latchrun_sessions: Vec<LatchrunSessionInfo>,
     /// Detail of the requested thread, when it exists on the selected board.
     pub detail: Option<ThreadDetail>,
     /// Published Lua packages.
@@ -153,6 +155,7 @@ impl Default for UiSnapshot {
             threads: Vec::new(),
             active: Vec::new(),
             attention: Vec::new(),
+            latchrun_sessions: Vec::new(),
             detail: None,
             scripts: Vec::new(),
             hooks: Vec::new(),
@@ -222,6 +225,7 @@ pub fn load_snapshot(
         threads,
         active: status.active,
         attention: status.attention,
+        latchrun_sessions: status.latchrun_sessions,
         detail,
         scripts,
         hooks: hooks.hooks,
@@ -320,6 +324,8 @@ pub struct SessionRow {
     pub session_state: Option<SessionState>,
     /// Live countdown.
     pub countdown: Option<Countdown>,
+    /// Last lines of the runner's terminal, read-only.
+    pub preview: Option<String>,
 }
 
 /// Attach command fetched for a runner session.
@@ -547,9 +553,19 @@ impl UiState {
                     has_session: session.is_some(),
                     session_state: active.session_state.clone(),
                     countdown: lease.map(|lease| self.countdown(lease, now)),
+                    preview: active
+                        .session_preview
+                        .clone()
+                        .filter(|preview| !preview.trim().is_empty()),
                 }
             })
             .collect()
+    }
+
+    /// Latchrun sessions for the Sessions view.
+    #[must_use]
+    pub fn latchrun_sessions(&self) -> &[LatchrunSessionInfo] {
+        &self.snapshot.latchrun_sessions
     }
 
     /// Number of attention items (the Attention tab badge).

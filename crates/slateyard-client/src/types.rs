@@ -2,9 +2,9 @@
 
 use slateyard_api::{ActiveThreadStatus, AttentionItem};
 use slateyard_model::{
-    AttachSpec, AttemptId, Board, Card, Channel, EventSeq, Hook, HookRun, InstanceId, LeaseAttempt,
-    LeaseProof, RunnerKind, ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle, Thread,
-    ThreadNumber, ThreadState, WorktreeBinding,
+    AttachSpec, AttemptId, Board, Card, Channel, EventSeq, Hook, HookRun, InstanceId,
+    LatchrunExecResult, LatchrunSessionInfo, LeaseAttempt, LeaseProof, RunnerKind, ScriptPackage,
+    ScriptPlan, ScriptRevision, SessionHandle, Thread, ThreadNumber, ThreadState, WorktreeBinding,
 };
 
 /// Daemon liveness information.
@@ -174,6 +174,8 @@ pub struct StatusSnapshot {
     pub active: Vec<ActiveThreadStatus>,
     /// Items waiting for a human.
     pub attention: Vec<AttentionItem>,
+    /// Sessions of the local Latchrun service (empty when it is not running).
+    pub latchrun_sessions: Vec<LatchrunSessionInfo>,
 }
 
 /// Attach instructions for a thread's runner session.
@@ -261,4 +263,45 @@ pub struct HookList {
     pub hooks: Vec<Hook>,
     /// Most recent runs, newest first.
     pub recent_runs: Vec<HookRun>,
+}
+
+/// Parameters for `add_latchrun_alias`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddLatchrunAliasParams {
+    /// Board name.
+    pub board: String,
+    /// Unique alias name on the board.
+    pub name: String,
+    /// Latchrun session name or ID.
+    pub session: String,
+    /// Exact argv; the first element is the absolute executable.
+    pub argv: Vec<String>,
+    /// Absolute directory that must contain a submitting worktree.
+    pub worktree_root_prefix: Option<String>,
+}
+
+/// Parameters for `exec_latchrun`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecLatchrunParams {
+    /// Board name.
+    pub board: String,
+    /// Thread the lease guards.
+    pub thread: ThreadNumber,
+    /// Alias to run.
+    pub alias: String,
+    /// The caller's live lease proof for `thread`.
+    pub proof: LeaseProof,
+}
+
+/// Status of a Latchrun alias run. Command output is never returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatchrunExec {
+    /// Alias that ran.
+    pub alias: String,
+    /// Operation ID Latchrun recorded the submission under.
+    pub operation_id: String,
+    /// How the command ended.
+    pub outcome: LatchrunExecResult,
+    /// The secret-free card posted when Latchrun refused the command.
+    pub policy_denied_card: Option<Card>,
 }

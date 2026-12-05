@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use slateyard_model::{
-    AttemptId, Board, BoardEvent, Card, Channel, EffectIntent, Epoch, EventSeq, Hook, HookId,
-    HookRun, InstanceId, LeaseAttempt, LeaseProof, LockedDependency, ProposedMutation, RequestId,
-    RunnerKind, SchemaId, ScriptKind, ScriptPackage, ScriptPlan, ScriptRevision, Thread,
-    ThreadNumber, ThreadState,
+    AttemptId, Board, BoardEvent, Card, Channel, EffectId, EffectIntent, Epoch, EventSeq, Hook,
+    HookId, HookRun, InstanceId, LatchrunAliasRecord, LeaseAttempt, LeaseProof, LockedDependency,
+    ProposedMutation, RequestId, RunnerKind, SchemaId, ScriptKind, ScriptPackage, ScriptPlan,
+    ScriptRevision, Thread, ThreadNumber, ThreadState,
 };
 
 use crate::error::{CoreError, CoreResult};
@@ -414,6 +414,8 @@ pub enum AttentionKind {
     UnresolvedEffect,
     /// A hook run failed or its plan was rejected.
     HookFailed,
+    /// Latchrun refused an alias and nobody else has replied in the thread since.
+    PolicyDenied,
 }
 
 impl AttentionKind {
@@ -424,6 +426,7 @@ impl AttentionKind {
             Self::Question => "question",
             Self::UnresolvedEffect => "unresolved_effect",
             Self::HookFailed => "hook_failed",
+            Self::PolicyDenied => "policy_denied",
         }
     }
 }
@@ -614,9 +617,11 @@ pub struct ApplyScriptPlan {
     /// renew or release a lease.
     #[serde(skip)]
     pub hook: Option<HookTrigger>,
-    /// Event cursor of the snapshot the script read.
+    /// Event cursor of the read-only snapshot the script evaluated against. When the plan
+    /// proposes mutations, the commit fails with a conflict if any newer event on the board
+    /// committed after it, so two concurrent runs cannot both act on the same stale view.
     #[serde(skip)]
-    pub snapshot_cursor: Option<EventSeq>,
+    pub expected_board_seq: Option<EventSeq>,
 }
 
 impl ApplyScriptPlan {
@@ -646,4 +651,87 @@ pub struct PlanApplied {
     pub causal_id: String,
     /// The recorded hook run, when the plan ran as a hook.
     pub hook_run: Option<HookRun>,
+}
+
+/// Approve a Latchrun alias: one exact command in one Latchrun session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddLatchrunAlias {
+    /// Board name.
+    pub board: String,
+    /// Unique alias name on the board.
+    pub name: String,
+    /// Latchrun session name or ID.
+    pub session: String,
+    /// Exact argv; the first element is the absolute executable.
+    pub argv: Vec<String>,
+    /// Absolute directory that must contain a submitting worktree.
+    pub worktree_root_prefix: Option<String>,
+}
+
+/// Admit one Latchrun command for the holder of a live lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmitLatchrunExec {
+    /// Board name.
+    pub board: String,
+    /// Thread the lease guards.
+    pub thread: ThreadNumber,
+    /// Alias to run.
+    pub alias: String,
+    /// The caller's live lease proof for `thread`.
+    pub proof: LeaseProof,
+}
+
+/// An admitted Latchrun command, persisted before anything is submitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatchrunAdmission {
+    /// The alias, with the exact argv to submit.
+    pub alias: LatchrunAliasRecord,
+    /// The `admitted` `latchrun_exec` intent.
+    pub effect: EffectIntent,
+    /// Fresh operation ID Latchrun uses to deduplicate the submission.
+    pub operation_id: String,
+}
+
+/// How a submitted Latchrun command ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum LatchrunCompletion {
+    /// It ran to completion: the intent succeeds.
+    Completed {
+        /// Process exit code.
+        exit_code: i32,
+    },
+    /// Latchrun refused it: the intent fails and a `policy_denied` card is posted.
+    PolicyDenied {
+        /// Explanation without argv or output.
+        reason: String,
+    },
+    /// It may or may not have run: the intent becomes `unresolved` and is never replayed.
+    Unknown {
+        /// Explanation without argv or output.
+        reason: String,
+    },
+    /// Nothing ran (inactive session or unavailable service): the intent fails.
+    Failed {
+        /// Explanation without argv or output.
+        reason: String,
+    },
+}
+
+/// Record the outcome of an admitted Latchrun command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompleteLatchrunExec {
+    /// The admitted `latchrun_exec` intent.
+    pub effect_id: EffectId,
+    /// How the command ended.
+    pub completion: LatchrunCompletion,
+}
+
+/// The finished intent and, for a refusal, the `policy_denied` card posted with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatchrunCompleted {
+    /// The updated intent.
+    pub effect: EffectIntent,
+    /// The secret-free card posted when Latchrun refused the command.
+    pub policy_denied_card: Option<Card>,
 }

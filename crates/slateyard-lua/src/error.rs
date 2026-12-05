@@ -73,8 +73,8 @@ impl LuaRuntimeError {
             | Self::InstructionBudget { .. }
             | Self::MemoryLimit { .. }
             | Self::MutationLimit { .. }
-            | Self::OutputTooLarge { .. }
-            | Self::Timeout { .. } => ErrorCode::ScriptError,
+            | Self::OutputTooLarge { .. } => ErrorCode::ScriptError,
+            Self::Timeout { .. } => ErrorCode::Timeout,
             Self::Snapshot { .. } => ErrorCode::Unavailable,
             Self::Protocol { .. } | Self::Worker { .. } => ErrorCode::Internal,
         }

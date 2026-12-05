@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use slateyard_api::{ApiError, PROTOCOL_VERSION, Request, RequestEnvelope, ResponseEnvelope};
 use slateyard_core::{BoardStore, SystemClock};
+use slateyard_latchrun::{LatchrunClient, UnixLatchrunClient};
 use slateyard_model::{Clock, SystemIdSource};
 use slateyard_workbench::{TmuxBackend, WorktreeManager};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -22,7 +23,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::config::DaemonConfig;
 use crate::error::{DaemonError, internal, invalid};
-use crate::service::{Service, ServiceParts};
+use crate::service::{LatchrunHandle, Service, ServiceParts};
 use crate::store::StoreActor;
 
 /// Largest request line accepted, excluding the terminating newline.
@@ -53,6 +54,19 @@ impl Daemon {
     /// Returns [`DaemonError::AlreadyRunning`] or [`DaemonError::DatabaseLocked`] when another
     /// daemon is active, and other variants when a path or the database is unusable.
     pub async fn start(config: DaemonConfig) -> Result<Self, DaemonError> {
+        let latchrun = UnixLatchrunClient::new(&config.latchrun_runtime_dir);
+        Self::start_with_latchrun(config, Arc::new(latchrun)).await
+    }
+
+    /// [`Daemon::start`] with an injected Latchrun client, for example a
+    /// [`slateyard_latchrun::MockLatchrunClient`] in tests.
+    ///
+    /// # Errors
+    /// See [`Daemon::start`].
+    pub async fn start_with_latchrun(
+        config: DaemonConfig,
+        latchrun: Arc<dyn LatchrunClient + Send + Sync>,
+    ) -> Result<Self, DaemonError> {
         let socket_dir = parent(&config.socket_path)?;
         create_private_dir(socket_dir)?;
         create_private_dir(parent(&config.db_path)?)?;
@@ -89,6 +103,7 @@ impl Daemon {
             db_path: config.db_path.clone(),
             clock,
             lua_worker: config.lua_worker.clone(),
+            latchrun: LatchrunHandle::new(latchrun),
         }));
         service
             .recover()

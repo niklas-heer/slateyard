@@ -17,7 +17,7 @@ pub use sandbox::{
     ExecutionContext, ExecutionLimits, SnapshotQuery, SnapshotReader, SnapshotReply, run_script,
 };
 pub use validate::{
-    LockedGraph, ResolvedModule, ValidatedPackage, ValidationError, source_digest,
+    LockedGraph, ModuleRequest, ResolvedModule, ValidatedPackage, ValidationError, source_digest,
     validate_package, validate_package_name, verify_dependency_graph,
 };
 pub use worker::{WorkerError, WorkerInit, WorkerMessage, WorkerSupervisor};

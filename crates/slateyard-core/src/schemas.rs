@@ -94,6 +94,20 @@ pub fn builtin_schemas() -> CoreResult<Vec<BuiltinSchema>> {
                 }
             }),
         ),
+        (
+            // Posted by the daemon when Latchrun refuses an alias. Secret-free by design: it
+            // names the alias and operation, never the argv or command output.
+            "policy_denied",
+            json!({
+                "type": "object",
+                "required": ["alias", "operation_id", "reason"],
+                "properties": {
+                    "alias": { "type": "string", "minLength": 1 },
+                    "operation_id": { "type": "string", "minLength": 1 },
+                    "reason": { "type": "string", "minLength": 1 }
+                }
+            }),
+        ),
     ];
     docs.into_iter()
         .map(|(card_type, schema)| {

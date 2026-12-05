@@ -844,6 +844,7 @@ fn status_scopes_to_the_board_unless_all() {
             cursor: EventSeq::new(3),
             active: vec![],
             attention: vec![],
+            latchrun_sessions: vec![],
         })
     };
     let sandbox = Sandbox::configured(vec![empty(), empty()]);
@@ -1151,6 +1152,95 @@ fn script_publish_reads_the_file_and_hook_add_names_the_hook() {
             script_revision: None,
             event_kind: "card.posted".to_owned(),
             channel_filter: Some("ops".to_owned()),
+        }
+    );
+}
+
+#[test]
+fn exec_sends_the_lease_and_exits_with_the_command_status() {
+    let executed = |outcome| {
+        Ok(Response::LatchrunExecuted {
+            alias: "deploy".to_owned(),
+            operation_id: "sy-1".to_owned(),
+            outcome,
+            policy_denied_card: None,
+        })
+    };
+    let sandbox = Sandbox::configured(vec![
+        executed(slateyard_model::LatchrunExecResult::Completed { exit_code: 3 }),
+        executed(slateyard_model::LatchrunExecResult::PolicyDenied {
+            reason: "outside the session scope".to_owned(),
+        }),
+    ]);
+    let inline = serde_json::to_string(&proof(42)).expect("proof");
+    let run = sandbox
+        .run(&["exec", "deploy", "42", "--proof", &inline])
+        .exits(3);
+    assert_eq!(run.stdout, "deploy (operation sy-1) exited with status 3\n");
+    let run = sandbox
+        .run(&["exec", "deploy", "42", "--proof", &inline])
+        .exits(1);
+    assert!(run.stdout.contains("refused by Latchrun policy"), "{run:?}");
+
+    let requests = sandbox.requests();
+    assert_eq!(
+        requests[0].request,
+        Request::ExecLatchrun {
+            board: "app".to_owned(),
+            thread: number(42),
+            alias: "deploy".to_owned(),
+            proof: proof(42),
+        }
+    );
+}
+
+#[test]
+fn latchrun_alias_add_passes_the_exact_argv_after_the_separator() {
+    let argv = vec![
+        "/usr/bin/make".to_owned(),
+        "deploy".to_owned(),
+        "--dry-run".to_owned(),
+    ];
+    let sandbox = Sandbox::configured(vec![Ok(Response::LatchrunAlias {
+        alias: slateyard_model::LatchrunAliasRecord {
+            id: slateyard_model::LatchrunAliasId::new("alias-1").expect("id"),
+            board_id: BoardId::new("board-1").expect("id"),
+            name: "deploy".to_owned(),
+            session: "work".to_owned(),
+            argv: argv.clone(),
+            repo_common_dir: None,
+            worktree_root_prefix: None,
+            approved_by: "human".to_owned(),
+            created_at_ms: 0,
+        },
+    })]);
+    let run = sandbox
+        .run(&[
+            "latchrun",
+            "alias",
+            "add",
+            "deploy",
+            "--session",
+            "work",
+            "--",
+            "/usr/bin/make",
+            "deploy",
+            "--dry-run",
+        ])
+        .ok();
+    assert_eq!(
+        run.stdout,
+        "alias deploy runs /usr/bin/make deploy --dry-run in Latchrun session work (approved by human)\n"
+    );
+    let requests = sandbox.requests();
+    assert_eq!(
+        requests[0].request,
+        Request::AddLatchrunAlias {
+            board: "app".to_owned(),
+            name: "deploy".to_owned(),
+            session: "work".to_owned(),
+            argv,
+            worktree_root_prefix: None,
         }
     );
 }

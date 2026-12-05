@@ -71,6 +71,9 @@ pub enum CoreError {
         /// Reused request ID.
         request_id: String,
     },
+    /// The board changed underneath an optimistic operation; the caller may retry.
+    #[error("conflict: {0}")]
+    Conflict(String),
     /// An entity with the same unique key already exists.
     #[error("{entity} already exists: {key}")]
     AlreadyExists {
@@ -107,7 +110,7 @@ impl CoreError {
             Self::LeaseHeld { .. } => ErrorCode::LeaseHeld,
             Self::LeaseExpired { .. } => ErrorCode::LeaseExpired,
             Self::LeaseStale { .. } => ErrorCode::LeaseStale,
-            Self::RequestConflict { .. } => ErrorCode::RequestConflict,
+            Self::RequestConflict { .. } | Self::Conflict(_) => ErrorCode::RequestConflict,
             Self::AlreadyExists { .. } => ErrorCode::AlreadyExists,
             Self::Busy(_) => ErrorCode::Unavailable,
             Self::Io(_) => ErrorCode::Io,
@@ -152,6 +155,7 @@ impl CoreError {
                 Some(json!({ "actor": actor, "request_id": request_id }))
             }
             Self::InvalidInput(_)
+            | Self::Conflict(_)
             | Self::Busy(_)
             | Self::Sqlite(_)
             | Self::Json(_)

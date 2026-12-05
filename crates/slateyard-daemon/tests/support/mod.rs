@@ -258,6 +258,8 @@ pub fn isolate(command: &mut Command, root: &Path) {
     }
     command
         .env("SLATEYARD_DATA_DIR", root.join("data"))
+        // Never reach a Latchrun service the developer has running.
+        .env("LATCHRUN_RUNTIME_DIR", root.join("latchrun"))
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "Slateyard E2E")

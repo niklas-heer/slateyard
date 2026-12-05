@@ -10,7 +10,7 @@ use super::BoardStore;
 use super::boards::{validate_label, validate_name};
 use super::hooks::{NewHookRun, extend_ancestry, insert_hook_run, live_hook, stamp_events};
 use super::leases::{release_in_tx, renew_in_tx, ttl_ms, verify_live_proof};
-use super::rows::{TxEnv, board_by_name, current_cursor, resolve_schema, thread_row};
+use super::rows::{TxEnv, board_by_name, board_cursor, current_cursor, resolve_schema, thread_row};
 use super::threads::{label_in_tx, post_in_tx};
 use crate::error::{CoreError, CoreResult};
 use crate::schemas::validate_payload;
@@ -159,6 +159,14 @@ fn apply_in_tx(
 ) -> CoreResult<PlanApplied> {
     let board = board_by_name(tx, &input.board)?;
     let start = current_cursor(tx)?;
+    if !input.mutations.is_empty()
+        && let Some(expected) = input.expected_board_seq
+        && board_cursor(tx, &board.id)? > expected
+    {
+        return Err(CoreError::Conflict(
+            "board changed while script ran; retry".to_owned(),
+        ));
+    }
     let run_id = HookRunId::new(env.ids.next_ulid())?;
     let ancestry = match &input.hook {
         Some(trigger) => extend_ancestry(&trigger.ancestry, &trigger.hook_id)?,
@@ -237,6 +245,23 @@ fn apply_in_tx(
 }
 
 impl BoardStore {
+    /// The saved outcome of an earlier `apply_script_plan` with `ctx`'s request ID.
+    ///
+    /// The daemon checks this before running a script again, so an identical retry returns
+    /// the first outcome without re-evaluating Lua. Only the request fields of `input`
+    /// (board, script name, requested revision, arguments, and proof) are compared.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::RequestConflict`] if the request ID was used for a different
+    /// request, or a storage error.
+    pub fn script_run_receipt(
+        &self,
+        ctx: &WriteContext,
+        input: &ApplyScriptPlan,
+    ) -> CoreResult<Option<PlanApplied>> {
+        self.lookup_receipt(ctx, "apply_script_plan", input)
+    }
+
     /// Validate and commit every mutation of a script plan in one `BEGIN IMMEDIATE`
     /// transaction.
     ///
@@ -248,9 +273,14 @@ impl BoardStore {
     /// fails, nothing is committed. Every event the plan emits carries the run's causal ID
     /// and ancestry; a hook's successful run is recorded in the same transaction.
     ///
+    /// A plan with mutations commits only if no event on the board committed after
+    /// `input.expected_board_seq` (the snapshot the script read), checked under the write
+    /// lock. A plan that read a stale board fails with a retryable conflict instead.
+    ///
     /// # Errors
     /// Returns the first failing mutation's error (schema, lease, not-found, or invalid
-    /// input), [`CoreError::AlreadyExists`] if the hook already ran for the event, and
+    /// input), [`CoreError::AlreadyExists`] if the hook already ran for the event,
+    /// [`CoreError::Conflict`] if the board changed after the snapshot, and
     /// [`CoreError::Busy`] if a pinned schema changed.
     pub fn apply_script_plan(
         &mut self,

@@ -20,6 +20,8 @@ pub use config::{
 };
 pub use error::DaemonError;
 pub use server::{Daemon, MAX_REQUEST_BYTES};
+pub use service::LatchrunHandle;
+pub use slateyard_latchrun::{LatchrunClient, MockLatchrunClient, UnixLatchrunClient};
 
 /// Start a daemon and serve until a `shutdown` request arrives or `stop` completes.
 ///

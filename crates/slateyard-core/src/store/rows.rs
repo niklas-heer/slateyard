@@ -96,6 +96,7 @@ pub fn parse_effect_kind(raw: &str) -> CoreResult<EffectKind> {
         "runner_start" => Ok(EffectKind::RunnerStart),
         "runner_stop" => Ok(EffectKind::RunnerStop),
         "worktree_cleanup" => Ok(EffectKind::WorktreeCleanup),
+        "latchrun_exec" => Ok(EffectKind::LatchrunExec),
         other => Err(CoreError::internal(format!(
             "unknown effect kind `{other}`"
         ))),
@@ -597,12 +598,37 @@ pub fn query_attempts(
 // ---------------------------------------------------------------------------
 
 pub fn thread_cards(conn: &Connection, thread: &ThreadRow) -> CoreResult<Vec<Card>> {
-    let mut stmt = conn.prepare(
+    query_thread_cards(conn, thread, &CardQuery::default())
+}
+
+/// Filter, order, and page of a card query, applied in SQL.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CardQuery<'a> {
+    /// Only cards of this type.
+    pub card_type: Option<&'a str>,
+    /// Newest first instead of oldest first.
+    pub newest_first: bool,
+    /// Most cards to return.
+    pub limit: Option<u32>,
+}
+
+/// Cards on a thread, filtered by type, ordered, and limited inside `SQLite`, so asking for
+/// the latest card never decodes the whole thread.
+pub fn query_thread_cards(
+    conn: &Connection,
+    thread: &ThreadRow,
+    query: &CardQuery<'_>,
+) -> CoreResult<Vec<Card>> {
+    let order = if query.newest_first { "DESC" } else { "ASC" };
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, card_type, schema_id, actor, attempt_id, data_json, created_at_ms
-         FROM cards WHERE thread_id = ?1 ORDER BY rowid",
-    )?;
+         FROM cards WHERE thread_id = ?1 AND (?2 IS NULL OR card_type = ?2)
+         ORDER BY rowid {order} LIMIT ?3"
+    ))?;
+    // SQLite treats a negative LIMIT as "no limit".
+    let limit = query.limit.map_or(-1, i64::from);
     let raws = stmt
-        .query_map([thread.id.as_str()], |row| {
+        .query_map(params![thread.id.as_str(), query.card_type, limit], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -702,6 +728,16 @@ pub fn insert_event(
         conn.last_insert_rowid(),
         "event seq",
     )?))
+}
+
+/// Sequence of the newest event on one board (`0` when it has none).
+pub fn board_cursor(conn: &Connection, board_id: &BoardId) -> CoreResult<EventSeq> {
+    let seq: i64 = conn.query_row(
+        "SELECT ifnull(max(seq), 0) FROM events WHERE board_id = ?1",
+        [board_id.as_str()],
+        |row| row.get(0),
+    )?;
+    Ok(EventSeq::new(to_u64(seq, "event seq")?))
 }
 
 pub fn current_cursor(conn: &Connection) -> CoreResult<EventSeq> {

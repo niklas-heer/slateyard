@@ -1,6 +1,6 @@
 # Slateyard
 
-> **Status: Releases 0.1 and 0.2 implemented.** The core board, leases, worktrees, tmux runner, daemon, CLI, sandboxed Lua scripts, and event hooks are built and tested. Releases 0.3 (Latchrun) and 0.4 (Dioxus desktop app) are next. This README starts with a Working Backwards press release for the full target product, followed by FAQs and the release plan. See [docs/design.md](docs/design.md) for the technical architecture.
+> **Status: Releases 0.1 to 0.4 implemented.** The core board, leases, worktrees, tmux runner, daemon, CLI, sandboxed Lua scripts, event hooks, Latchrun integration, and Dioxus desktop app are built and tested. Two parts of Latchrun support still wait on upstream Latchrun changes (see the [Release Plan](#release-plan)). This README starts with a Working Backwards press release for the full target product, followed by FAQs and the release plan. See [docs/design.md](docs/design.md) for the technical architecture.
 
 ---
 
@@ -75,6 +75,13 @@ With Lua scripts (0.2), agents wrap multi-step handoff checks into one shared sc
 slateyard run review.handoff --arg thread=42 --arg summary="Fixed redirect loop in auth middleware."
 ```
 
+With Latchrun (0.3), you approve one exact credentialed command once, and the agent holding the thread's lease runs it by name. Slateyard records only the exit status:
+
+```sh
+slateyard latchrun alias add deploy --session work -- /usr/bin/make deploy
+slateyard exec deploy 42
+```
+
 Check active work from the terminal or open the desktop app:
 
 ```sh
@@ -147,14 +154,14 @@ One machine owns the SQLite board file and daemon. Board state lives in SQLite, 
 
 ## Release Plan
 
-Slateyard is built in four releases. Releases 0.1 and 0.2 are implemented and tested on `main`.
+Slateyard is built in four releases. All four are implemented and tested on `main`.
 
 | Release | Status | Scope |
 | --- | --- | --- |
 | **0.1** | Implemented | Workspace libraries, SQLite store, daemon, CLI (`init`, `thread`, `claim`, `post`, `renew`, `release`, `wait`, `status`, `show`, `attach`, `doctor`, `agent-guide`), typed cards (5 built-in + custom JSON Schemas), labels, expiring leases, per-claim Git worktrees, `tmux` and `none` runners, deterministic simulation suite |
 | **0.2** | Implemented | Sandboxed Lua 5.4 runtime (`mlua`) in a confined worker process, Selene lint and StyLua format checks on publish, immutable versioned packages with digest-locked `require` libraries, atomic board-mutation plans (`script`, `run`), and operator-approved event hooks with loop prevention (`hook`) |
-| **0.3** | Next | Upstream `latchrun-client` integration, status-only execution, `slateyard exec` and Lua intents, durable operation tracking, and `policy_denied` cards |
-| **0.4** | Planned | Dioxus Desktop app over Unix socket: Board, Thread, Attention, Sessions, and Scripts/Hooks views |
+| **0.3** | Implemented | Latchrun client integration through `slateyard exec <alias>` and `slateyard latchrun alias add/list/remove`. Aliases are human-approved exact commands, and only the live lease holder can run them. Each run is tracked durably by operation ID, retries never run a command twice, and a lost reply becomes an unresolved item in the Attention queue. Refusals post `policy_denied` cards. `status`, `latchrun sessions`, and `doctor` report Latchrun sessions. Lua scripts cannot submit Latchrun commands yet. **Upstream gaps:** Latchrun cannot yet run a command in the claim's worktree (`working_dir`), so commands run in the session profile's project directory. Latchrun also does not yet enforce status-only output on the server side. Slateyard never reads or stores command output, but Latchrun still captures it. |
+| **0.4** | Implemented | Dioxus desktop app (`slateyard-ui`, opened with `slateyard ui`) over the Unix socket: Board, Thread, Attention, Sessions (with a read-only terminal preview and Latchrun sessions), and Scripts/Hooks views. On Linux, building and testing it needs `webkit2gtk` and `libxdo` (the `xdotool` package), so it is outside the default workspace members. Build it with `cargo build -p slateyard-ui` and run its tests with `mise run test-ui`. |
 | **Later** | Planned | Herdr runner adapter, loopback web UI with local auth, bounded attachments, MCP adapter, advisory path-overlap warnings |
 
 ## Documentation

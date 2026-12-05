@@ -146,6 +146,7 @@ pre.json { margin: 0; padding: 10px; background: #0b0e12; border: 1px solid var(
 .session:last-child { border-bottom: none; }
 .path { font-family: var(--mono); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .attach-panel { margin-top: 14px; background: var(--panel); border: 1px solid var(--accent); border-radius: 8px; padding: 12px 14px; }
+.terminal-tail { margin: 8px 0 0; padding: 8px 10px; max-height: 9.5em; overflow: auto; font-family: var(--mono); font-size: 11px; line-height: 1.3; color: var(--muted); background: #0b0e12; border: 1px solid var(--line); border-radius: 6px; white-space: pre; user-select: text; }
 .attach-cmd { display: block; user-select: all; padding: 9px 10px; margin: 8px 0; background: #0b0e12; border: 1px solid var(--line); border-radius: 6px; overflow-wrap: anywhere; }
 .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 

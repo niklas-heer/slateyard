@@ -3,9 +3,10 @@
 use serde::{Deserialize, Serialize};
 use slateyard_model::{
     AttachSpec, AttemptId, Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, EventSeq, Hook,
-    HookRun, InstanceId, LeaseAttempt, LeaseProof, RequestId, RunnerKind, SchemaId, ScriptKind,
-    ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle, SessionState, Thread, ThreadNumber,
-    ThreadState, WorktreeBinding,
+    HookRun, InstanceId, LatchrunAliasRecord, LatchrunExecResult, LatchrunSessionInfo,
+    LeaseAttempt, LeaseProof, RequestId, RunnerKind, SchemaId, ScriptKind, ScriptPackage,
+    ScriptPlan, ScriptRevision, SessionHandle, SessionState, Thread, ThreadNumber, ThreadState,
+    WorktreeBinding,
 };
 
 /// Wire protocol version.
@@ -365,6 +366,45 @@ pub enum Request {
         /// Hook name.
         name: String,
     },
+    /// Approve an alias for one exact command in one Latchrun session.
+    AddLatchrunAlias {
+        /// Board name.
+        board: String,
+        /// Unique alias name on the board.
+        name: String,
+        /// Latchrun session name or ID.
+        session: String,
+        /// Exact argv; the first element is the absolute executable.
+        argv: Vec<String>,
+        /// Absolute directory that must contain a submitting worktree.
+        #[serde(default)]
+        worktree_root_prefix: Option<String>,
+    },
+    /// List a board's Latchrun aliases.
+    ListLatchrunAliases {
+        /// Board name.
+        board: String,
+    },
+    /// Remove a Latchrun alias.
+    RemoveLatchrunAlias {
+        /// Board name.
+        board: String,
+        /// Alias name.
+        name: String,
+    },
+    /// Summaries of the sessions the local Latchrun service knows.
+    ListLatchrunSessions,
+    /// Run an alias for the holder of a live lease and report its status (never output).
+    ExecLatchrun {
+        /// Board name.
+        board: String,
+        /// Thread the lease guards.
+        thread: ThreadNumber,
+        /// Alias to run.
+        alias: String,
+        /// The caller's live lease proof for `thread`.
+        proof: LeaseProof,
+    },
 }
 
 /// Summary of an item requiring human attention.
@@ -374,7 +414,7 @@ pub struct AttentionItem {
     pub board: String,
     /// Board-local thread number, when the item belongs to a thread.
     pub thread: Option<ThreadNumber>,
-    /// Category (`question`, `unresolved_effect`, `hook_failed`).
+    /// Category (`question`, `unresolved_effect`, `hook_failed`, `policy_denied`).
     pub kind: String,
     /// Human-readable summary.
     pub summary: String,
@@ -509,6 +549,9 @@ pub enum Response {
         active: Vec<ActiveThreadStatus>,
         /// Items waiting for human attention.
         attention: Vec<AttentionItem>,
+        /// Sessions of the local Latchrun service (empty when it is not running).
+        #[serde(default)]
+        latchrun_sessions: Vec<LatchrunSessionInfo>,
     },
     /// Attach instructions for a thread's runner session.
     Attach {
@@ -579,6 +622,38 @@ pub enum Response {
         /// Removed hook name.
         name: String,
     },
+    /// A newly approved Latchrun alias.
+    LatchrunAlias {
+        /// The alias.
+        alias: LatchrunAliasRecord,
+    },
+    /// A board's Latchrun aliases.
+    LatchrunAliases {
+        /// Aliases ordered by name.
+        aliases: Vec<LatchrunAliasRecord>,
+    },
+    /// A removed Latchrun alias.
+    LatchrunAliasRemoved {
+        /// Alias name.
+        name: String,
+    },
+    /// Latchrun sessions.
+    LatchrunSessions {
+        /// Secret-free session summaries.
+        sessions: Vec<LatchrunSessionInfo>,
+    },
+    /// Status of a Latchrun alias run. Command output is never returned.
+    LatchrunExecuted {
+        /// Alias that ran.
+        alias: String,
+        /// Operation ID Latchrun recorded the submission under.
+        operation_id: String,
+        /// How the command ended.
+        outcome: LatchrunExecResult,
+        /// The secret-free card posted when Latchrun refused the command.
+        #[serde(default)]
+        policy_denied_card: Option<Card>,
+    },
 }
 
 /// Active thread and observed runner state returned in [`Response::Status`].
@@ -590,4 +665,8 @@ pub struct ActiveThreadStatus {
     pub thread: Thread,
     /// Live observed runner state, if a runner session is bound.
     pub session_state: Option<SessionState>,
+    /// Read-only tail of the runner's terminal (its last few lines), when the session is
+    /// alive or has exited but is still kept.
+    #[serde(default)]
+    pub session_preview: Option<String>,
 }

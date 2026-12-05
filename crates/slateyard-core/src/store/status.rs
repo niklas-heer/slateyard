@@ -29,8 +29,9 @@ impl BoardStore {
     /// Live leases, attention items, and the event cursor from one read snapshot.
     ///
     /// Attention items are `question` cards with no later card from a different actor in
-    /// the same thread, `unresolved` effect intents, and failed runs of live hooks that have
-    /// not succeeded since.
+    /// the same thread, `unresolved` effect intents, failed runs of live hooks that have
+    /// not succeeded since, and `policy_denied` cards on open threads with no later card from
+    /// a different actor (someone other than the refused agent has to look at them).
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] for an unknown board filter.
@@ -131,6 +132,7 @@ impl BoardStore {
             }
 
             attention.extend(failed_hook_runs(conn, board_param)?);
+            attention.extend(policy_denials(conn, board_param)?);
 
             Ok(StatusSnapshot {
                 cursor: current_cursor(conn)?,
@@ -273,5 +275,50 @@ fn failed_hook_runs(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<At
                 })
             },
         )
+        .collect()
+}
+
+/// `policy_denied` cards on open threads that nobody but the refused actor has answered.
+fn policy_denials(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<AttentionItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT b.name, t.number, d.actor, d.data_json, d.created_at_ms
+         FROM cards d
+         JOIN threads t ON t.id = d.thread_id
+         JOIN boards b ON b.id = d.board_id
+         WHERE d.card_type = 'policy_denied' AND t.state = 'open'
+           AND (?1 IS NULL OR d.board_id = ?1)
+           AND NOT EXISTS (
+               SELECT 1 FROM cards r
+               WHERE r.thread_id = d.thread_id AND r.rowid > d.rowid AND r.actor != d.actor)
+         ORDER BY d.rowid",
+    )?;
+    let rows = stmt
+        .query_map([board], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(board_name, number, actor, data, created_at_ms)| {
+            let data: Value = serde_json::from_str(&data)?;
+            let text = |name: &str| data.get(name).and_then(Value::as_str).unwrap_or_default();
+            Ok(AttentionItem {
+                board: board_name,
+                thread: Some(thread_number(number)?),
+                kind: AttentionKind::PolicyDenied,
+                summary: truncate(&format!(
+                    "Latchrun refused alias {} for {actor} (operation {}): {}",
+                    text("alias"),
+                    text("operation_id"),
+                    text("reason")
+                )),
+                created_at_ms,
+            })
+        })
         .collect()
 }

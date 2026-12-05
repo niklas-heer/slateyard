@@ -14,12 +14,16 @@ pub mod types;
 
 pub use clock::SystemClock;
 pub use error::{CoreError, CoreResult};
-pub use store::{BoardStore, MAX_HOOK_RUN_PAGE, ReadSnapshot, SCHEMA_VERSION};
+pub use store::{
+    BoardStore, MAX_BUNDLE_SOURCE_BYTES, MAX_HOOK_RUN_PAGE, ReadSnapshot, SCHEMA_VERSION,
+};
 pub use types::{
-    ActiveLease, AddHook, AddSchema, Admission, ApplyScriptPlan, AttemptRecord, AttentionItem,
-    AttentionKind, BoardInit, CardPosted, CausalAncestry, ClaimThread, Claimed, CreateChannel,
-    CreateThread, EventQuery, HookEvent, HookList, HookTrigger, InitBoard, LabelThread,
-    PlanApplied, PostCard, PublishScript, ReconcileReport, ReleaseLease, Released, RenewLease,
-    Renewed, RestoreReport, SYSTEM_ACTOR, ScriptBundle, ScriptDetail, StatusSnapshot, SweepReport,
-    ThreadDetail, ThreadFilter, ThreadList, WriteContext,
+    ActiveLease, AddHook, AddLatchrunAlias, AddSchema, Admission, AdmitLatchrunExec,
+    ApplyScriptPlan, AttemptRecord, AttentionItem, AttentionKind, BoardInit, CardPosted,
+    CausalAncestry, ClaimThread, Claimed, CompleteLatchrunExec, CreateChannel, CreateThread,
+    EventQuery, HookEvent, HookList, HookTrigger, InitBoard, LabelThread, LatchrunAdmission,
+    LatchrunCompleted, LatchrunCompletion, PlanApplied, PostCard, PublishScript, ReconcileReport,
+    ReleaseLease, Released, RenewLease, Renewed, RestoreReport, SYSTEM_ACTOR, ScriptBundle,
+    ScriptDetail, StatusSnapshot, SweepReport, ThreadDetail, ThreadFilter, ThreadList,
+    WriteContext,
 };

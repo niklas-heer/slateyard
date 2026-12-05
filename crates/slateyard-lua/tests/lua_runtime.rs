@@ -15,13 +15,13 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use slateyard_lua::validate::{check_format, extract_dependencies, lint};
 use slateyard_lua::{
-    ExecutionContext, ExecutionLimits, LuaRuntimeError, ResolvedModule, SnapshotQuery,
-    SnapshotReader, SnapshotReply, ValidationError, WorkerSupervisor, run_script, source_digest,
-    validate_package, verify_dependency_graph,
+    ExecutionContext, ExecutionLimits, LuaRuntimeError, ModuleRequest, ResolvedModule,
+    SnapshotQuery, SnapshotReader, SnapshotReply, ValidationError, WorkerSupervisor, run_script,
+    source_digest, validate_package, verify_dependency_graph,
 };
 use slateyard_model::{
-    BoardId, Card, CardId, ChannelId, Epoch, ErrorCode, ProposedMutation, SchemaId, Thread,
-    ThreadId, ThreadNumber, ThreadState,
+    BoardId, Card, CardId, ChannelId, Epoch, ErrorCode, LockedDependency, ProposedMutation,
+    SchemaId, Thread, ThreadId, ThreadNumber, ThreadState,
 };
 
 const LIB_CARDS: &str = r#"local M = {}
@@ -153,13 +153,14 @@ fn context(entry_source: &str, libraries: BTreeMap<String, String>) -> Execution
 fn handoff_context() -> ExecutionContext {
     let library = validate_package("lib.cards", LIB_CARDS).unwrap();
     let entry = validate_package("review.handoff", REVIEW_HANDOFF).unwrap();
-    let graph = verify_dependency_graph("review.handoff", &entry.dependencies, |name| {
-        (name == "lib.cards").then(|| ResolvedModule {
-            name: name.to_owned(),
+    assert!(library.dependencies.is_empty());
+    let graph = verify_dependency_graph("review.handoff", &entry.dependencies, |request| {
+        (request == ModuleRequest::Latest("lib.cards")).then(|| ResolvedModule {
+            name: "lib.cards".to_owned(),
             revision: 1,
             digest: library.digest.clone(),
             source: LIB_CARDS.to_owned(),
-            dependencies: library.dependencies.clone(),
+            dependencies: Vec::new(),
         })
     })
     .unwrap();
@@ -317,58 +318,85 @@ fn publish_rejects_dynamic_require() {
     );
 }
 
+fn module_source(name: &str, revision: u32) -> String {
+    format!("-- {name}@{revision}\nreturn {{}}\n")
+}
+
+fn lock(name: &str, revision: u32) -> LockedDependency {
+    LockedDependency {
+        name: name.to_owned(),
+        revision,
+        digest: source_digest(&module_source(name, revision)),
+    }
+}
+
+fn module(name: &str, revision: u32, deps: &[(&str, u32)]) -> ResolvedModule {
+    let source = module_source(name, revision);
+    ResolvedModule {
+        name: name.to_owned(),
+        revision,
+        digest: source_digest(&source),
+        source,
+        dependencies: deps.iter().map(|(dep, rev)| lock(dep, *rev)).collect(),
+    }
+}
+
+/// A fake registry: `lib.b` has two revisions; every other library has revision 1.
+fn registry(request: ModuleRequest<'_>) -> Option<ResolvedModule> {
+    let (name, revision) = match request {
+        ModuleRequest::Latest("lib.b") => ("lib.b", 2),
+        ModuleRequest::Latest(name) => (name, 1),
+        ModuleRequest::Locked(lock) => (lock.name.as_str(), lock.revision),
+    };
+    let found = match (name, revision) {
+        ("lib.a", 1) => module("lib.a", 1, &[("lib.x", 1), ("lib.y", 1)]),
+        ("lib.x", 1) => module("lib.x", 1, &[("lib.y", 1)]),
+        ("lib.y", 1) => module("lib.y", 1, &[("lib.a", 1)]),
+        ("lib.b", 1) => module("lib.b", 1, &[("lib.leaf", 1)]),
+        ("lib.b", 2) => module("lib.b", 2, &[]),
+        ("lib.root", 1) => module("lib.root", 1, &[]),
+        ("lib.back", 1) => module("lib.back", 1, &[("app.main", 1)]),
+        ("lib.leaf", 1) => module("lib.leaf", 1, &[]),
+        ("lib.uses-b1", 1) => module("lib.uses-b1", 1, &[("lib.b", 1), ("lib.leaf", 1)]),
+        ("lib.d", 1) => module("lib.d", 1, &[("lib.leaf", 1)]),
+        _ => return None,
+    };
+    Some(found)
+}
+
 #[test]
 fn dependency_graph_rejects_cycles_missing_packages_and_tampered_sources() {
-    let module = |name: &str, deps: &[&str]| {
-        let source = format!("-- {name}\nreturn {{}}\n");
-        ResolvedModule {
-            name: name.to_owned(),
-            revision: 1,
-            digest: source_digest(&source),
-            source,
-            dependencies: deps.iter().map(|dep| (*dep).to_owned()).collect(),
-        }
-    };
-    let graph = |name: &str| match name {
-        "lib.a" => Some(module("lib.a", &["lib.b"])),
-        "lib.b" => Some(module("lib.b", &["lib.c"])),
-        "lib.c" => Some(module("lib.c", &["lib.a"])),
-        "lib.root" => Some(module("lib.root", &[])),
-        "lib.back" => Some(module("lib.back", &["app.main"])),
-        "lib.leaf" => Some(module("lib.leaf", &[])),
-        _ => None,
-    };
-
-    let cycle = verify_dependency_graph("app.main", &["lib.a".to_owned()], graph).unwrap_err();
+    let cycle = verify_dependency_graph("app.main", &["lib.a".to_owned()], registry).unwrap_err();
     assert_eq!(
         cycle,
         ValidationError::ImportCycle {
             cycle: vec![
                 "lib.a".into(),
-                "lib.b".into(),
-                "lib.c".into(),
+                "lib.x".into(),
+                "lib.y".into(),
                 "lib.a".into()
             ]
         }
     );
     assert_eq!(cycle.code(), ErrorCode::LintFailed);
 
-    let back = verify_dependency_graph("app.main", &["lib.back".to_owned()], graph).unwrap_err();
+    let back = verify_dependency_graph("app.main", &["lib.back".to_owned()], registry).unwrap_err();
     assert!(
         matches!(back, ValidationError::ImportCycle { ref cycle } if cycle.first().map(String::as_str) == Some("app.main")),
         "{back:?}"
     );
-    let own = verify_dependency_graph("app.main", &["app.main".to_owned()], graph).unwrap_err();
+    let own = verify_dependency_graph("app.main", &["app.main".to_owned()], registry).unwrap_err();
     assert!(
         matches!(own, ValidationError::ImportCycle { .. }),
         "{own:?}"
     );
 
-    let missing = verify_dependency_graph("app.main", &["lib.nope".to_owned()], graph).unwrap_err();
+    let missing =
+        verify_dependency_graph("app.main", &["lib.nope".to_owned()], registry).unwrap_err();
     assert_eq!(missing.code(), ErrorCode::NotFound);
 
-    let tampered = verify_dependency_graph("app.main", &["lib.leaf".to_owned()], |name| {
-        graph(name).map(|mut found| {
+    let tampered = verify_dependency_graph("app.main", &["lib.leaf".to_owned()], |request| {
+        registry(request).map(|mut found| {
             found.source.push_str("-- changed\n");
             found
         })
@@ -386,7 +414,7 @@ fn dependency_graph_rejects_cycles_missing_packages_and_tampered_sources() {
             "lib.root".to_owned(),
             "slateyard".to_owned(),
         ],
-        graph,
+        registry,
     )
     .unwrap();
     let names: Vec<_> = locked
@@ -395,9 +423,76 @@ fn dependency_graph_rejects_cycles_missing_packages_and_tampered_sources() {
         .map(|dep| dep.name.as_str())
         .collect();
     assert_eq!(names, ["lib.leaf", "lib.root"]);
+    assert_eq!(locked.dependencies[0], lock("lib.leaf", 1));
+}
+
+#[test]
+fn transitive_dependencies_keep_the_revisions_their_library_locked() {
+    // `lib.uses-b1` was published against lib.b@1. lib.b@2 is now the latest, but publishing
+    // a script that only requires lib.uses-b1 keeps lib.b@1 instead of re-resolving it.
+    let mut requests = Vec::new();
+    let graph = verify_dependency_graph("app.main", &["lib.uses-b1".to_owned()], |request| {
+        requests.push(format!("{request:?}"));
+        registry(request)
+    })
+    .unwrap();
     assert_eq!(
-        locked.dependencies[0].digest,
-        source_digest("-- lib.leaf\nreturn {}\n")
+        graph.dependencies,
+        [
+            lock("lib.b", 1),
+            lock("lib.leaf", 1),
+            lock("lib.uses-b1", 1)
+        ]
+    );
+    assert_eq!(graph.modules["lib.b"], module_source("lib.b", 1));
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.contains("Latest(\"lib.b\")")),
+        "lib.b must never be re-resolved to its latest revision: {requests:?}"
+    );
+}
+
+#[test]
+fn a_diamond_that_needs_two_revisions_of_one_library_is_rejected() {
+    // The script requires lib.b (latest: 2) and lib.uses-b1, which locked lib.b@1.
+    let conflict = verify_dependency_graph(
+        "app.main",
+        &["lib.b".to_owned(), "lib.uses-b1".to_owned()],
+        registry,
+    )
+    .unwrap_err();
+    assert_eq!(
+        conflict,
+        ValidationError::DependencyConflict {
+            name: "lib.b".to_owned(),
+            locked: 2,
+            required: 1,
+            required_by: "lib.uses-b1".to_owned(),
+        }
+    );
+    assert_eq!(conflict.code(), ErrorCode::InvalidInput);
+
+    // Two libraries that agree on a shared dependency are fine.
+    let shared = verify_dependency_graph(
+        "app.main",
+        &["lib.d".to_owned(), "lib.leaf".to_owned()],
+        registry,
+    )
+    .unwrap();
+    assert_eq!(shared.dependencies, [lock("lib.d", 1), lock("lib.leaf", 1)]);
+}
+
+#[test]
+fn timeouts_map_to_the_timeout_error_code() {
+    assert_eq!(
+        LuaRuntimeError::Timeout { timeout_ms: 1 }.code(),
+        ErrorCode::Timeout
+    );
+    assert_eq!(ErrorCode::Timeout.exit_code(), 4);
+    assert_eq!(
+        LuaRuntimeError::InstructionBudget { limit: 1 }.code(),
+        ErrorCode::ScriptError
     );
 }
 

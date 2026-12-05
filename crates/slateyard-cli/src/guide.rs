@@ -46,6 +46,10 @@ Identify yourself once, with a name nobody else uses: `export SLATEYARD_AGENT=<y
 - `slateyard script publish f.lua --name n [--library]` publishes a StyLua-formatted,
   selene-clean script. `hook add <script> --on card.posted` runs one on every such event.
 
+### Commands that need credentials
+- `slateyard exec <alias>` runs a command a human approved in Latchrun, as your lease.
+  You get only its exit status, never its output. A refusal posts a `policy_denied` card.
+
 ### JSON and exit codes
 - Add `--json` to any command for JSON output. Errors go to stderr as
   `{"code":...,"message":...,"details":...}`.

@@ -58,6 +58,20 @@ pub enum ValidationError {
         /// Package whose source requires it.
         required_by: String,
     },
+    /// Two packages in the graph lock different revisions of the same library.
+    #[error(
+        "{required_by} locks {name}@{required}, but the dependency graph already uses {name}@{locked}; republish the libraries against one revision"
+    )]
+    DependencyConflict {
+        /// Library locked twice.
+        name: String,
+        /// Revision already in the graph.
+        locked: u32,
+        /// Revision `required_by` locked.
+        required: u32,
+        /// Package whose lock disagrees.
+        required_by: String,
+    },
     /// A resolved revision's source does not match its recorded digest.
     #[error("package {name} digest mismatch: recorded {expected}, computed {actual}")]
     DigestMismatch {
@@ -75,7 +89,7 @@ impl ValidationError {
     #[must_use]
     pub const fn code(&self) -> ErrorCode {
         match self {
-            Self::InvalidName { .. } => ErrorCode::InvalidInput,
+            Self::InvalidName { .. } | Self::DependencyConflict { .. } => ErrorCode::InvalidInput,
             Self::LintFailed { .. } | Self::ImportCycle { .. } => ErrorCode::LintFailed,
             Self::MissingDependency { .. } => ErrorCode::NotFound,
             Self::DigestMismatch { .. } => ErrorCode::Internal,
@@ -236,6 +250,27 @@ pub fn extract_dependencies(source: &str) -> Result<Vec<String>, Vec<ScriptDiagn
     }
 }
 
+/// Which revision of a package a dependency resolver must return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleRequest<'a> {
+    /// A package the root requires directly: its latest published revision.
+    Latest(&'a str),
+    /// A transitive dependency: exactly the revision a required library locked when it was
+    /// published.
+    Locked(&'a LockedDependency),
+}
+
+impl ModuleRequest<'_> {
+    /// Requested package name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Latest(name) => name,
+            Self::Locked(lock) => &lock.name,
+        }
+    }
+}
+
 /// A published package revision returned by a dependency resolver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedModule {
@@ -247,8 +282,8 @@ pub struct ResolvedModule {
     pub digest: String,
     /// Exact source of that revision.
     pub source: String,
-    /// The revision's own static dependencies.
-    pub dependencies: Vec<String>,
+    /// The digest-locked dependencies recorded when that revision was published.
+    pub dependencies: Vec<LockedDependency>,
 }
 
 /// Digest-locked transitive dependency graph of a package.
@@ -263,27 +298,46 @@ pub struct LockedGraph {
 
 /// Resolve and lock the transitive dependencies of `root_name`.
 ///
-/// `resolver` maps a package name to the revision to lock, or `None` if it is not
-/// published. Every resolved source is re-hashed against its recorded digest.
+/// Packages the root requires directly resolve to their latest revision
+/// ([`ModuleRequest::Latest`]). Their own dependencies are never re-resolved by name: each
+/// library contributes exactly the revisions it locked when it was published
+/// ([`ModuleRequest::Locked`]), so publishing a script never silently upgrades what an
+/// already-published library was checked against. Every resolved source is re-hashed
+/// against its recorded digest.
 ///
 /// # Errors
 /// Returns [`ValidationError::ImportCycle`] when packages require each other (including
-/// the root itself), [`ValidationError::MissingDependency`] for unknown names, and
-/// [`ValidationError::DigestMismatch`] when a source does not match its digest.
+/// the root itself), [`ValidationError::MissingDependency`] for unknown names,
+/// [`ValidationError::DependencyConflict`] when two packages in the graph lock different
+/// revisions of one library, and [`ValidationError::DigestMismatch`] when a source or a lock
+/// does not match its digest.
 pub fn verify_dependency_graph<F>(
     root_name: &str,
     deps: &[String],
     mut resolver: F,
 ) -> Result<LockedGraph, ValidationError>
 where
-    F: FnMut(&str) -> Option<ResolvedModule>,
+    F: FnMut(ModuleRequest<'_>) -> Option<ResolvedModule>,
 {
+    let direct_names = sorted_unique(deps);
     let mut walk = GraphWalk {
+        direct: BTreeMap::new(),
         resolved: BTreeMap::new(),
         path: vec![root_name.to_owned()],
     };
-    for dep in sorted_unique(deps) {
-        walk.visit(root_name, &dep, &mut resolver)?;
+    // Resolve every direct requirement first, so a library that locked an older revision of
+    // a package the root also requires is caught as a conflict whatever the visit order.
+    for name in direct_names.iter().filter(|name| *name != root_name) {
+        let module = resolver(ModuleRequest::Latest(name)).ok_or_else(|| {
+            ValidationError::MissingDependency {
+                name: name.clone(),
+                required_by: root_name.to_owned(),
+            }
+        })?;
+        walk.direct.insert(name.clone(), module);
+    }
+    for name in &direct_names {
+        walk.visit(root_name, name, None, &mut resolver)?;
     }
     let mut graph = LockedGraph::default();
     for (name, module) in walk.resolved {
@@ -298,8 +352,33 @@ where
 }
 
 struct GraphWalk {
+    direct: BTreeMap<String, ResolvedModule>,
     resolved: BTreeMap<String, ResolvedModule>,
     path: Vec<String>,
+}
+
+/// Check that `module` is exactly the revision `lock` names.
+fn check_lock(
+    module: &ResolvedModule,
+    lock: &LockedDependency,
+    required_by: &str,
+) -> Result<(), ValidationError> {
+    if module.revision != lock.revision {
+        return Err(ValidationError::DependencyConflict {
+            name: lock.name.clone(),
+            locked: module.revision,
+            required: lock.revision,
+            required_by: required_by.to_owned(),
+        });
+    }
+    if module.digest != lock.digest {
+        return Err(ValidationError::DigestMismatch {
+            name: lock.name.clone(),
+            expected: lock.digest.clone(),
+            actual: module.digest.clone(),
+        });
+    }
+    Ok(())
 }
 
 impl GraphWalk {
@@ -307,23 +386,43 @@ impl GraphWalk {
         &mut self,
         parent: &str,
         name: &str,
+        lock: Option<&LockedDependency>,
         resolver: &mut F,
     ) -> Result<(), ValidationError>
     where
-        F: FnMut(&str) -> Option<ResolvedModule>,
+        F: FnMut(ModuleRequest<'_>) -> Option<ResolvedModule>,
     {
         if let Some(start) = self.path.iter().position(|entry| entry == name) {
             let mut cycle: Vec<String> = self.path.iter().skip(start).cloned().collect();
             cycle.push(name.to_owned());
             return Err(ValidationError::ImportCycle { cycle });
         }
-        if self.resolved.contains_key(name) {
-            return Ok(());
+        if let Some(existing) = self.resolved.get(name) {
+            return lock.map_or(Ok(()), |lock| check_lock(existing, lock, parent));
         }
-        let module = resolver(name).ok_or_else(|| ValidationError::MissingDependency {
-            name: name.to_owned(),
-            required_by: parent.to_owned(),
-        })?;
+        let module = match (self.direct.get(name), lock) {
+            (Some(direct), Some(lock)) => {
+                check_lock(direct, lock, parent)?;
+                direct.clone()
+            }
+            (Some(direct), None) => direct.clone(),
+            (None, Some(lock)) => {
+                let module = resolver(ModuleRequest::Locked(lock)).ok_or_else(|| {
+                    ValidationError::MissingDependency {
+                        name: name.to_owned(),
+                        required_by: parent.to_owned(),
+                    }
+                })?;
+                check_lock(&module, lock, parent)?;
+                module
+            }
+            (None, None) => {
+                return Err(ValidationError::MissingDependency {
+                    name: name.to_owned(),
+                    required_by: parent.to_owned(),
+                });
+            }
+        };
         let actual = source_digest(&module.source);
         if actual != module.digest {
             return Err(ValidationError::DigestMismatch {
@@ -333,8 +432,10 @@ impl GraphWalk {
             });
         }
         self.path.push(name.to_owned());
-        for dep in sorted_unique(&module.dependencies) {
-            self.visit(name, &dep, resolver)?;
+        for dependency in &module.dependencies {
+            if dependency.name != HOST_MODULE {
+                self.visit(name, &dependency.name, Some(dependency), resolver)?;
+            }
         }
         self.path.pop();
         self.resolved.insert(name.to_owned(), module);

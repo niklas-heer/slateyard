@@ -13,17 +13,17 @@ use serde_json::{Value, json};
 use slateyard_api::{ApiError, DoctorCheck, Response};
 use slateyard_core::schemas::validate_payload;
 use slateyard_core::{
-    AddHook, ApplyScriptPlan, CausalAncestry, CoreError, HookEvent, HookTrigger, PlanApplied,
-    PublishScript, ReadSnapshot, ScriptBundle, ThreadFilter, WriteContext,
+    AddHook, ApplyScriptPlan, BoardStore, CausalAncestry, CoreError, HookEvent, HookTrigger,
+    PlanApplied, PublishScript, ReadSnapshot, ScriptBundle, ThreadFilter, WriteContext,
 };
 use slateyard_lua::{
-    ExecutionContext, ExecutionLimits, LuaRuntimeError, ResolvedModule, SnapshotQuery,
-    SnapshotReader, SnapshotReply, ValidationError, WorkerSupervisor, source_digest,
+    ExecutionContext, ExecutionLimits, LockedGraph, LuaRuntimeError, ModuleRequest, ResolvedModule,
+    SnapshotQuery, SnapshotReader, SnapshotReply, ValidationError, WorkerSupervisor, source_digest,
     validate_package, verify_dependency_graph,
 };
 use slateyard_model::{
-    Clock, EventSeq, Hook, HookId, LeaseProof, ProposedMutation, SchemaId, ScriptKind, ScriptPlan,
-    ScriptRevision,
+    Clock, ErrorCode, EventSeq, Hook, HookId, LeaseProof, ProposedMutation, SchemaId, ScriptKind,
+    ScriptPlan,
 };
 
 use super::{Service, blocking, check};
@@ -37,6 +37,9 @@ const MAX_HOOKS_PER_EVENT: usize = 16;
 
 /// Events the dispatcher reads per store round trip.
 const HOOK_EVENT_PAGE: usize = 64;
+
+/// Times a hook re-reads the board and runs again when the board changed while it ran.
+const HOOK_CONFLICT_ATTEMPTS: u32 = 3;
 
 /// A `RunScript` request after the writer identity was resolved.
 #[derive(Debug)]
@@ -161,6 +164,32 @@ fn prepare(bundle: ScriptBundle) -> Result<Prepared, ApiError> {
             bundle.package.name
         )));
     }
+    if bundle.libraries.len() != bundle.revision.dependencies.len() {
+        return Err(internal(format!(
+            "{}@{} locks {} libraries but {} were loaded",
+            bundle.revision.name,
+            bundle.revision.revision,
+            bundle.revision.dependencies.len(),
+            bundle.libraries.len()
+        )));
+    }
+    // Each library must be exactly the revision the entry locked: its source must hash to
+    // both its own recorded digest and the digest in the entry's lock.
+    for (lock, library) in bundle.revision.dependencies.iter().zip(&bundle.libraries) {
+        let actual = source_digest(&library.source);
+        if library.name != lock.name || library.revision != lock.revision || actual != lock.digest {
+            return Err(internal(format!(
+                "library {}@{} does not match the lock of {}@{}",
+                library.name, library.revision, bundle.revision.name, bundle.revision.revision
+            ))
+            .with_details(json!({
+                "name": lock.name,
+                "revision": lock.revision,
+                "locked": lock.digest,
+                "actual": actual,
+            })));
+        }
+    }
     let mut libraries = BTreeMap::new();
     for revision in std::iter::once(&bundle.revision).chain(&bundle.libraries) {
         let actual = source_digest(&revision.source);
@@ -227,6 +256,52 @@ fn pin_schemas(
     Ok(pinned)
 }
 
+/// Lock the dependencies `requires` names for package `name`: direct requirements resolve
+/// to their latest library revision, and each library contributes exactly the revisions it
+/// locked itself. Runs on the store thread so every lookup reads the store directly.
+fn lock_dependencies(
+    store: &BoardStore,
+    board: &str,
+    name: &str,
+    requires: &[String],
+) -> Result<LockedGraph, ApiError> {
+    let mut failure: Option<ApiError> = None;
+    let graph = verify_dependency_graph(name, requires, |request| {
+        let (package, revision) = match request {
+            ModuleRequest::Latest(package) => (package, None),
+            ModuleRequest::Locked(lock) => (lock.name.as_str(), Some(lock.revision)),
+        };
+        match store.get_script_revision(board, package, revision) {
+            Ok(detail) if detail.package.kind == ScriptKind::Library => Some(ResolvedModule {
+                name: detail.revision.name,
+                revision: detail.revision.revision,
+                digest: detail.revision.digest,
+                source: detail.revision.source,
+                dependencies: detail.revision.dependencies,
+            }),
+            Ok(_) => {
+                failure.get_or_insert_with(|| {
+                    invalid(format!(
+                        "`{name}` requires `{package}`, which is a runnable package; only \
+                         libraries can be required"
+                    ))
+                });
+                None
+            }
+            Err(CoreError::NotFound { .. }) => None,
+            Err(error) => {
+                failure.get_or_insert_with(|| core_error(&error));
+                None
+            }
+        }
+    });
+    match (failure, graph) {
+        (Some(failure), _) => Err(failure),
+        (None, Ok(graph)) => Ok(graph),
+        (None, Err(error)) => Err(validation_error(&error)),
+    }
+}
+
 impl Service {
     /// Validate, lock dependencies, and publish the next revision of a package.
     pub(super) async fn publish_script(
@@ -237,55 +312,38 @@ impl Service {
         kind: ScriptKind,
         source: String,
     ) -> Result<Response, ApiError> {
-        let checked_name = name.clone();
-        let checked_source = source.clone();
-        // Formatting and lint checks are CPU work; keep them off the async workers.
-        let validated = blocking(move || validate_package(&checked_name, &checked_source))
-            .await?
-            .map_err(|error| validation_error(&error))?;
-        let board_name = board.clone();
-        let published: BTreeMap<String, ScriptRevision> = self
-            .store
-            .run(move |store| store.latest_script_revisions(&board_name))
-            .await?
-            .into_iter()
-            .map(|revision| (revision.name.clone(), revision))
-            .collect();
-        if let Some(runnable) = validated.dependencies.iter().find(|dependency| {
-            published
-                .get(dependency.as_str())
-                .is_some_and(|revision| revision.kind == ScriptKind::Runnable)
-        }) {
-            return Err(invalid(format!(
-                "`{name}` requires `{runnable}`, which is a runnable package; only libraries \
-                 can be required"
-            )));
-        }
-        let graph = verify_dependency_graph(&name, &validated.dependencies, |dependency| {
-            let library = published
-                .get(dependency)
-                .filter(|revision| revision.kind == ScriptKind::Library)?;
-            Some(ResolvedModule {
-                name: library.name.clone(),
-                revision: library.revision,
-                digest: library.digest.clone(),
-                source: library.source.clone(),
-                dependencies: library
-                    .dependencies
-                    .iter()
-                    .map(|locked| locked.name.clone())
-                    .collect(),
-            })
-        })
-        .map_err(|error| validation_error(&error))?;
-        let input = PublishScript {
+        let mut input = PublishScript {
             board,
             name,
             kind,
             source,
-            digest: validated.digest,
-            dependencies: graph.dependencies,
+            digest: String::new(),
+            dependencies: Vec::new(),
         };
+        // An identical retry returns the first revision without re-resolving libraries,
+        // which may have changed since.
+        let (receipt_ctx, receipt_input) = (ctx.clone(), input.clone());
+        if let Some(revision) = self
+            .store
+            .run(move |store| store.publish_receipt(&receipt_ctx, &receipt_input))
+            .await?
+        {
+            return Ok(Response::ScriptPublished { revision });
+        }
+        let (checked_name, checked_source) = (input.name.clone(), input.source.clone());
+        // Formatting and lint checks are CPU work; keep them off the async workers.
+        let validated = blocking(move || validate_package(&checked_name, &checked_source))
+            .await?
+            .map_err(|error| validation_error(&error))?;
+        let (board_name, package) = (input.board.clone(), input.name.clone());
+        let graph = self
+            .store
+            .call(move |store| {
+                lock_dependencies(store, &board_name, &package, &validated.dependencies)
+            })
+            .await??;
+        input.digest = validated.digest;
+        input.dependencies = graph.dependencies;
         let revision = self
             .store
             .run(move |store| store.publish_script_revision(&ctx, &input))
@@ -299,6 +357,28 @@ impl Service {
         ctx: WriteContext,
         request: RunRequest,
     ) -> Result<Response, ApiError> {
+        let key = ApplyScriptPlan {
+            board: request.board.clone(),
+            script_name: request.name.clone(),
+            requested_revision: request.revision,
+            args: request.args.clone(),
+            proof: request.proof.clone(),
+            ..ApplyScriptPlan::default()
+        };
+        // An identical retry returns the first outcome without running the script again.
+        let receipt_ctx = ctx.clone();
+        if let Some(applied) = self
+            .store
+            .run(move |store| store.script_run_receipt(&receipt_ctx, &key))
+            .await?
+        {
+            return Ok(Response::ScriptRan {
+                name: applied.script_name,
+                revision: applied.script_revision,
+                plan: applied.plan,
+                cards_posted: applied.cards,
+            });
+        }
         let (board, name, revision) = (
             request.board.clone(),
             request.name.clone(),
@@ -324,7 +404,7 @@ impl Service {
             mutations: executed.plan.mutations,
             pinned_schemas: executed.pinned_schemas,
             hook: None,
-            snapshot_cursor: Some(executed.cursor),
+            expected_board_seq: Some(executed.cursor),
         };
         let applied = self
             .store
@@ -421,9 +501,12 @@ impl Service {
         let board_id = event.event.board_id.clone();
         let kind = event.event.kind.clone();
         let channel = event.event.channel_name.clone();
+        let event_seq = event.event.seq;
         let hooks = self
             .store
-            .run(move |store| store.list_matching_hooks(&board_id, &kind, channel.as_deref()))
+            .run(move |store| {
+                store.list_matching_hooks(&board_id, &kind, channel.as_deref(), event_seq)
+            })
             .await?;
         for (index, hook) in hooks.into_iter().enumerate() {
             let (hook_id, seq) = (hook.id.clone(), event.event.seq);
@@ -443,32 +526,46 @@ impl Service {
             };
             if let Some(reason) = blocked {
                 tracing::info!(hook = %hook.name, seq = %seq, %reason, "hook skipped");
-                self.record_run(&hook, seq, "skipped", Some(reason)).await;
+                self.record_run(&hook, seq, "skipped", Some(reason)).await?;
                 continue;
             }
             if let Err(error) = self.run_hook(&hook, event).await {
-                if error.code == slateyard_model::ErrorCode::AlreadyExists {
+                if error.code == ErrorCode::AlreadyExists {
                     continue;
                 }
                 tracing::warn!(hook = %hook.name, seq = %seq, error = %error.message, "hook failed");
                 self.record_run(&hook, seq, "failed", Some(error.message))
-                    .await;
+                    .await?;
             }
         }
         Ok(())
     }
 
-    async fn record_run(&self, hook: &Hook, seq: EventSeq, status: &str, error: Option<String>) {
+    /// Durably record a failed or skipped hook run.
+    ///
+    /// # Errors
+    /// Returns the store error unless the run was already recorded, so the dispatcher stops
+    /// before advancing its cursor past an event whose runs are not all on disk.
+    async fn record_run(
+        &self,
+        hook: &Hook,
+        seq: EventSeq,
+        status: &str,
+        error: Option<String>,
+    ) -> Result<(), ApiError> {
         let hook_id = hook.id.clone();
         let status = status.to_owned();
         let recorded = self
             .store
             .run(move |store| store.record_hook_run(&hook_id, seq, &status, error.as_deref(), 0))
             .await;
-        if let Err(error) = recorded
-            && error.code != slateyard_model::ErrorCode::AlreadyExists
-        {
-            tracing::warn!(hook = %hook.name, error = %error.message, "cannot record the hook run");
+        match recorded {
+            Ok(_) => Ok(()),
+            Err(error) if error.code == ErrorCode::AlreadyExists => Ok(()),
+            Err(error) => {
+                tracing::warn!(hook = %hook.name, error = %error.message, "cannot record the hook run");
+                Err(error)
+            }
         }
     }
 
@@ -502,17 +599,45 @@ impl Service {
         }
         let input =
             serde_json::to_value(&event.event).map_err(|error| internal(error.to_string()))?;
+        let mut attempt = 1;
+        loop {
+            match self
+                .run_hook_once(hook, event, &ctx, &board, &prepared, &input)
+                .await
+            {
+                Err(error)
+                    if error.code == ErrorCode::RequestConflict
+                        && attempt < HOOK_CONFLICT_ATTEMPTS =>
+                {
+                    tracing::debug!(hook = %hook.name, attempt, "board changed while the hook ran; retrying");
+                    attempt = attempt.saturating_add(1);
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
+    /// Evaluate a hook against a fresh snapshot and commit its plan.
+    async fn run_hook_once(
+        &self,
+        hook: &Hook,
+        event: &HookEvent,
+        ctx: &WriteContext,
+        board: &str,
+        prepared: &Prepared,
+        input: &Value,
+    ) -> Result<(), ApiError> {
         let executed = self
-            .execute(&board, ctx.actor(), &prepared, input.clone())
+            .execute(board, ctx.actor(), prepared, input.clone())
             .await?;
         let plan = ApplyScriptPlan {
-            board,
-            script_name: prepared.name,
+            board: board.to_owned(),
+            script_name: prepared.name.clone(),
             requested_revision: Some(prepared.revision),
-            args: input,
+            args: input.clone(),
             proof: None,
             script_revision: prepared.revision,
-            script_digest: prepared.digest,
+            script_digest: prepared.digest.clone(),
             result: executed.plan.result,
             mutations: executed.plan.mutations,
             pinned_schemas: executed.pinned_schemas,
@@ -521,8 +646,9 @@ impl Service {
                 event_seq: event.event.seq,
                 ancestry: event.ancestry.clone(),
             }),
-            snapshot_cursor: Some(executed.cursor),
+            expected_board_seq: Some(executed.cursor),
         };
+        let ctx = ctx.clone();
         let applied = self
             .store
             .run(move |store| store.apply_script_plan(&ctx, &plan))

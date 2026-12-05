@@ -15,7 +15,14 @@ pub const MIN_LEASE_TTL_SECS: u64 = 120;
 pub const MAX_LEASE_TTL_SECS: u64 = 14_400;
 
 /// Built-in card types shipped in Release 0.1.
-pub const BUILTIN_CARD_TYPES: &[&str] = &["note", "status", "result", "question", "handoff"];
+pub const BUILTIN_CARD_TYPES: &[&str] = &[
+    "note",
+    "status",
+    "result",
+    "question",
+    "handoff",
+    "policy_denied",
+];
 
 /// Progress card types that implicitly renew the active lease when posted with a live proof.
 pub const PROGRESS_CARD_TYPES: &[&str] = &["status", "result", "handoff"];
@@ -83,6 +90,10 @@ string_id!(
 );
 string_id!(HookId, "Unique identifier of an operator-approved hook.");
 string_id!(HookRunId, "Unique identifier of a single hook execution.");
+string_id!(
+    LatchrunAliasId,
+    "Unique identifier of an operator-approved Latchrun command alias."
+);
 
 /// Short positive board-local thread number (for example, `42`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -557,6 +568,8 @@ pub enum EffectKind {
     RunnerStop,
     /// Clean up a verified, clean, preserved worktree.
     WorktreeCleanup,
+    /// Run one approved command through a Latchrun credential session.
+    LatchrunExec,
 }
 
 impl EffectKind {
@@ -568,6 +581,7 @@ impl EffectKind {
             Self::RunnerStart => "runner_start",
             Self::RunnerStop => "runner_stop",
             Self::WorktreeCleanup => "worktree_cleanup",
+            Self::LatchrunExec => "latchrun_exec",
         }
     }
 }
@@ -785,6 +799,71 @@ pub struct Hook {
     pub approved_by: String,
     /// Creation timestamp (UTC epoch milliseconds).
     pub created_at_ms: i64,
+}
+
+/// Operator-approved name for one exact command in one Latchrun session.
+///
+/// Agents invoke the alias by name; they never choose the argv. The argv is shown to
+/// operators who list aliases but is never copied into cards, events, or effect outcomes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatchrunAliasRecord {
+    /// Alias identifier.
+    pub id: LatchrunAliasId,
+    /// Owning board.
+    pub board_id: BoardId,
+    /// Unique alias name per board.
+    pub name: String,
+    /// Latchrun session name or ID.
+    pub session: String,
+    /// Exact argv; the first element is the absolute executable.
+    pub argv: Vec<String>,
+    /// The board's Git common directory, which a submitting worktree must belong to.
+    pub repo_common_dir: Option<String>,
+    /// Absolute directory that must contain a submitting worktree.
+    pub worktree_root_prefix: Option<String>,
+    /// Operator who approved the alias.
+    pub approved_by: String,
+    /// Creation timestamp (UTC epoch milliseconds).
+    pub created_at_ms: i64,
+}
+
+/// Secret-free metadata about one Latchrun session, for status displays.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatchrunSessionInfo {
+    /// Operator-chosen session name.
+    pub name: String,
+    /// Latchrun's status word: `active`, `stopped`, `expired`, or `interrupted`.
+    pub state: String,
+    /// Whether the operator granted unattended access.
+    pub unattended: bool,
+    /// `exact`, `any_args`, or `any_command`.
+    pub command_scope: String,
+    /// Credential cache expiry as decimal Unix seconds, if credentials are cached.
+    pub cache_expires_at: Option<String>,
+    /// `enabled` or `disabled`, if Latchrun reported it.
+    pub sandbox_state: Option<String>,
+}
+
+/// Status-only outcome of one Latchrun command. Command output is never part of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum LatchrunExecResult {
+    /// The command ran to completion.
+    Completed {
+        /// Process exit code.
+        exit_code: i32,
+    },
+    /// Latchrun's allowlist refused the command; a `policy_denied` card was posted.
+    PolicyDenied {
+        /// Explanation without argv or output.
+        reason: String,
+    },
+    /// The command may or may not have run. The effect is `unresolved` and needs manual
+    /// reconciliation; it is never replayed.
+    UnknownOutcome {
+        /// Explanation without argv or output.
+        reason: String,
+    },
 }
 
 /// Record of one hook execution for one triggering event.
