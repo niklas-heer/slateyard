@@ -18,17 +18,18 @@ use slateyard_api::{
     RequestEnvelope, Response,
 };
 use slateyard_core::{
-    AddSchema, BoardStore, ClaimThread, Claimed, CreateChannel, CreateThread, EventQuery,
-    InitBoard, LabelThread, PostCard, ReleaseLease, RenewLease, SYSTEM_ACTOR, ThreadFilter,
-    WriteContext,
+    AddSchema, Admission, BoardStore, ClaimThread, Claimed, CreateChannel, CreateThread,
+    EventQuery, InitBoard, LabelThread, PostCard, ReleaseLease, RenewLease, SYSTEM_ACTOR,
+    ThreadFilter, WriteContext,
 };
 use slateyard_model::{
-    AttemptId, Board, EffectIntent, EffectKind, EffectStatus, ErrorCode, EventSeq, LeaseProof,
-    RequestId, RunnerKind, SessionHandle, SessionState, ThreadNumber, ThreadState, WorktreeBinding,
+    AttemptDisposition, AttemptId, Board, EffectIntent, EffectKind, EffectStatus, ErrorCode,
+    EventSeq, LeaseProof, RequestId, RunnerKind, SessionHandle, SessionState, ThreadNumber,
+    ThreadState, WorktreeBinding,
 };
 use slateyard_workbench::{
     SessionBackend as _, SessionStartSpec, TmuxBackend, WorkbenchError, WorktreeManager,
-    WorktreeProvisionSpec,
+    WorktreeProvisionSpec, tmux_session_name,
 };
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -70,11 +71,40 @@ pub struct ServiceParts {
     pub default_actor: String,
 }
 
+/// How long a claim retry waits for worktree or runner effects that an earlier request for
+/// the same attempt is still running.
+const CLAIM_SETTLE_TIMEOUT: Duration = Duration::from_mins(1);
+
 /// Parameters of a `runner_stop` intent.
 #[derive(Debug, Deserialize)]
 struct StopParams {
     #[serde(default)]
     session: Option<SessionHandle>,
+    #[serde(default)]
+    board: Option<String>,
+    #[serde(default)]
+    thread: Option<ThreadNumber>,
+    #[serde(default)]
+    attempt_id: Option<AttemptId>,
+    #[serde(default)]
+    runner: Option<RunnerKind>,
+}
+
+impl StopParams {
+    /// The session to stop: the attached handle, or else the deterministic tmux session
+    /// name, so a session whose handle was never recorded (a crash or an expiry before
+    /// `attach_session` committed) is still stopped.
+    fn handle(self) -> Result<Option<SessionHandle>, WorkbenchError> {
+        if let Some(handle) = self.session {
+            return Ok(Some(handle));
+        }
+        match (self.runner, self.board, self.thread, self.attempt_id) {
+            (Some(RunnerKind::Tmux), Some(board), Some(thread), Some(attempt_id)) => {
+                deterministic_session(&board, thread, attempt_id).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 /// Parameters of a `worktree_provision` intent.
@@ -85,6 +115,8 @@ struct ProvisionParams {
     git_common_dir: String,
     #[serde(default)]
     base_commit: Option<String>,
+    #[serde(default)]
+    resolved_base_commit: Option<String>,
 }
 
 /// Parameters of a `runner_start` intent.
@@ -331,6 +363,7 @@ impl Service {
                     runner,
                     command,
                     base_commit,
+                    resolved_base_commit: None,
                     from_attempt,
                     resume,
                 };
@@ -443,7 +476,26 @@ impl Service {
         for attempt in &report.invalidated {
             self.forget_proof(&attempt.attempt_id);
         }
+        if let Some(restored) = &report.restored {
+            tracing::warn!(
+                previous = %restored.previous_instance_id,
+                instance = %restored.instance_id,
+                "database was restored from a backup; rotated its instance identity"
+            );
+        }
+        // Starts whose outcome this recovery (or a restore rotation) just lost. Starts left
+        // unresolved by an earlier run are not stopped again, so a session kept on purpose
+        // survives later restarts.
+        let restored: Vec<&slateyard_model::EffectId> = report
+            .restored
+            .iter()
+            .flat_map(|restored| restored.unresolved.iter().map(|effect| &effect.id))
+            .collect();
         for effect in &report.open_effects {
+            let lost_now = matches!(
+                effect.status,
+                EffectStatus::Pending | EffectStatus::Admitted
+            ) || restored.contains(&&effect.id);
             match effect.kind {
                 EffectKind::RunnerStop => {
                     if let Err(error) = self.run_stop(effect, true).await {
@@ -453,23 +505,91 @@ impl Service {
                 EffectKind::WorktreeProvision
                 | EffectKind::RunnerStart
                 | EffectKind::WorktreeCleanup => {
-                    if matches!(
-                        effect.status,
-                        EffectStatus::Pending | EffectStatus::Admitted
-                    ) {
-                        let outcome = json!({
-                            "reason": "the daemon stopped before this effect finished",
-                        });
-                        if let Err(error) =
-                            self.record(effect, EffectStatus::Unresolved, outcome).await
-                        {
+                    let status = match self.flag_unresolved(effect).await {
+                        Ok(status) => status,
+                        Err(error) => {
                             tracing::warn!(effect = %effect.id, error = %error.message, "cannot flag effect");
+                            continue;
                         }
+                    };
+                    if effect.kind == EffectKind::RunnerStart
+                        && lost_now
+                        && status == EffectStatus::Unresolved
+                        && let Err(error) = self.stop_orphaned_start(effect).await
+                    {
+                        tracing::warn!(effect = %effect.id, error = %error.message, "cannot stop an orphaned runner session");
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Flag a still-open intent whose outcome the crash lost as `unresolved`, and return its
+    /// status afterwards. The status is read again first: flagging a worktree provision can
+    /// already have failed the runner start that depends on it.
+    async fn flag_unresolved(&self, effect: &EffectIntent) -> Result<EffectStatus, ApiError> {
+        let id = effect.id.clone();
+        let attempt_id = effect.attempt_id.clone();
+        self.store
+            .run(move |store| {
+                let current = store
+                    .list_attempt_effects(&attempt_id)?
+                    .into_iter()
+                    .find(|candidate| candidate.id == id)
+                    .map_or(EffectStatus::Failed, |current| current.status);
+                if !matches!(current, EffectStatus::Pending | EffectStatus::Admitted) {
+                    return Ok(current);
+                }
+                let outcome = json!({
+                    "reason": "the daemon stopped before this effect finished",
+                });
+                store
+                    .record_effect_status(
+                        &WriteContext::new(SYSTEM_ACTOR)?,
+                        &id,
+                        EffectStatus::Unresolved,
+                        Some(&outcome),
+                    )
+                    .map(|intent| intent.status)
+            })
+            .await
+    }
+
+    /// A runner start whose outcome was lost may have left a tmux session behind. Once its
+    /// attempt no longer holds the lease, stop that session by its deterministic name.
+    async fn stop_orphaned_start(&self, effect: &EffectIntent) -> Result<(), ApiError> {
+        let Ok(params) = serde_json::from_value::<StartParams>(effect.payload.clone()) else {
+            return Ok(());
+        };
+        if params.runner != RunnerKind::Tmux {
+            return Ok(());
+        }
+        let attempt_id = effect.attempt_id.clone();
+        let Some(record) = self
+            .store
+            .run(move |store| store.find_attempt(&attempt_id))
+            .await?
+        else {
+            return Ok(());
+        };
+        if record.attempt.disposition == AttemptDisposition::Active {
+            return Ok(());
+        }
+        let handle = match record.attempt.session {
+            Some(handle) => handle,
+            None => deterministic_session(
+                &record.board,
+                record.attempt.thread_number,
+                record.attempt.attempt_id,
+            )
+            .map_err(|error| workbench_error(&error))?,
+        };
+        tracing::info!(session = %handle.session_id, "stopping the session of an orphaned runner start");
+        let tmux = self.tmux.clone();
+        blocking(move || tmux.request_stop(&handle))
+            .await?
+            .map_err(|error| workbench_error(&error))
     }
 
     /// Expire dead leases and stop their runner sessions.
@@ -497,7 +617,9 @@ impl Service {
             .store
             .run(move |store| store.get_board_by_name(&board_name))
             .await?;
-        input.base_commit = self.resolve_base_commit(&board, &input).await?;
+        // The resolved commit is kept out of the idempotency fingerprint: a retry after the
+        // repository `HEAD` moved is still the same request.
+        input.resolved_base_commit = self.resolve_base_commit(&board, &input).await?;
 
         let claimant = ctx.actor().to_owned();
         let claimed = self
@@ -515,42 +637,28 @@ impl Service {
             .collect();
         self.run_stops(&takeover).await;
 
-        let mut worktree = None;
-        if let Some(effect) = own_effect(&claimed, EffectKind::WorktreeProvision)
-            && self.admit(effect, false).await?
+        // The store admits each intent once, so a retry of the same claim never repeats an
+        // effect that an earlier request already started.
+        let provision = own_effect(&claimed, EffectKind::WorktreeProvision);
+        if let Some(effect) = provision
+            && matches!(self.admit(effect).await?, Admission::Admitted(_))
+            && let Err(error) = self.provision(&claimed, effect).await
         {
-            match self.provision(&claimed, effect).await {
-                Ok(binding) => worktree = Some(binding),
-                Err(error) => {
-                    self.abandon(&claimant, &board.name, &claimed).await;
-                    return Err(error);
-                }
-            }
+            self.abandon(&claimant, &board.name, &claimed).await;
+            return Err(error);
         }
         if let Some(effect) = own_effect(&claimed, EffectKind::RunnerStart)
-            && self.admit(effect, false).await?
-        {
-            let worktree = match worktree {
-                Some(binding) => Some(binding),
-                None => self.attempt_worktree(&board.name, &claimed).await?,
-            };
-            if let Err(error) = self
-                .start_runner(&board, &claimed, effect, worktree.as_ref())
+            && matches!(self.admit(effect).await?, Admission::Admitted(_))
+            && let Err(error) = self
+                .start_admitted_runner(&board, &claimed, effect, provision.is_some())
                 .await
-            {
-                self.abandon(&claimant, &board.name, &claimed).await;
-                return Err(error);
-            }
+        {
+            self.abandon(&claimant, &board.name, &claimed).await;
+            return Err(error);
         }
 
         // Re-read the attempt so an idempotent retry reports the same bindings.
-        let effects = self
-            .store
-            .run({
-                let attempt_id = attempt_id.clone();
-                move |store| store.list_attempt_effects(&attempt_id)
-            })
-            .await?;
+        let effects = self.settled_effects(&claimed).await?;
         if let Some(failed) = effects.iter().find(|effect| {
             effect.status == EffectStatus::Failed
                 && matches!(
@@ -578,6 +686,77 @@ impl Service {
             worktree: attempt.as_ref().and_then(|a| a.worktree.clone()),
             session: attempt.and_then(|a| a.session),
         })
+    }
+
+    /// Start an admitted runner. When the claim requested a worktree, the runner starts only
+    /// inside that worktree, never in the board's original checkout.
+    async fn start_admitted_runner(
+        &self,
+        board: &Board,
+        claimed: &Claimed,
+        effect: &EffectIntent,
+        worktree_requested: bool,
+    ) -> Result<(), ApiError> {
+        let worktree = if worktree_requested {
+            if let Some(binding) = self.attempt_worktree(&board.name, claimed).await? {
+                Some(binding)
+            } else {
+                let message = "the requested worktree is not attached to the attempt; \
+                               the runner was not started";
+                self.record(effect, EffectStatus::Failed, json!({ "error": message }))
+                    .await?;
+                return Err(internal(message));
+            }
+        } else {
+            None
+        };
+        self.start_runner(board, claimed, effect, worktree.as_ref())
+            .await
+    }
+
+    /// Wait until no worktree or runner intent of the claimed attempt is still pending or
+    /// admitted, then return the attempt's intents. A retry that raced the original claim
+    /// thus reports the finished bindings instead of starting anything itself.
+    async fn settled_effects(&self, claimed: &Claimed) -> Result<Vec<EffectIntent>, ApiError> {
+        let deadline = Instant::now().checked_add(CLAIM_SETTLE_TIMEOUT);
+        let mut cursor = self.cursor.clone();
+        loop {
+            cursor.borrow_and_update();
+            let attempt_id = claimed.attempt.attempt_id.clone();
+            let effects = self
+                .store
+                .run(move |store| store.list_attempt_effects(&attempt_id))
+                .await?;
+            let in_flight = effects.iter().any(|effect| {
+                matches!(
+                    effect.kind,
+                    EffectKind::WorktreeProvision | EffectKind::RunnerStart
+                ) && matches!(
+                    effect.status,
+                    EffectStatus::Pending | EffectStatus::Admitted
+                )
+            });
+            if !in_flight {
+                return Ok(effects);
+            }
+            tokio::select! {
+                changed = cursor.changed() => {
+                    if changed.is_err() {
+                        return Err(unavailable("the board store"));
+                    }
+                }
+                () = sleep_until(deadline) => {
+                    return Err(ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!(
+                            "the claim of thread {} is still being set up by an earlier \
+                             request; retry with the same request id",
+                            claimed.thread
+                        ),
+                    ));
+                }
+            }
+        }
     }
 
     /// Resolve the base commit outside `SQLite`: an explicit commit, the prior attempt's
@@ -657,7 +836,7 @@ impl Service {
         let attempt_id = claimed.attempt.attempt_id.clone();
         let result = blocking(move || {
             let repo_root = PathBuf::from(&params.repo_root);
-            let base_commit = match params.base_commit {
+            let base_commit = match params.resolved_base_commit.or(params.base_commit) {
                 Some(commit) => commit,
                 None => WorktreeManager::resolve_head_commit(&repo_root)?,
             };
@@ -796,7 +975,11 @@ impl Service {
                     EffectStatus::Succeeded,
                     json!({ "session": session }),
                 )
-                .await
+                .await?;
+                if let Some(handle) = session {
+                    self.stop_if_lease_ended(handle).await;
+                }
+                Ok(())
             }
             Err(error) => {
                 self.record(
@@ -806,6 +989,39 @@ impl Service {
                 )
                 .await?;
                 Err(workbench_error(&error))
+            }
+        }
+    }
+
+    /// If the lease ended while tmux was starting, its runner stop may have run before the
+    /// session existed. Stop the new session so it cannot outlive the lease.
+    async fn stop_if_lease_ended(&self, handle: SessionHandle) {
+        let attempt_id = handle.attempt_id.clone();
+        let active = self
+            .store
+            .run(move |store| store.find_attempt(&attempt_id))
+            .await
+            .map(|record| {
+                record
+                    .is_some_and(|record| record.attempt.disposition == AttemptDisposition::Active)
+            });
+        match active {
+            Ok(true) => {}
+            Ok(false) => {
+                let tmux = self.tmux.clone();
+                let session = handle.session_id.clone();
+                match blocking(move || tmux.request_stop(&handle)).await {
+                    Ok(Ok(())) => {
+                        tracing::info!(%session, "stopped a session whose lease ended during start");
+                    }
+                    Ok(Err(error)) => tracing::warn!(%session, %error, "cannot stop the session"),
+                    Err(error) => {
+                        tracing::warn!(%session, error = %error.message, "cannot stop the session");
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = %error.message, "cannot check the lease after starting a session");
             }
         }
     }
@@ -887,22 +1103,38 @@ impl Service {
     }
 
     async fn run_stop(&self, effect: &EffectIntent, recovering: bool) -> Result<(), ApiError> {
-        if !self.admit(effect, recovering).await? {
+        // During recovery, admitted and unresolved stops are dispatched again as well.
+        let dispatch = match self.admit(effect).await? {
+            Admission::Admitted(_) => true,
+            Admission::Unchanged(current) => {
+                recovering
+                    && matches!(
+                        current.status,
+                        EffectStatus::Admitted | EffectStatus::Unresolved
+                    )
+            }
+            Admission::Waiting(_) | Admission::Rejected(_) => false,
+        };
+        if !dispatch {
             return Ok(());
         }
-        let params: StopParams = match serde_json::from_value(effect.payload.clone()) {
-            Ok(params) => params,
-            Err(error) => {
-                let outcome = json!({ "error": format!("unreadable stop intent: {error}") });
+        let handle = match serde_json::from_value::<StopParams>(effect.payload.clone())
+            .map_err(|error| format!("unreadable stop intent: {error}"))
+            .and_then(|params| params.handle().map_err(|error| error.to_string()))
+        {
+            Ok(handle) => handle,
+            Err(message) => {
+                let outcome = json!({ "error": message });
                 return self.record(effect, EffectStatus::Failed, outcome).await;
             }
         };
-        let outcome = match params.session {
+        let outcome = match handle {
             Some(handle) if handle.kind == RunnerKind::Tmux => {
                 let tmux = self.tmux.clone();
+                let session = handle.session_id.clone();
                 blocking(move || tmux.request_stop(&handle))
                     .await?
-                    .map(|()| json!({ "stopped": true }))
+                    .map(|()| json!({ "stopped": true, "session_id": session }))
             }
             Some(_) | None => Ok(json!({
                 "stopped": false,
@@ -920,34 +1152,13 @@ impl Service {
         }
     }
 
-    /// Move a pending intent to `admitted` in one actor job, so only one caller dispatches it.
-    /// During recovery, admitted and unresolved intents are dispatched again as well.
-    async fn admit(&self, effect: &EffectIntent, recovering: bool) -> Result<bool, ApiError> {
+    /// Move a pending intent to `admitted` in one store transaction, so only one caller
+    /// dispatches it. The store refuses worktree and runner intents whose lease is gone and
+    /// runner starts whose requested worktree is not ready.
+    async fn admit(&self, effect: &EffectIntent) -> Result<Admission, ApiError> {
         let id = effect.id.clone();
-        let attempt_id = effect.attempt_id.clone();
         self.store
-            .run(move |store| {
-                let Some(current) = store
-                    .list_attempt_effects(&attempt_id)?
-                    .into_iter()
-                    .find(|candidate| candidate.id == id)
-                else {
-                    return Ok(false);
-                };
-                match current.status {
-                    EffectStatus::Pending => {
-                        store.record_effect_status(
-                            &WriteContext::new(SYSTEM_ACTOR)?,
-                            &id,
-                            EffectStatus::Admitted,
-                            None,
-                        )?;
-                        Ok(true)
-                    }
-                    EffectStatus::Admitted | EffectStatus::Unresolved => Ok(recovering),
-                    EffectStatus::Succeeded | EffectStatus::Failed => Ok(false),
-                }
-            })
+            .run(move |store| store.admit_effect(&WriteContext::new(SYSTEM_ACTOR)?, &id))
             .await
     }
 
@@ -1073,9 +1284,19 @@ impl Service {
         let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms));
         let mut cursor = self.cursor.clone();
         let mut shutdown = self.shutdown.clone();
+        let current = self.store.run(|store| store.cursor()).await?;
         let mut since = match query.since {
+            // A cursor from before a restore would otherwise wait for events that the
+            // restored log may never reach, or silently skip the ones it does.
+            Some(since) if since > current => {
+                return Err(invalid(
+                    "event cursor is ahead of current board log (database may have been \
+                     restored); reload the board and wait from its current cursor",
+                )
+                .with_details(json!({ "since": since, "cursor": current })));
+            }
             Some(since) => since,
-            None => self.store.run(|store| store.cursor()).await?,
+            None => current,
         };
         loop {
             if *shutdown.borrow_and_update() {
@@ -1160,6 +1381,20 @@ impl Service {
         checks.push(check("tmux", tmux_check));
         checks
     }
+}
+
+/// The tmux session a runner start for this attempt creates, derived from its identity.
+fn deterministic_session(
+    board: &str,
+    thread: ThreadNumber,
+    attempt_id: AttemptId,
+) -> Result<SessionHandle, WorkbenchError> {
+    Ok(SessionHandle {
+        kind: RunnerKind::Tmux,
+        session_id: tmux_session_name(board, thread, &attempt_id)?,
+        attempt_id,
+        pane_id: None,
+    })
 }
 
 fn own_effect(claimed: &Claimed, kind: EffectKind) -> Option<&EffectIntent> {

@@ -26,12 +26,17 @@ use slateyard_client::{
     ClaimParams, ClientError, InitBoardParams, PostCardParams, SlateyardClient, WaitParams,
     discover_lease_proof,
 };
-use slateyard_core::{BoardStore, SystemClock};
-use slateyard_model::{
-    AttemptDisposition, ErrorCode, LeaseProof, RunnerKind, SessionHandle, SessionState,
-    SystemIdSource, ThreadNumber, ThreadState,
+use slateyard_core::{
+    Admission, BoardStore, ClaimThread, CreateThread, InitBoard, ReleaseLease, SYSTEM_ACTOR,
+    SystemClock, WriteContext,
 };
-use slateyard_workbench::{SessionBackend as _, TmuxBackend, WorktreeManager};
+use slateyard_model::{
+    AttemptDisposition, AttemptId, EffectKind, ErrorCode, LeaseProof, RequestId, RunnerKind,
+    SessionHandle, SessionState, SystemIdSource, ThreadNumber, ThreadState,
+};
+use slateyard_workbench::{
+    SessionBackend as _, SessionStartSpec, TmuxBackend, WorktreeManager, tmux_session_name,
+};
 use tempfile::TempDir;
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_slateyard-daemon");
@@ -729,7 +734,11 @@ fn wait_wakes_on_new_cards_and_times_out_otherwise() {
 }
 
 #[test]
-fn online_backup_restore_rotation_rejects_old_proofs() {
+#[expect(
+    clippy::too_many_lines,
+    reason = "backup, restore, and the first startup on the copy read best as one story"
+)]
+fn online_backup_restores_by_rotating_on_startup_and_rejects_old_proofs() {
     let mut harness = Harness::new();
     harness.spawn_daemon();
     let client = harness.client();
@@ -752,6 +761,21 @@ fn online_backup_restore_rotation_rejects_old_proofs() {
     let written = client.backup(&path_str(&backup)).expect("backup");
     assert_eq!(written, path_str(&backup));
     assert!(backup.is_file());
+    assert_eq!(
+        fs::metadata(&backup)
+            .expect("backup metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "backups hold board data and must be private"
+    );
+    let bytes = fs::read(&backup).expect("read backup");
+    let token = claimed.proof.token.as_bytes();
+    assert!(
+        !bytes.windows(token.len()).any(|window| window == token),
+        "the backup holds a live proof token"
+    );
     let error = client
         .backup(&path_str(&backup))
         .expect_err("backups never overwrite");
@@ -759,30 +783,19 @@ fn online_backup_restore_rotation_rejects_old_proofs() {
     let error = client.backup("relative.db").expect_err("relative path");
     assert_eq!(api_code(&error), ErrorCode::InvalidInput);
 
-    // The live database still honours the proof.
+    // The live database still honours the proof, and its log moves past the backup.
     client
         .renew_lease("backups", thread_number(1), claimed.proof.clone(), None)
         .expect("renew on the live daemon");
+    for text in ["one", "two", "three", "four", "five", "six"] {
+        client
+            .post_card(post("backups", 1, "note", json!({ "text": text }), None))
+            .expect("note");
+    }
+    let live_cursor = client.ping().expect("ping").cursor;
     harness.stop_daemon();
 
-    // Restore: open the copy, rotate its identity, and serve it.
-    let mut restored = BoardStore::open(
-        &backup,
-        std::sync::Arc::new(SystemClock::new()),
-        std::sync::Arc::new(SystemIdSource),
-    )
-    .expect("open backup");
-    assert_eq!(
-        restored.instance_id().expect("instance"),
-        claimed.proof.instance_id
-    );
-    let report = restored
-        .rotate_instance_after_restore()
-        .expect("rotate after restore");
-    assert_eq!(report.previous_instance_id, claimed.proof.instance_id);
-    assert_eq!(report.invalidated.len(), 1);
-    drop(restored);
-
+    // Restore by serving the copy as it is: startup rotates its identity by itself.
     harness.db = backup;
     harness.spawn_daemon();
     let client = harness.client();
@@ -804,10 +817,49 @@ fn online_backup_restore_rotation_rejects_old_proofs() {
         ))
         .expect_err("old proof cannot post progress");
     assert_eq!(api_code(&error), ErrorCode::LeaseStale);
+    let detail = client
+        .get_thread("backups", thread_number(1))
+        .expect("thread detail");
+    assert_eq!(
+        detail.attempts[0].disposition,
+        AttemptDisposition::Invalidated
+    );
+
+    // A waiter holding a cursor from the live log fails at once instead of hanging.
+    let restored_cursor = client.ping().expect("ping").cursor;
+    assert!(live_cursor > restored_cursor, "the restored log is behind");
+    let started = Instant::now();
+    let error = client
+        .wait_event(WaitParams {
+            board: Some("backups".to_owned()),
+            channel: None,
+            kinds: Vec::new(),
+            since: Some(live_cursor),
+            timeout_ms: 30_000,
+        })
+        .expect_err("a cursor ahead of the log");
+    assert_eq!(api_code(&error), ErrorCode::InvalidInput);
+    assert!(
+        error.to_string().contains("ahead of current board log"),
+        "{error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+
     // The invalidated lease no longer blocks the thread.
     client
         .claim_thread(claim("backups", 1, "claude-2", RunnerKind::None, false))
         .expect("claim after restore");
+    harness.stop_daemon();
+
+    // Startup rotated once; a later restart keeps the identity.
+    let instance = {
+        harness.spawn_daemon();
+        let instance = harness.client().ping().expect("ping").instance_id;
+        harness.stop_daemon();
+        instance
+    };
+    harness.spawn_daemon();
+    assert_eq!(harness.client().ping().expect("ping").instance_id, instance);
     harness.stop_daemon();
 }
 
@@ -838,12 +890,24 @@ fn client_auto_starts_the_daemon_binary() {
     let client = SlateyardClient::with_auto_start(&harness.socket, true)
         .with_daemon_program(&wrapper)
         .with_timeout(Duration::from_secs(30));
-    let pong = client.ping().unwrap_or_else(|error| {
-        panic!(
-            "auto-start failed: {error}\n--- daemon log ---\n{}",
-            harness.log()
-        )
-    });
+    // Another test thread can fork while it briefly holds the wrapper's write handle, and
+    // exec then fails with ETXTBSY. Nothing was started in that case, so try again.
+    let mut attempts = 0;
+    let pong = loop {
+        match client.ping() {
+            Ok(pong) => break pong,
+            Err(ClientError::AutoStart(message))
+                if message.contains("os error 26") && attempts < 20 =>
+            {
+                attempts += 1;
+                thread::sleep(POLL);
+            }
+            Err(error) => panic!(
+                "auto-start failed: {error}\n--- daemon log ---\n{}",
+                harness.log()
+            ),
+        }
+    };
     assert!(harness.socket.exists());
     assert!(
         harness.db.is_file(),
@@ -1003,5 +1067,214 @@ fn failed_worktree_provisioning_gives_the_lease_back() {
         .claim_thread(claim("broken", 1, "claude-2", RunnerKind::None, true))
         .expect("a later claim succeeds");
     assert!(claimed.worktree.is_some());
+    harness.stop_daemon();
+}
+
+#[test]
+fn identical_claim_retry_after_head_moves_returns_the_original_proof() {
+    let mut harness = Harness::new();
+    let repo = harness.init_repo();
+    harness.spawn_daemon();
+    let client = harness.client();
+    init_git_board(&client, "moving", &repo);
+    client
+        .create_thread("moving", "general", "Retry me", Vec::new())
+        .expect("thread");
+
+    let retrying = harness
+        .client()
+        .with_request_id(Some(RequestId::new("claim-once").expect("request id")));
+    let first = retrying
+        .claim_thread(claim("moving", 1, "claude-1", RunnerKind::None, true))
+        .expect("claim");
+    let worktree = first.worktree.clone().expect("worktree");
+
+    // The repository HEAD advances before the client retries the same request.
+    fs::write(repo.join("NEXT.md"), "next\n").expect("write");
+    git(&repo, &["add", "NEXT.md"]);
+    git(&repo, &["commit", "-q", "-m", "next"]);
+    let head = WorktreeManager::resolve_head_commit(&repo).expect("head");
+    assert_ne!(head, worktree.base_commit);
+
+    let retry = retrying
+        .claim_thread(claim("moving", 1, "claude-1", RunnerKind::None, true))
+        .unwrap_or_else(|error| panic!("identical retry failed: {error}"));
+    assert_eq!(retry.proof, first.proof);
+    assert_eq!(retry.worktree, first.worktree);
+    harness.stop_daemon();
+}
+
+#[test]
+fn failed_worktree_retry_never_starts_tmux_in_the_original_checkout() {
+    if !tmux_available() {
+        return;
+    }
+    let mut harness = Harness::new();
+    let repo = harness.init_repo();
+    harness.spawn_daemon();
+    let client = harness.client();
+    init_git_board(&client, "broken", &repo);
+    client
+        .create_thread("broken", "general", "Bad base", Vec::new())
+        .expect("thread");
+
+    let mut params = claim("broken", 1, "claude-1", RunnerKind::Tmux, true);
+    params.base_commit = Some("no-such-commit".to_owned());
+    params.command = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "touch ran-here; sleep 30".to_owned(),
+    ];
+    let retrying = harness
+        .client()
+        .with_request_id(Some(RequestId::new("claim-broken").expect("request id")));
+    let first = retrying
+        .claim_thread(params.clone())
+        .expect_err("unknown base commit");
+    assert!(first.api_error().is_some(), "{first}");
+    // The retry replays the saved claim; its runner start must stay failed.
+    let retry = retrying
+        .claim_thread(params)
+        .expect_err("the failed claim stays failed");
+    assert!(retry.api_error().is_some(), "{retry}");
+
+    let detail = client
+        .get_thread("broken", thread_number(1))
+        .expect("thread detail");
+    assert_eq!(detail.attempts.len(), 1);
+    let attempt = &detail.attempts[0];
+    assert_eq!(attempt.disposition, AttemptDisposition::Released);
+    assert!(attempt.session.is_none(), "no runner session was attached");
+    let session = SessionHandle {
+        kind: RunnerKind::Tmux,
+        attempt_id: attempt.attempt_id.clone(),
+        session_id: tmux_session_name("broken", thread_number(1), &attempt.attempt_id)
+            .expect("session name"),
+        pane_id: None,
+    };
+    assert_eq!(harness.tmux().observe(&session), SessionState::Missing);
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        !repo.join("ran-here").exists(),
+        "the runner ran in the original checkout"
+    );
+    harness.stop_daemon();
+}
+
+/// Claim a tmux runner directly in the store and start its session without attaching it,
+/// as a daemon that crashed between `tmux new-session` and `attach_session` would leave it.
+fn orphaned_runner(
+    harness: &Harness,
+    store: &mut BoardStore,
+    thread: u64,
+) -> (LeaseProof, SessionHandle) {
+    let claimed = store
+        .claim_thread(
+            &WriteContext::new("claude-1").expect("ctx"),
+            &ClaimThread {
+                board: "orphans".to_owned(),
+                thread: Some(thread_number(thread)),
+                ttl_secs: Some(600),
+                runner: RunnerKind::Tmux,
+                command: vec!["sleep".to_owned(), "30".to_owned()],
+                ..ClaimThread::default()
+            },
+        )
+        .expect("claim");
+    let start = claimed
+        .effects
+        .iter()
+        .find(|effect| effect.kind == EffectKind::RunnerStart)
+        .expect("runner start intent");
+    let admitted = store
+        .admit_effect(&WriteContext::new(SYSTEM_ACTOR).expect("ctx"), &start.id)
+        .expect("admit");
+    assert!(matches!(admitted, Admission::Admitted(_)));
+    let attempt_id: AttemptId = claimed.proof.attempt_id.clone();
+    let session = harness
+        .tmux()
+        .start(&SessionStartSpec {
+            board_name: "orphans".to_owned(),
+            thread_number: thread_number(thread),
+            attempt_id,
+            actor: "claude-1".to_owned(),
+            working_dir: harness.root(),
+            proof_path: harness.root().join("unused-proof.json"),
+            socket_path: None,
+            command: vec!["sleep".to_owned(), "30".to_owned()],
+        })
+        .expect("start tmux")
+        .expect("session handle");
+    assert_eq!(harness.tmux().observe(&session), SessionState::Alive);
+    (claimed.proof, session)
+}
+
+#[test]
+fn runner_stop_without_a_session_handle_stops_the_deterministic_session() {
+    if !tmux_available() {
+        return;
+    }
+    let mut harness = Harness::new();
+    fs::create_dir_all(harness.db.parent().expect("db dir")).expect("data dir");
+    let mut store = BoardStore::open(
+        &harness.db,
+        std::sync::Arc::new(SystemClock::new()),
+        std::sync::Arc::new(SystemIdSource),
+    )
+    .expect("open store");
+    let human = WriteContext::new("human").expect("ctx");
+    store
+        .init_board(
+            &human,
+            &InitBoard {
+                name: "orphans".to_owned(),
+                repo_root: None,
+                git_common_dir: None,
+                default_channel: None,
+            },
+        )
+        .expect("board");
+    for title in ["released offline", "released live"] {
+        store
+            .create_thread(
+                &human,
+                &CreateThread {
+                    board: "orphans".to_owned(),
+                    channel: "general".to_owned(),
+                    title: title.to_owned(),
+                    labels: Vec::new(),
+                },
+            )
+            .expect("thread");
+    }
+    let (offline_proof, offline) = orphaned_runner(&harness, &mut store, 1);
+    let (live_proof, live) = orphaned_runner(&harness, &mut store, 2);
+    // The first lease ends while the daemon is down, before any session was attached.
+    store
+        .release_lease(
+            &WriteContext::new("claude-1").expect("ctx"),
+            &ReleaseLease {
+                board: "orphans".to_owned(),
+                thread: thread_number(1),
+                proof: offline_proof,
+                done: false,
+                keep_session: false,
+            },
+        )
+        .expect("release offline");
+    drop(store);
+
+    // Startup recovery runs the stop by the deterministic session name.
+    harness.spawn_daemon();
+    assert_session_stopped(&harness.tmux(), &offline);
+    // The second lease is still live, so its session keeps running.
+    assert_eq!(harness.tmux().observe(&live), SessionState::Alive);
+
+    // Releasing it through the daemon stops the session it never recorded a handle for.
+    let client = harness.client();
+    client
+        .release_lease("orphans", thread_number(2), live_proof, false, false)
+        .expect("release live");
+    assert_session_stopped(&harness.tmux(), &live);
     harness.stop_daemon();
 }

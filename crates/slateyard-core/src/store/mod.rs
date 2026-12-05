@@ -142,22 +142,64 @@ impl BoardStore {
 
     /// Write a consistent online backup of the database to `destination`.
     ///
-    /// The destination must not exist yet, so a backup never overwrites another database.
+    /// The destination file is created exclusively (mode `0600` on Unix), so a backup never
+    /// overwrites another file and never races one created at the same path. The copy is
+    /// then made safe to keep: lease proof tokens are scrubbed, saved idempotency receipts
+    /// (which hold issued proofs) are dropped, and the copy is flagged so the first
+    /// [`BoardStore::reconcile_on_startup`] on it rotates the instance identity. A partial
+    /// copy is removed if any step fails.
     ///
     /// # Errors
     /// Returns [`CoreError::AlreadyExists`] if the destination exists, or a storage error.
     pub fn backup_to(&self, destination: impl AsRef<Path>) -> CoreResult<()> {
         let destination = destination.as_ref();
-        if destination.exists() {
-            return Err(CoreError::AlreadyExists {
-                entity: "backup destination",
-                key: destination.display().to_string(),
-            });
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
         }
+        match options.open(destination) {
+            Ok(file) => drop(file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(CoreError::AlreadyExists {
+                    entity: "backup destination",
+                    key: destination.display().to_string(),
+                });
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        }
+        let result = self.write_backup(destination);
+        if result.is_err() {
+            for suffix in ["", "-journal", "-wal", "-shm"] {
+                let mut path = destination.as_os_str().to_owned();
+                path.push(suffix);
+                // Best effort: the original error matters more than a failed cleanup.
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        result
+    }
+
+    fn write_backup(&self, destination: &Path) -> CoreResult<()> {
         let mut target = Connection::open(destination)?;
-        let backup = rusqlite::backup::Backup::new(&self.conn, &mut target)?;
-        backup.run_to_completion(BACKUP_PAGES_PER_STEP, Duration::ZERO, None)?;
-        Ok(())
+        {
+            let backup = rusqlite::backup::Backup::new(&self.conn, &mut target)?;
+            backup.run_to_completion(BACKUP_PAGES_PER_STEP, Duration::ZERO, None)?;
+        }
+        // Overwrite freed space so scrubbed tokens and receipts do not linger in free pages.
+        target.pragma_update(None, "secure_delete", "ON")?;
+        let tx = target.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, '1')
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [leases::NEEDS_RESTORE_ROTATION],
+        )?;
+        tx.execute("UPDATE lease_attempts SET token = ''", [])?;
+        tx.execute("DELETE FROM request_receipts", [])?;
+        tx.commit()?;
+        target.close().map_err(|(_, error)| CoreError::from(error))
     }
 
     /// Run `body` inside a `BEGIN IMMEDIATE` transaction with idempotency receipts.

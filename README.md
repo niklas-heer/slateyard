@@ -1,6 +1,6 @@
 # Slateyard
 
-> **Status: Design stage.** Nothing ships yet. This README starts with a Working Backwards press release for the target product, followed by FAQs and the release plan. See [docs/design.md](docs/design.md) for the technical architecture.
+> **Status: Release 0.1 implemented.** The core board, leases, worktrees, tmux runner, daemon, and CLI are built and tested. Releases 0.2 (Lua scripts), 0.3 (Latchrun), and 0.4 (Dioxus desktop app) are next. This README starts with a Working Backwards press release for the full target product, followed by FAQs and the release plan. See [docs/design.md](docs/design.md) for the technical architecture.
 
 ---
 
@@ -147,15 +147,15 @@ One machine owns the SQLite board file and daemon. Board state lives in SQLite, 
 
 ## Release Plan
 
-Slateyard is planned in four releases. Nothing ships yet.
+Slateyard is built in four releases. Release 0.1 is implemented and tested on `main`.
 
-| Release | Scope |
-| --- | --- |
-| **0.1** | Workspace libraries, SQLite store, daemon, CLI (`init`, `thread`, `claim`, `post`, `renew`, `release`, `wait`, `status`, `show`, `attach`, `doctor`, `agent-guide`), typed cards (5 built-in + custom JSON Schemas), labels, expiring leases, per-claim Git worktrees, `tmux` and `none` runners, deterministic simulation suite |
-| **0.2** | Sandboxed Lua 5.4 runtime (`mlua`), Selene lint and StyLua format checks on publish, immutable versioned packages with `require` libraries, pure board-mutation scripts, and operator-approved event hooks |
-| **0.3** | Upstream `latchrun-client` integration, status-only execution, `slateyard exec` and Lua intents, durable operation tracking, and `policy_denied` cards |
-| **0.4** | Dioxus Desktop app over Unix socket: Board, Thread, Attention, Sessions, and Scripts/Hooks views |
-| **Later** | Herdr runner adapter, loopback web UI with local auth, bounded attachments, MCP adapter, advisory path-overlap warnings |
+| Release | Status | Scope |
+| --- | --- | --- |
+| **0.1** | Implemented | Workspace libraries, SQLite store, daemon, CLI (`init`, `thread`, `claim`, `post`, `renew`, `release`, `wait`, `status`, `show`, `attach`, `doctor`, `agent-guide`), typed cards (5 built-in + custom JSON Schemas), labels, expiring leases, per-claim Git worktrees, `tmux` and `none` runners, deterministic simulation suite |
+| **0.2** | Next | Sandboxed Lua 5.4 runtime (`mlua`), Selene lint and StyLua format checks on publish, immutable versioned packages with `require` libraries, pure board-mutation scripts, and operator-approved event hooks |
+| **0.3** | Planned | Upstream `latchrun-client` integration, status-only execution, `slateyard exec` and Lua intents, durable operation tracking, and `policy_denied` cards |
+| **0.4** | Planned | Dioxus Desktop app over Unix socket: Board, Thread, Attention, Sessions, and Scripts/Hooks views |
+| **Later** | Planned | Herdr runner adapter, loopback web UI with local auth, bounded attachments, MCP adapter, advisory path-overlap warnings |
 
 ## Documentation
 

@@ -1,19 +1,20 @@
 //! Worktree and session bindings and durable effect intent status.
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use slateyard_model::{
-    AttemptId, EffectId, EffectIntent, EffectStatus, LeaseAttempt, SessionHandle, WorktreeBinding,
+    AttemptId, ClockReading, EffectId, EffectIntent, EffectKind, EffectStatus, LeaseAttempt,
+    SessionHandle, WorktreeBinding,
 };
 
 use super::BoardStore;
 use super::rows::{
-    EFFECT_COLUMNS, NewEvent, attempt_by_id, board_by_name, effect_from_raw, effect_from_row,
-    insert_event, query_effects, thread_row_by_id,
+    EFFECT_COLUMNS, NewEvent, TxEnv, attempt_by_id, board_by_name, board_name_by_id,
+    effect_from_raw, effect_from_row, insert_event, query_effects, thread_row_by_id,
 };
 use crate::error::{CoreError, CoreResult};
-use crate::types::WriteContext;
+use crate::types::{Admission, AttemptRecord, WriteContext};
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,6 +64,187 @@ struct EffectStatusInput<'a> {
     effect_id: &'a EffectId,
     status: EffectStatus,
     outcome: Option<&'a Value>,
+}
+
+#[derive(Serialize)]
+struct AdmitInput<'a> {
+    effect_id: &'a EffectId,
+}
+
+/// Whether a pending intent may be admitted now.
+enum Gate {
+    /// Nothing blocks dispatch.
+    Open,
+    /// A prerequisite intent is still in flight.
+    Wait,
+    /// The intent can never run; the reason is recorded on it.
+    Reject(String),
+}
+
+/// Effects that act on behalf of a lease and must not start once it is gone.
+const fn lease_bound(kind: EffectKind) -> bool {
+    matches!(
+        kind,
+        EffectKind::WorktreeProvision | EffectKind::RunnerStart
+    )
+}
+
+/// Decide whether `intent` may move from `pending` to `admitted` at `now`.
+///
+/// Worktree provisioning and runner starts need a live attempt. A runner start also needs
+/// the attempt's worktree when one was requested: it waits while provisioning is in flight
+/// and is rejected once provisioning failed, so a runner never starts in the original
+/// checkout instead.
+fn admission_gate(
+    conn: &Connection,
+    intent: &EffectIntent,
+    now: &ClockReading,
+) -> CoreResult<Gate> {
+    if !lease_bound(intent.kind) {
+        return Ok(Gate::Open);
+    }
+    let Some(attempt) = attempt_by_id(conn, &intent.attempt_id)? else {
+        return Ok(Gate::Reject("the attempt does not exist".to_owned()));
+    };
+    if !attempt.is_live(now) {
+        return Ok(Gate::Reject(
+            "the attempt no longer holds a live lease".to_owned(),
+        ));
+    }
+    if intent.kind != EffectKind::RunnerStart {
+        return Ok(Gate::Open);
+    }
+    let provisions = query_effects(
+        conn,
+        "attempt_id = ?1 AND kind = 'worktree_provision'",
+        [intent.attempt_id.as_str()],
+    )?;
+    for provision in provisions {
+        match provision.status {
+            EffectStatus::Pending | EffectStatus::Admitted => return Ok(Gate::Wait),
+            EffectStatus::Failed | EffectStatus::Unresolved => {
+                return Ok(Gate::Reject(
+                    "the requested worktree was not provisioned".to_owned(),
+                ));
+            }
+            EffectStatus::Succeeded => {
+                if attempt.model.worktree.is_none() {
+                    return Ok(Gate::Reject(
+                        "the requested worktree is not attached to the attempt".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(Gate::Open)
+}
+
+fn effect_by_id(conn: &Connection, effect_id: &EffectId) -> CoreResult<EffectIntent> {
+    conn.query_row(
+        &format!("SELECT {EFFECT_COLUMNS} FROM effect_intents WHERE id = ?1"),
+        [effect_id.as_str()],
+        effect_from_row,
+    )
+    .optional()?
+    .map(effect_from_raw)
+    .transpose()?
+    .ok_or_else(|| CoreError::not_found("effect", effect_id.as_str()))
+}
+
+/// Store a new status (and optional outcome) on `intent` and log `effect.updated`.
+///
+/// The caller has already checked that the transition is allowed.
+fn set_status_in_tx(
+    conn: &Connection,
+    env: &TxEnv<'_>,
+    intent: &mut EffectIntent,
+    status: EffectStatus,
+    outcome: Option<&Value>,
+) -> CoreResult<()> {
+    let previous = intent.status;
+    if let Some(outcome) = outcome {
+        if let Value::Object(map) = &mut intent.payload {
+            map.insert("outcome".to_owned(), outcome.clone());
+        } else {
+            intent.payload = json!({ "params": intent.payload, "outcome": outcome });
+        }
+    }
+    intent.status = status;
+    intent.updated_at_ms = env.now.utc_ms;
+    conn.execute(
+        "UPDATE effect_intents SET status = ?2, payload_json = ?3, updated_at_ms = ?4
+         WHERE id = ?1",
+        params![
+            intent.id.as_str(),
+            status.as_str(),
+            serde_json::to_string(&intent.payload)?,
+            env.now.utc_ms,
+        ],
+    )?;
+    let thread = thread_row_by_id(conn, intent.thread_id.as_str())?;
+    insert_event(
+        conn,
+        &env.now,
+        &NewEvent::thread(
+            "effect.updated",
+            &thread,
+            env.actor,
+            intent.id.as_str(),
+            json!({
+                "effect_id": intent.id,
+                "attempt_id": intent.attempt_id,
+                "kind": intent.kind,
+                "from": previous,
+                "to": status,
+            }),
+        ),
+    )?;
+    Ok(())
+}
+
+/// Mark the attempt's still-pending intents of the given kinds `failed`, so no later caller
+/// can admit them. Returns the failed intents.
+pub(super) fn fail_pending_in_tx(
+    conn: &Connection,
+    env: &TxEnv<'_>,
+    attempt_id: &AttemptId,
+    kinds: &[EffectKind],
+    reason: &str,
+) -> CoreResult<Vec<EffectIntent>> {
+    let pending = query_effects(
+        conn,
+        "attempt_id = ?1 AND status = 'pending'",
+        [attempt_id.as_str()],
+    )?;
+    let outcome = json!({ "error": reason });
+    let mut failed = Vec::new();
+    for mut intent in pending {
+        if kinds.contains(&intent.kind) {
+            set_status_in_tx(conn, env, &mut intent, EffectStatus::Failed, Some(&outcome))?;
+            failed.push(intent);
+        }
+    }
+    Ok(failed)
+}
+
+/// After a worktree provision stopped short of success, fail the runner start that depends
+/// on it in the same transaction.
+fn cascade_in_tx(conn: &Connection, env: &TxEnv<'_>, intent: &EffectIntent) -> CoreResult<()> {
+    if intent.kind == EffectKind::WorktreeProvision
+        && matches!(
+            intent.status,
+            EffectStatus::Failed | EffectStatus::Unresolved
+        )
+    {
+        fail_pending_in_tx(
+            conn,
+            env,
+            &intent.attempt_id,
+            &[EffectKind::RunnerStart],
+            "the requested worktree was not provisioned",
+        )?;
+    }
+    Ok(())
 }
 
 const fn transition_allowed(from: EffectStatus, to: EffectStatus) -> bool {
@@ -172,16 +354,7 @@ impl BoardStore {
             outcome,
         };
         self.write(ctx, "record_effect_status", &input, |tx, env| {
-            let mut intent = tx
-                .query_row(
-                    &format!("SELECT {EFFECT_COLUMNS} FROM effect_intents WHERE id = ?1"),
-                    [effect_id.as_str()],
-                    effect_from_row,
-                )
-                .optional()?
-                .map(effect_from_raw)
-                .transpose()?
-                .ok_or_else(|| CoreError::not_found("effect", effect_id.as_str()))?;
+            let mut intent = effect_by_id(tx, effect_id)?;
             if intent.status == status && outcome.is_none() {
                 return Ok(intent);
             }
@@ -193,45 +366,77 @@ impl BoardStore {
                     status.as_str()
                 )));
             }
-            let previous = intent.status;
-            if let Some(outcome) = outcome {
-                if let Value::Object(map) = &mut intent.payload {
-                    map.insert("outcome".to_owned(), outcome.clone());
-                } else {
-                    intent.payload = json!({ "params": intent.payload, "outcome": outcome });
+            if intent.status != status && status == EffectStatus::Admitted {
+                match admission_gate(tx, &intent, &env.now)? {
+                    Gate::Open => {}
+                    Gate::Wait => {
+                        return Err(CoreError::invalid(format!(
+                            "effect {effect_id} waits for worktree provisioning"
+                        )));
+                    }
+                    Gate::Reject(reason) => {
+                        return Err(CoreError::invalid(format!(
+                            "effect {effect_id} cannot be admitted: {reason}"
+                        )));
+                    }
                 }
             }
-            intent.status = status;
-            intent.updated_at_ms = env.now.utc_ms;
-            tx.execute(
-                "UPDATE effect_intents SET status = ?2, payload_json = ?3, updated_at_ms = ?4
-                 WHERE id = ?1",
-                params![
-                    effect_id.as_str(),
-                    status.as_str(),
-                    serde_json::to_string(&intent.payload)?,
-                    env.now.utc_ms,
-                ],
-            )?;
-            let thread = thread_row_by_id(tx, intent.thread_id.as_str())?;
-            insert_event(
-                tx,
-                &env.now,
-                &NewEvent::thread(
-                    "effect.updated",
-                    &thread,
-                    env.actor,
-                    effect_id.as_str(),
-                    json!({
-                        "effect_id": effect_id,
-                        "attempt_id": intent.attempt_id,
-                        "kind": intent.kind,
-                        "from": previous,
-                        "to": status,
-                    }),
-                ),
-            )?;
+            set_status_in_tx(tx, env, &mut intent, status, outcome)?;
+            cascade_in_tx(tx, env, &intent)?;
             Ok(intent)
+        })
+    }
+
+    /// Admit a pending intent for dispatch, checking in the same write transaction that it
+    /// may still run.
+    ///
+    /// Worktree provisioning and runner starts are admitted only while their attempt holds
+    /// a live lease; otherwise they are marked `failed`. A runner start for an attempt that
+    /// requested a worktree waits while provisioning is in flight and fails once
+    /// provisioning failed. Intents that are not pending are returned unchanged.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] for an unknown intent.
+    pub fn admit_effect(
+        &mut self,
+        ctx: &WriteContext,
+        effect_id: &EffectId,
+    ) -> CoreResult<Admission> {
+        self.write(ctx, "admit_effect", &AdmitInput { effect_id }, |tx, env| {
+            let mut intent = effect_by_id(tx, effect_id)?;
+            if intent.status != EffectStatus::Pending {
+                return Ok(Admission::Unchanged(intent));
+            }
+            match admission_gate(tx, &intent, &env.now)? {
+                Gate::Open => {
+                    set_status_in_tx(tx, env, &mut intent, EffectStatus::Admitted, None)?;
+                    Ok(Admission::Admitted(intent))
+                }
+                Gate::Wait => Ok(Admission::Waiting(intent)),
+                Gate::Reject(reason) => {
+                    let outcome = json!({ "error": reason });
+                    set_status_in_tx(tx, env, &mut intent, EffectStatus::Failed, Some(&outcome))?;
+                    cascade_in_tx(tx, env, &intent)?;
+                    Ok(Admission::Rejected(intent))
+                }
+            }
+        })
+    }
+
+    /// Look up an attempt together with its board name.
+    ///
+    /// # Errors
+    /// Returns a storage error.
+    pub fn find_attempt(&self, attempt_id: &AttemptId) -> CoreResult<Option<AttemptRecord>> {
+        self.read(|conn, _| {
+            attempt_by_id(conn, attempt_id)?
+                .map(|attempt| {
+                    Ok(AttemptRecord {
+                        board: board_name_by_id(conn, &attempt.model.board_id)?,
+                        attempt: attempt.model,
+                    })
+                })
+                .transpose()
         })
     }
 

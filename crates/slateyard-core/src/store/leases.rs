@@ -1,6 +1,6 @@
 //! Fenced lease state machine: claim, renew, release, unified expiry, and recovery.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 use slateyard_model::{
     AttemptDisposition, AttemptId, Board, ClockReading, DEFAULT_LEASE_TTL_SECS, EffectIntent,
@@ -10,10 +10,12 @@ use slateyard_model::{
 
 use super::BoardStore;
 use super::boards::{validate_label, validate_name};
+use super::effects::fail_pending_in_tx;
 use super::rows::{
     self, Attempt, NewEvent, THREAD_COLUMNS, THREAD_FROM, ThreadRow, TxEnv, attempt_by_id,
-    board_by_name, insert_effect, insert_event, ms_to_ns, query_attempts, query_effects,
-    secs_to_ms, thread_from_raw, thread_from_row, thread_row, thread_row_by_id, to_i64,
+    board_by_name, board_name_by_id, insert_effect, insert_event, ms_to_ns, query_attempts,
+    query_effects, secs_to_ms, thread_from_raw, thread_from_row, thread_row, thread_row_by_id,
+    to_i64,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::types::{
@@ -23,6 +25,10 @@ use crate::types::{
 
 /// Open effect statuses that still need dispatch or reconciliation.
 const OPEN_EFFECTS_WHERE: &str = "status IN ('pending', 'admitted', 'unresolved')";
+
+/// `meta` key set in backup copies so the first startup on a restored copy rotates the
+/// instance identity before serving anything.
+pub const NEEDS_RESTORE_ROTATION: &str = "needs_restore_rotation";
 
 /// Validate an optional TTL in seconds and return it in milliseconds.
 fn ttl_ms(ttl_secs: Option<u64>) -> CoreResult<u64> {
@@ -160,7 +166,11 @@ pub fn renew_in_tx(
 }
 
 /// Shared closing step: mark the attempt, revoke its grant, clear the thread's current
-/// attempt, and enqueue a runner stop when a runner is bound and `stop_runner` is set.
+/// attempt, fail its never-admitted worktree and runner intents, and enqueue a runner stop
+/// when a runner is bound and `stop_runner` is set.
+///
+/// The stop intent names the board, thread, and attempt, so the daemon can derive the
+/// deterministic runner session name even when no session handle was ever attached.
 fn close_attempt(
     conn: &Connection,
     env: &TxEnv<'_>,
@@ -188,6 +198,13 @@ fn close_attempt(
          WHERE id = ?1 AND current_attempt_id = ?2",
         params![thread.id.as_str(), id, env.now.utc_ms],
     )?;
+    fail_pending_in_tx(
+        conn,
+        env,
+        &attempt.model.attempt_id,
+        &[EffectKind::WorktreeProvision, EffectKind::RunnerStart],
+        "the attempt closed before this effect was admitted",
+    )?;
     let mut effects = Vec::new();
     if stop_runner && attempt.runner_bound() {
         effects.push(insert_effect(
@@ -197,6 +214,8 @@ fn close_attempt(
             &attempt.model.attempt_id,
             EffectKind::RunnerStop,
             json!({
+                "board": board_name_by_id(conn, &thread.board_id)?,
+                "thread": thread.number,
                 "attempt_id": attempt.model.attempt_id,
                 "runner": attempt.runner,
                 "session": attempt.model.session,
@@ -585,6 +604,7 @@ fn enqueue_claim_effects(
                 "git_common_dir": board.git_common_dir,
                 "branch": format!("slateyard/{}-{}", thread.number, attempt_id),
                 "base_commit": input.base_commit,
+                "resolved_base_commit": input.resolved_base_commit.as_ref().or(input.base_commit.as_ref()),
                 "from_attempt": prior.map(|p| &p.model.attempt_id),
                 "prior_worktree": prior.and_then(|p| p.model.worktree.as_ref()),
             }),
@@ -598,6 +618,8 @@ fn enqueue_claim_effects(
             attempt_id,
             EffectKind::RunnerStart,
             json!({
+                "board": board.name,
+                "thread": thread.number,
                 "attempt_id": attempt_id,
                 "runner": input.runner,
                 "command": input.command,
@@ -777,13 +799,24 @@ impl BoardStore {
     /// Invalidate attempts from a previous boot and list intents needing reconciliation.
     ///
     /// Attempts whose clock identity matches the current boot stay live, so a daemon
-    /// restart within one boot preserves leases.
+    /// restart within one boot preserves leases. A database restored from a
+    /// [`BoardStore::backup_to`] copy is rotated first, exactly as
+    /// [`BoardStore::rotate_instance_after_restore`] would, so serving a restored copy never
+    /// honours proofs issued before the backup.
     ///
     /// # Errors
     /// Returns a storage error.
     pub fn reconcile_on_startup(&mut self) -> CoreResult<ReconcileReport> {
         self.system_write(|tx, env| {
             let mut report = ReconcileReport::default();
+            if restore_rotation_pending(tx)? {
+                let restored = rotate_in_tx(tx, env)?;
+                report
+                    .invalidated
+                    .extend(restored.invalidated.iter().cloned());
+                report.effects.extend(restored.effects.iter().cloned());
+                report.restored = Some(restored);
+            }
             for attempt in active_attempts(tx)? {
                 if attempt.model.clock_id == env.now.clock_id {
                     continue;
@@ -802,68 +835,86 @@ impl BoardStore {
     /// Rotate the instance identity after restoring a backup.
     ///
     /// Pending and admitted intents become `unresolved` (their outcome is unknown to the
-    /// restored database), every active attempt is invalidated, and proofs issued under the
-    /// previous identity are rejected from then on.
+    /// restored database), every active attempt is invalidated, saved idempotency receipts
+    /// are dropped, and proofs issued under the previous identity are rejected from then on.
+    /// [`BoardStore::reconcile_on_startup`] does this automatically for backup copies.
     ///
     /// # Errors
     /// Returns a storage error.
     pub fn rotate_instance_after_restore(&mut self) -> CoreResult<RestoreReport> {
-        self.system_write(|tx, env| {
-            let previous_instance_id = rows::instance_id(tx)?;
-            let instance_id = InstanceId::new(env.ids.next_ulid())?;
-            tx.execute(
-                "UPDATE meta SET value = ?1 WHERE key = 'instance_id'",
-                [instance_id.as_str()],
-            )?;
-            let to_unresolve = query_effects(tx, "status IN ('pending', 'admitted')", [])?;
-            tx.execute(
-                "UPDATE effect_intents SET status = 'unresolved', updated_at_ms = ?1
-                 WHERE status IN ('pending', 'admitted')",
-                [env.now.utc_ms],
-            )?;
-            let unresolved = to_unresolve
-                .into_iter()
-                .map(|mut intent| {
-                    intent.status = EffectStatus::Unresolved;
-                    intent.updated_at_ms = env.now.utc_ms;
-                    intent
-                })
-                .collect();
-            let mut invalidated = Vec::new();
-            let mut effects = Vec::new();
-            for attempt in active_attempts(tx)? {
-                let thread = thread_row_by_id(tx, attempt.model.thread_id.as_str())?;
-                let (closed, stop) =
-                    invalidate_attempt_in_tx(tx, env, &thread, &attempt, "restore")?;
-                invalidated.push(closed);
-                effects.extend(stop);
-            }
-            for board in rows::list_boards(tx)? {
-                insert_event(
-                    tx,
-                    &env.now,
-                    &NewEvent {
-                        kind: "instance.rotated",
-                        board_id: &board.id,
-                        channel_name: None,
-                        thread_number: None,
-                        actor: env.actor,
-                        entity_id: instance_id.as_str(),
-                        causal_id: None,
-                        payload: json!({
-                            "previous_instance_id": previous_instance_id,
-                            "instance_id": instance_id,
-                        }),
-                    },
-                )?;
-            }
-            Ok(RestoreReport {
-                previous_instance_id,
-                instance_id,
-                invalidated,
-                unresolved,
-                effects,
-            })
-        })
+        self.system_write(|tx, env| rotate_in_tx(tx, env))
     }
+}
+
+/// Whether the database is a backup copy that has not been rotated yet.
+fn restore_rotation_pending(conn: &Connection) -> CoreResult<bool> {
+    let flag: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [NEEDS_RESTORE_ROTATION],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(flag.as_deref() == Some("1"))
+}
+
+/// Body of [`BoardStore::rotate_instance_after_restore`] inside the write transaction.
+fn rotate_in_tx(tx: &Connection, env: &TxEnv<'_>) -> CoreResult<RestoreReport> {
+    let previous_instance_id = rows::instance_id(tx)?;
+    let instance_id = InstanceId::new(env.ids.next_ulid())?;
+    tx.execute(
+        "UPDATE meta SET value = ?1 WHERE key = 'instance_id'",
+        [instance_id.as_str()],
+    )?;
+    tx.execute("DELETE FROM meta WHERE key = ?1", [NEEDS_RESTORE_ROTATION])?;
+    // A saved claim response would replay a proof the restored database no longer honours.
+    tx.execute("DELETE FROM request_receipts", [])?;
+    let to_unresolve = query_effects(tx, "status IN ('pending', 'admitted')", [])?;
+    tx.execute(
+        "UPDATE effect_intents SET status = 'unresolved', updated_at_ms = ?1
+         WHERE status IN ('pending', 'admitted')",
+        [env.now.utc_ms],
+    )?;
+    let unresolved = to_unresolve
+        .into_iter()
+        .map(|mut intent| {
+            intent.status = EffectStatus::Unresolved;
+            intent.updated_at_ms = env.now.utc_ms;
+            intent
+        })
+        .collect();
+    let mut invalidated = Vec::new();
+    let mut effects = Vec::new();
+    for attempt in active_attempts(tx)? {
+        let thread = thread_row_by_id(tx, attempt.model.thread_id.as_str())?;
+        let (closed, stop) = invalidate_attempt_in_tx(tx, env, &thread, &attempt, "restore")?;
+        invalidated.push(closed);
+        effects.extend(stop);
+    }
+    for board in rows::list_boards(tx)? {
+        insert_event(
+            tx,
+            &env.now,
+            &NewEvent {
+                kind: "instance.rotated",
+                board_id: &board.id,
+                channel_name: None,
+                thread_number: None,
+                actor: env.actor,
+                entity_id: instance_id.as_str(),
+                causal_id: None,
+                payload: json!({
+                    "previous_instance_id": previous_instance_id,
+                    "instance_id": instance_id,
+                }),
+            },
+        )?;
+    }
+    Ok(RestoreReport {
+        previous_instance_id,
+        instance_id,
+        invalidated,
+        unresolved,
+        effects,
+    })
 }

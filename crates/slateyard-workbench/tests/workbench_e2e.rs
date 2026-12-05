@@ -278,6 +278,46 @@ mod e2e {
         ));
     }
 
+    #[test]
+    fn setup_command_runs_before_the_proof_is_written() {
+        let fixture = Fixture::new();
+        // The script records whether the proof file exists while it runs.
+        fs::write(
+            fixture.repo.join(".slateyard.toml"),
+            "board = \"demo\"\n[worktree]\nsetup = [\"sh\", \"-c\", \"if test -e \\\"$(git rev-parse --git-dir)/slateyard-proof\\\"; then echo present; else echo absent; fi > proof-during-setup\"]\n",
+        )
+        .unwrap();
+        let spec = fixture.spec();
+        let binding = fixture.manager.provision(&spec).unwrap();
+        let path = Path::new(&binding.path);
+        assert_eq!(
+            fs::read_to_string(path.join("proof-during-setup")).unwrap(),
+            "absent\n",
+            "setup must not see the lease proof"
+        );
+        assert_eq!(
+            WorktreeManager::read_proof(path).unwrap(),
+            Some(spec.proof),
+            "the proof is written once setup succeeded"
+        );
+
+        // A failed setup leaves no proof behind either.
+        fs::write(
+            fixture.repo.join(".slateyard.toml"),
+            "board = \"demo\"\n[worktree]\nsetup = [\"sh\", \"-c\", \"exit 3\"]\n",
+        )
+        .unwrap();
+        let Err(WorkbenchError::SetupFailed { binding, .. }) =
+            fixture.manager.provision(&fixture.spec())
+        else {
+            panic!("expected setup failure");
+        };
+        assert_eq!(
+            WorktreeManager::read_proof(Path::new(&binding.path)).unwrap(),
+            None
+        );
+    }
+
     /// Kills the isolated tmux server even when an assertion fails.
     struct TmuxServer {
         backend: TmuxBackend,

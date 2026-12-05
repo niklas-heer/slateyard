@@ -175,7 +175,9 @@ fn silent_daemon_times_out() {
         matches!(failure, ClientError::ResponseTimeout(_)),
         "{failure}"
     );
-    assert_eq!(failure.code(), ErrorCode::Unavailable);
+    // A transport timeout is a timeout, so the CLI exits with code 4.
+    assert_eq!(failure.code(), ErrorCode::Timeout);
+    assert_eq!(failure.code().exit_code(), 4);
 }
 
 #[test]

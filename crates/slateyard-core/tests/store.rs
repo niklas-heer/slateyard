@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use serde_json::json;
 use slateyard_core::{
-    AddSchema, AttentionKind, BoardStore, ClaimThread, Claimed, CreateChannel, CreateThread,
-    EventQuery, InitBoard, LabelThread, PostCard, ReleaseLease, RenewLease, SystemClock,
-    ThreadFilter,
+    AddSchema, Admission, AttentionKind, BoardStore, ClaimThread, Claimed, CreateChannel,
+    CreateThread, EventQuery, InitBoard, LabelThread, PostCard, ReleaseLease, RenewLease,
+    SystemClock, ThreadFilter,
 };
 use slateyard_model::{
     AttemptDisposition, EffectKind, EffectStatus, ErrorCode, EventSeq, LeaseProof, RunnerKind,
@@ -973,15 +973,19 @@ fn bindings_and_effect_status_transitions() {
         ErrorCode::InvalidInput
     );
 
-    clock.advance(Duration::from_secs(TTL_SECS));
-    let report = store.sweep_expired().unwrap();
-    assert_eq!(report.effects[0].payload["session"]["session_id"], "sy-1");
-    // A late outcome is still recorded against the expired attempt.
     let start = a
         .effects
         .iter()
         .find(|e| e.kind == EffectKind::RunnerStart)
         .unwrap();
+    store
+        .record_effect_status(&daemon, &start.id, EffectStatus::Admitted, None)
+        .unwrap();
+
+    clock.advance(Duration::from_secs(TTL_SECS));
+    let report = store.sweep_expired().unwrap();
+    assert_eq!(report.effects[0].payload["session"]["session_id"], "sy-1");
+    // A late outcome is still recorded against the expired attempt.
     store
         .record_effect_status(&daemon, &start.id, EffectStatus::Succeeded, None)
         .unwrap();
@@ -995,4 +999,326 @@ fn bindings_and_effect_status_transitions() {
             .len(),
         3
     );
+}
+
+fn own(claimed: &Claimed, kind: EffectKind) -> slateyard_model::EffectIntent {
+    claimed
+        .effects
+        .iter()
+        .find(|e| e.kind == kind && e.attempt_id == claimed.proof.attempt_id)
+        .unwrap()
+        .clone()
+}
+
+fn effect_status(store: &BoardStore, claimed: &Claimed, kind: EffectKind) -> EffectStatus {
+    store
+        .list_attempt_effects(&claimed.proof.attempt_id)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == kind)
+        .unwrap()
+        .status
+}
+
+#[test]
+fn identical_claim_retry_matches_its_receipt_after_head_moves() {
+    let (_clock, mut store) = setup();
+    let first = store
+        .claim_thread(
+            &ctx_req("claude-1", "claim-1"),
+            &ClaimThread {
+                resolved_base_commit: Some("1111111".into()),
+                ..claim_input(1, RunnerKind::Tmux)
+            },
+        )
+        .unwrap();
+    let provision = own(&first, EffectKind::WorktreeProvision);
+    assert_eq!(provision.payload["resolved_base_commit"], "1111111");
+    assert!(provision.payload["base_commit"].is_null());
+
+    // The repository HEAD advanced before the retry, so the daemon resolves a new commit.
+    let retry = store
+        .claim_thread(
+            &ctx_req("claude-1", "claim-1"),
+            &ClaimThread {
+                resolved_base_commit: Some("2222222".into()),
+                ..claim_input(1, RunnerKind::Tmux)
+            },
+        )
+        .unwrap();
+    assert_eq!(retry, first, "the retry returns the saved claim and proof");
+
+    // A different requested commit is still a different request.
+    let conflict = store
+        .claim_thread(
+            &ctx_req("claude-1", "claim-1"),
+            &ClaimThread {
+                base_commit: Some("3333333".into()),
+                ..claim_input(1, RunnerKind::Tmux)
+            },
+        )
+        .unwrap_err();
+    assert_eq!(conflict.code(), ErrorCode::RequestConflict);
+}
+
+#[test]
+fn runner_start_waits_for_its_provisioned_worktree() {
+    let (_clock, mut store) = setup();
+    let daemon = ctx("slateyard");
+
+    // Success path: the start waits for provisioning, then needs the attached worktree.
+    let a = claim(&mut store, "claude-1", 1);
+    let provision = own(&a, EffectKind::WorktreeProvision);
+    let start = own(&a, EffectKind::RunnerStart);
+    assert!(matches!(
+        store.admit_effect(&daemon, &start.id).unwrap(),
+        Admission::Waiting(_)
+    ));
+    assert!(matches!(
+        store.admit_effect(&daemon, &provision.id).unwrap(),
+        Admission::Admitted(_)
+    ));
+    assert!(matches!(
+        store.admit_effect(&daemon, &start.id).unwrap(),
+        Admission::Waiting(_)
+    ));
+    assert_eq!(
+        store
+            .record_effect_status(&daemon, &start.id, EffectStatus::Admitted, None)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidInput,
+        "a start cannot be admitted around the gate either"
+    );
+    store
+        .attach_worktree(
+            &daemon,
+            &a.proof.attempt_id,
+            &WorktreeBinding {
+                path: "/wt/1".into(),
+                branch: "slateyard/1-x".into(),
+                base_commit: "abc".into(),
+                git_common_dir: "/repo/.git".into(),
+            },
+        )
+        .unwrap();
+    store
+        .record_effect_status(&daemon, &provision.id, EffectStatus::Succeeded, None)
+        .unwrap();
+    assert!(matches!(
+        store.admit_effect(&daemon, &start.id).unwrap(),
+        Admission::Admitted(_)
+    ));
+    assert!(matches!(
+        store.admit_effect(&daemon, &start.id).unwrap(),
+        Admission::Unchanged(_)
+    ));
+}
+
+#[test]
+fn failed_closed_or_expired_claims_never_admit_their_runner() {
+    let (clock, mut store) = setup();
+    let daemon = ctx("slateyard");
+
+    // Failed provisioning fails the pending start in the same transaction.
+    let b = claim(&mut store, "claude-2", 2);
+    let provision = own(&b, EffectKind::WorktreeProvision);
+    let start = own(&b, EffectKind::RunnerStart);
+    store.admit_effect(&daemon, &provision.id).unwrap();
+    store
+        .record_effect_status(
+            &daemon,
+            &provision.id,
+            EffectStatus::Failed,
+            Some(&json!({ "error": "bad base" })),
+        )
+        .unwrap();
+    assert_eq!(
+        effect_status(&store, &b, EffectKind::RunnerStart),
+        EffectStatus::Failed
+    );
+    let Admission::Unchanged(unchanged) = store.admit_effect(&daemon, &start.id).unwrap() else {
+        panic!("a failed start must never be admitted");
+    };
+    assert_eq!(unchanged.status, EffectStatus::Failed);
+
+    // Releasing a claim before its effects ran fails them and names the deterministic
+    // session for the stop, although no session handle was ever attached.
+    let released = store
+        .release_lease(
+            &ctx("claude-2"),
+            &ReleaseLease {
+                board: BOARD.into(),
+                thread: n(2),
+                proof: b.proof.clone(),
+                done: false,
+                keep_session: false,
+            },
+        )
+        .unwrap();
+    let stop = &released.effects[0];
+    assert_eq!(stop.kind, EffectKind::RunnerStop);
+    assert_eq!(stop.payload["board"], BOARD);
+    assert_eq!(stop.payload["thread"], 2);
+    assert_eq!(stop.payload["attempt_id"], b.proof.attempt_id.as_str());
+    assert_eq!(stop.payload["runner"], "tmux");
+    assert!(stop.payload["session"].is_null());
+
+    let c = claim(&mut store, "claude-3", 3);
+    store
+        .release_lease(
+            &ctx("claude-3"),
+            &ReleaseLease {
+                board: BOARD.into(),
+                thread: n(3),
+                proof: c.proof.clone(),
+                done: false,
+                keep_session: false,
+            },
+        )
+        .unwrap();
+    for kind in [EffectKind::WorktreeProvision, EffectKind::RunnerStart] {
+        assert_eq!(effect_status(&store, &c, kind), EffectStatus::Failed);
+    }
+
+    // An expired lease admits nothing: the intent is failed in the admitting transaction.
+    let d = claim(&mut store, "claude-4", 3);
+    clock.advance(Duration::from_secs(TTL_SECS));
+    let provision = own(&d, EffectKind::WorktreeProvision);
+    assert_eq!(
+        store
+            .record_effect_status(&daemon, &provision.id, EffectStatus::Admitted, None)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidInput
+    );
+    let Admission::Rejected(rejected) = store.admit_effect(&daemon, &provision.id).unwrap() else {
+        panic!("an expired lease must not admit a worktree");
+    };
+    assert_eq!(rejected.status, EffectStatus::Failed);
+    assert_eq!(
+        effect_status(&store, &d, EffectKind::RunnerStart),
+        EffectStatus::Failed
+    );
+}
+
+#[test]
+fn expiry_stop_names_the_deterministic_session_and_survives_a_reboot() {
+    let (clock, mut store) = setup();
+    let a = claim(&mut store, "claude-1", 1);
+    clock.reboot(Duration::from_secs(5));
+    let report = store.reconcile_on_startup().unwrap();
+    let stop = report
+        .effects
+        .iter()
+        .find(|e| e.kind == EffectKind::RunnerStop)
+        .unwrap();
+    assert_eq!(stop.payload["board"], BOARD);
+    assert_eq!(stop.payload["thread"], 1);
+    assert_eq!(stop.payload["attempt_id"], a.proof.attempt_id.as_str());
+    let record = store.find_attempt(&a.proof.attempt_id).unwrap().unwrap();
+    assert_eq!(record.board, BOARD);
+    assert_eq!(record.attempt.disposition, AttemptDisposition::Invalidated);
+}
+
+#[test]
+fn backups_are_private_scrubbed_and_rotate_on_first_startup() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = SimClock::new();
+    let ids = SimIds::new();
+    let mut store =
+        BoardStore::open(dir.path().join("live.db"), clock.clone(), ids.clone()).unwrap();
+    store
+        .init_board(
+            &ctx("human"),
+            &InitBoard {
+                name: BOARD.into(),
+                repo_root: None,
+                git_common_dir: None,
+                default_channel: None,
+            },
+        )
+        .unwrap();
+    store
+        .create_thread(
+            &ctx("human"),
+            &CreateThread {
+                board: BOARD.into(),
+                channel: "general".into(),
+                title: "t".into(),
+                labels: vec![],
+            },
+        )
+        .unwrap();
+    let claimed = store
+        .claim_thread(
+            &ctx_req("claude-1", "claim-1"),
+            &claim_input(1, RunnerKind::None),
+        )
+        .unwrap();
+
+    let backup = dir.path().join("backup.db");
+    store.backup_to(&backup).unwrap();
+    let mode = std::fs::metadata(&backup).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "backups must be private");
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut side = backup.as_os_str().to_owned();
+        side.push(suffix);
+        assert!(
+            !std::path::Path::new(&side).exists(),
+            "{suffix} left behind"
+        );
+    }
+    let bytes = std::fs::read(&backup).unwrap();
+    let token = claimed.proof.token.as_bytes();
+    assert!(
+        !bytes.windows(token.len()).any(|w| w == token),
+        "the backup still contains a live proof token"
+    );
+
+    // Existing paths, including a dangling symlink, are never written through.
+    let existing = dir.path().join("existing.db");
+    std::fs::write(&existing, b"keep me").unwrap();
+    assert_eq!(
+        store.backup_to(&existing).unwrap_err().code(),
+        ErrorCode::AlreadyExists
+    );
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep me");
+    let link = dir.path().join("link.db");
+    let aimed = dir.path().join("aimed.db");
+    std::os::unix::fs::symlink(&aimed, &link).unwrap();
+    assert_eq!(
+        store.backup_to(&link).unwrap_err().code(),
+        ErrorCode::AlreadyExists
+    );
+    assert!(!aimed.exists(), "the backup followed a symlink");
+    drop(store);
+
+    // Starting on the copy rotates without any manual call.
+    let mut restored = BoardStore::open(&backup, clock, ids).unwrap();
+    let report = restored.reconcile_on_startup().unwrap();
+    let rotation = report.restored.expect("restored copies rotate on startup");
+    assert_eq!(rotation.previous_instance_id, claimed.proof.instance_id);
+    assert_eq!(rotation.invalidated.len(), 1);
+    assert_eq!(report.invalidated.len(), 1);
+    assert_ne!(restored.instance_id().unwrap(), claimed.proof.instance_id);
+    assert_eq!(
+        renew(&mut restored, &claimed.proof).unwrap_err().code(),
+        ErrorCode::LeaseStale
+    );
+    assert!(
+        restored.reconcile_on_startup().unwrap().restored.is_none(),
+        "rotation happens once"
+    );
+    // The saved claim receipt is gone, so the old request id cannot replay the old proof.
+    let again = restored
+        .claim_thread(
+            &ctx_req("claude-1", "claim-1"),
+            &claim_input(1, RunnerKind::None),
+        )
+        .unwrap();
+    assert_ne!(again.proof, claimed.proof);
+    assert_eq!(again.proof.instance_id, restored.instance_id().unwrap());
 }

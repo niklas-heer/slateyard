@@ -53,7 +53,8 @@ pub enum ClientError {
     /// Reading from or writing to the socket failed.
     #[error("transport error talking to the slateyard daemon: {0}")]
     Transport(#[source] io::Error),
-    /// No complete reply arrived in time. The daemon may still have applied the request.
+    /// The socket read or write timed out before a complete reply arrived. The daemon may
+    /// still have applied the request. Maps to [`ErrorCode::Timeout`] (CLI exit code 4).
     #[error(
         "the slateyard daemon did not reply within {0:?}; the request may still have been applied"
     )]
@@ -107,10 +108,10 @@ impl ClientError {
     pub const fn code(&self) -> ErrorCode {
         match self {
             Self::Api(error) => error.code,
-            Self::Connect { .. }
-            | Self::AutoStart(_)
-            | Self::ResponseTimeout(_)
-            | Self::ProtocolVersion { .. } => ErrorCode::Unavailable,
+            Self::Connect { .. } | Self::AutoStart(_) | Self::ProtocolVersion { .. } => {
+                ErrorCode::Unavailable
+            }
+            Self::ResponseTimeout(_) => ErrorCode::Timeout,
             Self::Transport(_) | Self::ReadFile { .. } => ErrorCode::Io,
             Self::ResponseTooLarge(_) | Self::InvalidResponse(_) | Self::Encode(_) => {
                 ErrorCode::Internal
@@ -937,5 +938,23 @@ const fn response_kind(response: &Response) -> &'static str {
         Response::Doctor { .. } => "doctor",
         Response::BackupComplete { .. } => "backup_complete",
         Response::ShuttingDown => "shutting_down",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_timeouts_map_to_the_timeout_code() {
+        let limit = Duration::from_secs(1);
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+            let error = transport_error(io::Error::from(kind), limit);
+            assert!(matches!(error, ClientError::ResponseTimeout(_)), "{kind:?}");
+            assert_eq!(error.code(), ErrorCode::Timeout, "{kind:?}");
+            assert_eq!(error.code().exit_code(), 4);
+        }
+        let broken = transport_error(io::Error::from(io::ErrorKind::BrokenPipe), limit);
+        assert_eq!(broken.code(), ErrorCode::Io);
     }
 }

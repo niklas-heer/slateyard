@@ -165,6 +165,16 @@ pub fn board_by_name(conn: &Connection, name: &str) -> CoreResult<Board> {
     find_board(conn, name)?.ok_or_else(|| CoreError::not_found("board", name))
 }
 
+pub fn board_name_by_id(conn: &Connection, id: &BoardId) -> CoreResult<String> {
+    conn.query_row(
+        "SELECT name FROM boards WHERE id = ?1",
+        [id.as_str()],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| CoreError::not_found("board", id.as_str()))
+}
+
 pub fn list_boards(conn: &Connection) -> CoreResult<Vec<Board>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {BOARD_COLUMNS} FROM boards ORDER BY created_at_ms, rowid"

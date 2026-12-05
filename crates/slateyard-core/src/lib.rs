@@ -16,8 +16,9 @@ pub use clock::SystemClock;
 pub use error::{CoreError, CoreResult};
 pub use store::{BoardStore, SCHEMA_VERSION};
 pub use types::{
-    ActiveLease, AddSchema, AttentionItem, AttentionKind, BoardInit, CardPosted, ClaimThread,
-    Claimed, CreateChannel, CreateThread, EventQuery, InitBoard, LabelThread, PostCard,
-    ReconcileReport, ReleaseLease, Released, RenewLease, Renewed, RestoreReport, SYSTEM_ACTOR,
-    StatusSnapshot, SweepReport, ThreadDetail, ThreadFilter, ThreadList, WriteContext,
+    ActiveLease, AddSchema, Admission, AttemptRecord, AttentionItem, AttentionKind, BoardInit,
+    CardPosted, ClaimThread, Claimed, CreateChannel, CreateThread, EventQuery, InitBoard,
+    LabelThread, PostCard, ReconcileReport, ReleaseLease, Released, RenewLease, Renewed,
+    RestoreReport, SYSTEM_ACTOR, StatusSnapshot, SweepReport, ThreadDetail, ThreadFilter,
+    ThreadList, WriteContext,
 };

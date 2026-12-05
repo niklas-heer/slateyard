@@ -183,8 +183,10 @@ impl WorktreeManager {
             ],
         )?;
 
-        write_proof(&Self::proof_path_for_worktree(&path)?, &spec.proof)?;
+        // Setup runs repository-controlled code, so it runs before the proof exists: neither
+        // the script nor its captured stderr can read or leak the lease token.
         run_setup(&setup, &path, &binding)?;
+        write_proof(&Self::proof_path_for_worktree(&path)?, &spec.proof)?;
         Ok(binding)
     }
 

@@ -226,8 +226,14 @@ pub struct ClaimThread {
     pub runner: RunnerKind,
     /// Command to launch in the runner.
     pub command: Vec<String>,
-    /// Explicit base commit for the worktree.
+    /// Explicit base commit for the worktree, as the caller requested it.
     pub base_commit: Option<String>,
+    /// Commit the daemon resolved for the worktree (the requested commit, a prior attempt's
+    /// `HEAD`, or the repository `HEAD`). It is stored on the worktree intent but left out
+    /// of the idempotency fingerprint, so an identical retry still matches its receipt after
+    /// the repository `HEAD` moves.
+    #[serde(skip)]
+    pub resolved_base_commit: Option<String>,
     /// Prior attempt whose commits to carry forward.
     pub from_attempt: Option<AttemptId>,
     /// Resume from the caller's own immediately prior expired or invalidated attempt.
@@ -330,6 +336,8 @@ pub struct ReconcileReport {
     pub effects: Vec<EffectIntent>,
     /// All open intents (pending, admitted, unresolved) needing external reconciliation.
     pub open_effects: Vec<EffectIntent>,
+    /// Identity rotation applied because the database was restored from a backup.
+    pub restored: Option<RestoreReport>,
 }
 
 /// Result of rotating the instance identity after restoring a backup.
@@ -345,6 +353,42 @@ pub struct RestoreReport {
     pub unresolved: Vec<EffectIntent>,
     /// Intents enqueued while invalidating.
     pub effects: Vec<EffectIntent>,
+}
+
+/// Outcome of [`crate::BoardStore::admit_effect`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "admission", content = "effect", rename_all = "snake_case")]
+pub enum Admission {
+    /// The intent moved from `pending` to `admitted`; the caller now owns its dispatch.
+    Admitted(EffectIntent),
+    /// A prerequisite intent is still in flight; the intent stays `pending`.
+    Waiting(EffectIntent),
+    /// The intent can never run and was marked `failed`.
+    Rejected(EffectIntent),
+    /// The intent was not pending; nothing changed.
+    Unchanged(EffectIntent),
+}
+
+impl Admission {
+    /// The intent as it is after admission.
+    #[must_use]
+    pub const fn effect(&self) -> &EffectIntent {
+        match self {
+            Self::Admitted(effect)
+            | Self::Waiting(effect)
+            | Self::Rejected(effect)
+            | Self::Unchanged(effect) => effect,
+        }
+    }
+}
+
+/// An attempt together with the name of its board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptRecord {
+    /// Board name.
+    pub board: String,
+    /// Attempt record.
+    pub attempt: LeaseAttempt,
 }
 
 /// A thread with a live lease.

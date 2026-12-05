@@ -73,7 +73,7 @@ Slateyard is a single Cargo workspace pinned to stable Rust `1.97.1` and edition
 - Route all writes through one bounded writer queue using short `BEGIN IMMEDIATE` transactions.
 - Never run Git commands, tmux calls, Lua evaluation, JSON Schema compilation, or Latchrun socket I/O inside a SQLite transaction.
 - Snapshots for the UI and `wait` read current state and the `events.seq` cursor in one read transaction so no events are lost between snapshot load and stream subscription.
-- Use SQLite's online backup API for backups. Restoring a backup rotates the daemon's instance identity, invalidates prior leases and event cursors, and flags any open external intents for manual reconciliation.
+- Use SQLite's online backup API for backups. A backup file is created exclusively with mode `0600`. The copy holds no lease proof tokens or saved request receipts, and it is marked for rotation. The first daemon startup on a restored copy rotates the instance identity, invalidates prior leases, and flags any open external intents for manual reconciliation. A `wait` whose cursor is ahead of the restored log fails with `invalid_input`, so the caller reloads instead of waiting forever.
 
 ### Structured Cards and Schemas
 
