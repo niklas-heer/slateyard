@@ -1,0 +1,29 @@
+[package]
+name = "slateyard-lua"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lua 5.4 package checks, sandboxed evaluation, and the confined worker for Slateyard scripts"
+
+[[bin]]
+name = "slateyard-lua-worker"
+path = "src/bin/worker.rs"
+
+[dependencies]
+full_moon.workspace = true
+mlua.workspace = true
+selene-lib.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+slateyard-model.workspace = true
+stylua.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["thread"] }
+
+[lints]
+workspace = true

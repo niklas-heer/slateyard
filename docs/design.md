@@ -142,6 +142,57 @@ A runnable script returns `function(args)` (or `function(event)` for hooks) and 
 - Read (pinned snapshot): `slateyard.thread(id)`, `slateyard.threads(filter)`, `slateyard.cards(thread_id, filter)`, `slateyard.actor()`, `slateyard.now()`
 - Propose mutations: `slateyard.post(thread_id, card_type, body)`, `slateyard.label(thread_id, name)`, `slateyard.unlabel(thread_id, name)`, `slateyard.renew(thread_id)`, `slateyard.release(thread_id, opts)`
 
+### Example: `lib.cards` and `review.handoff`
+
+`slateyard-lua` runs this pair end to end in its tests, inside the real confined worker. The library receives the host API as an argument; the runnable hands a thread to a reviewer.
+
+`lib.cards`:
+
+```lua
+local M = {}
+
+function M.latest(host, thread_id, card_type)
+	local cards = host.cards(thread_id, { type = card_type, order = "newest", limit = 1 })
+	return cards[1]
+end
+
+function M.summary(card)
+	if card == nil then
+		return "no result yet"
+	end
+	return card.data.summary
+end
+
+return M
+```
+
+`review.handoff`, run with `{ thread = 7, reviewer = "bob", branch = "slateyard/7-renew" }`, proposes a `handoff` card, adds the `needs-review` label, and releases the lease while keeping the session:
+
+```lua
+local cards = require("lib.cards")
+local slateyard = require("slateyard")
+
+return function(args)
+	local thread = slateyard.thread(args.thread)
+	if thread == nil then
+		error("thread " .. tostring(args.thread) .. " not found")
+	end
+	local latest = cards.latest(slateyard, thread.number, "result")
+	slateyard.post(thread.number, "handoff", {
+		summary = "Ready for review: " .. cards.summary(latest),
+		branch = args.branch,
+	})
+	slateyard.label(thread.number, "needs-review")
+	slateyard.release(thread.number, { done = false, keep_session = true })
+	return {
+		thread = thread.number,
+		reviewer = args.reviewer,
+		handed_off_by = slateyard.actor(),
+		at = slateyard.now(),
+	}
+end
+```
+
 ## Latchrun Integration (0.3)
 
 Latchrun's security model relies on process separation: its daemon holds cached credentials in memory and enforces exact-command allowlists over a private Unix socket. Slateyard preserves that boundary.

@@ -76,6 +76,13 @@ string_id!(
     RequestId,
     "Client-supplied idempotency key for deduplicating retries."
 );
+string_id!(ScriptId, "Unique identifier of a named Lua script package.");
+string_id!(
+    ScriptRevisionId,
+    "Unique identifier of one immutable script package revision."
+);
+string_id!(HookId, "Unique identifier of an operator-approved hook.");
+string_id!(HookRunId, "Unique identifier of a single hook execution.");
 
 /// Short positive board-local thread number (for example, `42`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -210,6 +217,10 @@ pub enum ErrorCode {
     Io,
     /// Unexpected internal failure.
     Internal,
+    /// Lua package failed formatting, lint, or dependency checks.
+    LintFailed,
+    /// Lua script failed at runtime or exceeded a sandbox limit.
+    ScriptError,
 }
 
 impl ErrorCode {
@@ -217,14 +228,14 @@ impl ErrorCode {
     #[must_use]
     pub const fn exit_code(self) -> u8 {
         match self {
-            Self::InvalidInput | Self::SchemaValidation => 2,
+            Self::InvalidInput | Self::SchemaValidation | Self::LintFailed => 2,
             Self::LeaseHeld
             | Self::LeaseExpired
             | Self::LeaseStale
             | Self::RequestConflict
             | Self::AlreadyExists => 3,
             Self::Timeout => 4,
-            Self::NotFound | Self::Unavailable | Self::Io | Self::Internal => 1,
+            Self::NotFound | Self::Unavailable | Self::Io | Self::Internal | Self::ScriptError => 1,
         }
     }
 }
@@ -658,6 +669,198 @@ pub struct RepoConfig {
 pub struct WorktreeConfig {
     /// Optional setup command executed via argv or script when bootstrapping a fresh worktree.
     pub setup: Option<Vec<String>>,
+}
+
+/// Role of a published Lua script package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptKind {
+    /// Entry point returning `function(args)` or `function(event)`.
+    Runnable,
+    /// Module imported by other packages through `require("name")`.
+    Library,
+}
+
+impl ScriptKind {
+    /// Stable database string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Runnable => "runnable",
+            Self::Library => "library",
+        }
+    }
+}
+
+/// Structured formatting, lint, or dependency finding for a Lua package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptDiagnostic {
+    /// 1-based line number.
+    pub line: u32,
+    /// 1-based column, counted in Unicode scalar values.
+    pub col: u32,
+    /// Rule that produced the finding (for example, `unused_variable`, `stylua`).
+    pub rule: String,
+    /// Severity (`error` or `warning`).
+    pub severity: String,
+    /// Human-readable explanation.
+    pub message: String,
+}
+
+/// Named Lua package on a board; its source lives in immutable revisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptPackage {
+    /// Package identifier.
+    pub id: ScriptId,
+    /// Owning board.
+    pub board_id: BoardId,
+    /// Package name (for example, `review.handoff`).
+    pub name: String,
+    /// Runnable entry point or importable library.
+    pub kind: ScriptKind,
+    /// Highest published revision number.
+    pub latest_revision: u32,
+    /// Creation timestamp (UTC epoch milliseconds).
+    pub created_at_ms: i64,
+}
+
+/// Exact package revision a dependent package was locked against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockedDependency {
+    /// Dependency package name.
+    pub name: String,
+    /// Locked revision number.
+    pub revision: u32,
+    /// SHA-256 hex digest of the locked revision source.
+    pub digest: String,
+}
+
+/// Immutable published revision of a Lua package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRevision {
+    /// Revision identifier.
+    pub id: ScriptRevisionId,
+    /// Parent package.
+    pub script_id: ScriptId,
+    /// Package name.
+    pub name: String,
+    /// Monotonic revision number per package, starting at 1.
+    pub revision: u32,
+    /// Runnable entry point or importable library.
+    pub kind: ScriptKind,
+    /// SHA-256 hex digest of the exact submitted source bytes.
+    pub digest: String,
+    /// Lua 5.4 source exactly as submitted.
+    pub source: String,
+    /// Digest-locked transitive dependency graph.
+    pub dependencies: Vec<LockedDependency>,
+    /// Actor who published the revision.
+    pub author: String,
+    /// Creation timestamp (UTC epoch milliseconds).
+    pub created_at_ms: i64,
+}
+
+/// Operator-approved binding of a pinned script revision to board events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hook {
+    /// Hook identifier.
+    pub id: HookId,
+    /// Owning board.
+    pub board_id: BoardId,
+    /// Unique hook name per board.
+    pub name: String,
+    /// Package name of the pinned script.
+    pub script_name: String,
+    /// Pinned revision number.
+    pub script_revision: u32,
+    /// Digest of the pinned revision, checked before every run.
+    pub script_digest: String,
+    /// Event kind that triggers the hook (for example, `lease.released`).
+    pub event_kind: String,
+    /// Optional channel name the triggering event must match.
+    pub channel_filter: Option<String>,
+    /// Whether the hook currently runs.
+    pub enabled: bool,
+    /// Operator who approved the hook.
+    pub approved_by: String,
+    /// Creation timestamp (UTC epoch milliseconds).
+    pub created_at_ms: i64,
+}
+
+/// Record of one hook execution for one triggering event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookRun {
+    /// Run identifier.
+    pub id: HookRunId,
+    /// Hook that ran.
+    pub hook_id: HookId,
+    /// Triggering event sequence number.
+    pub event_seq: EventSeq,
+    /// Outcome (for example, `succeeded`, `failed`, `rejected`).
+    pub status: String,
+    /// Error message when the run failed or its plan was rejected.
+    pub error: Option<String>,
+    /// Number of mutations committed from the plan.
+    pub mutations_applied: u32,
+    /// Creation timestamp (UTC epoch milliseconds).
+    pub created_at_ms: i64,
+}
+
+/// Board mutation proposed by a Lua script, validated and committed by the daemon.
+///
+/// Release 0.2 has no `Claim` mutation: claiming returns a new lease proof and
+/// provisions a worktree, so it stays a CLI/API operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProposedMutation {
+    /// Post a typed card to a thread.
+    PostCard {
+        /// Target thread.
+        thread: ThreadNumber,
+        /// Card type (validated against its schema at commit time).
+        card_type: String,
+        /// Card body.
+        data: serde_json::Value,
+    },
+    /// Attach a label to a thread.
+    AddLabel {
+        /// Target thread.
+        thread: ThreadNumber,
+        /// Label name.
+        label: String,
+    },
+    /// Remove a label from a thread.
+    RemoveLabel {
+        /// Target thread.
+        thread: ThreadNumber,
+        /// Label name.
+        label: String,
+    },
+    /// Renew the caller's active lease.
+    RenewLease {
+        /// Target thread.
+        thread: ThreadNumber,
+        /// Optional new TTL in seconds.
+        ttl_secs: Option<u64>,
+    },
+    /// Release the caller's active lease.
+    ReleaseLease {
+        /// Target thread.
+        thread: ThreadNumber,
+        /// Mark the thread done.
+        done: bool,
+        /// Keep the managed runner session alive.
+        keep_session: bool,
+    },
+}
+
+/// Result value plus proposed mutations returned by one script run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptPlan {
+    /// JSON value returned by the script function.
+    pub result: serde_json::Value,
+    /// Mutations to validate and commit atomically.
+    pub mutations: Vec<ProposedMutation>,
 }
 
 /// Snapshot of both the suspend-aware monotonic clock and civil UTC time.

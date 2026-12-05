@@ -1,0 +1,16 @@
+{
+  "require": { "args": [{ "type": "string" }] },
+  "slateyard.thread": { "args": [{ "type": "number" }], "must_use": true },
+  "slateyard.threads": { "args": [{ "type": "table", "required": false }], "must_use": true },
+  "slateyard.cards": {
+    "args": [{ "type": "number" }, { "type": "table", "required": false }],
+    "must_use": true
+  },
+  "slateyard.actor": { "args": [], "must_use": true },
+  "slateyard.now": { "args": [], "must_use": true },
+  "slateyard.post": { "args": [{ "type": "number" }, { "type": "string" }, { "type": "table" }] },
+  "slateyard.label": { "args": [{ "type": "number" }, { "type": "string" }] },
+  "slateyard.unlabel": { "args": [{ "type": "number" }, { "type": "string" }] },
+  "slateyard.renew": { "args": [{ "type": "number" }, { "type": "number", "required": false }] },
+  "slateyard.release": { "args": [{ "type": "number" }, { "type": "table", "required": false }] }
+}
