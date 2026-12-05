@@ -1,0 +1,11 @@
+/target
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.DS_Store
+.latchrun/local.json
+.slateyard/
+scratch/

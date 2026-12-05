@@ -1,0 +1,14 @@
+[tools]
+# Keep this pin in sync with rust-toolchain.toml.
+rust = { version = "1.97.1", profile = "minimal", components = ["clippy", "rustfmt", "rust-analyzer", "rust-src"] }
+
+[tasks.check-decisions]
+description = "Validate and check formatting of vrdx decision records"
+run = [
+  "vrdx validate --json",
+  "vrdx fmt --check",
+]
+
+[tasks.fmt-decisions]
+description = "Format vrdx decision records"
+run = "vrdx fmt"
