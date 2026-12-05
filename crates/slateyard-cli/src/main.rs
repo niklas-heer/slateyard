@@ -8,6 +8,7 @@ mod error;
 mod git;
 mod guide;
 mod output;
+mod skill;
 
 use std::ffi::OsString;
 use std::io::{self, Write};

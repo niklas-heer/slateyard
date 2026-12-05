@@ -53,6 +53,9 @@ pub enum Command {
         /// Default channel name
         #[arg(long, value_name = "NAME")]
         channel: Option<String>,
+        /// Do not install the agent skill or touch AGENTS.md
+        #[arg(long)]
+        no_skill: bool,
     },
     /// Claim a thread and get an exclusive, expiring lease
     Claim(ClaimArgs),
@@ -96,6 +99,9 @@ pub enum Command {
     Doctor,
     /// Print instructions to add to a repository's AGENTS.md
     AgentGuide,
+    /// Install or print the bundled agent skill
+    #[command(subcommand)]
+    Skill(SkillCommand),
     /// Inspect boards
     #[command(subcommand)]
     Board(BoardCommand),
@@ -126,6 +132,29 @@ pub enum Command {
     /// Manage the background daemon
     #[command(subcommand)]
     Daemon(DaemonCommand),
+}
+
+/// `skill` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum SkillCommand {
+    /// Install the skill for this repository, or for your user with --global
+    Install(SkillInstallArgs),
+    /// Print the bundled SKILL.md
+    Show,
+}
+
+/// Arguments of `skill install`.
+#[derive(Debug, Args)]
+pub struct SkillInstallArgs {
+    /// Install under your home directory instead of this repository
+    #[arg(long)]
+    pub global: bool,
+    /// Leave AGENTS.md alone (--global never touches it)
+    #[arg(long)]
+    pub no_agents_md: bool,
+    /// Report what would be written without writing it
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Arguments of `exec`.

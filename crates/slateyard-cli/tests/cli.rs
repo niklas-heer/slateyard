@@ -14,6 +14,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -609,7 +610,7 @@ fn usage_errors_exit_2_without_contacting_the_daemon() {
 fn help_and_version_succeed() {
     let sandbox = Sandbox::new(vec![]);
     let help = sandbox.run(&["--help"]).ok();
-    for verb in ["init", "claim", "post", "agent-guide", "daemon"] {
+    for verb in ["init", "claim", "post", "agent-guide", "skill", "daemon"] {
         assert!(help.stdout.contains(verb), "{verb}");
     }
     assert!(sandbox.run(&["--version"]).ok().stdout.contains("0.1.0"));
@@ -816,6 +817,309 @@ fn init_registers_the_surrounding_git_repository() {
             default_channel: None,
         }
     );
+}
+
+const SKILL: &str = include_str!("../skill/SKILL.md");
+const SKILL_PATH: &str = ".agents/skills/slateyard/SKILL.md";
+const CLAUDE_LINK: &str = ".claude/skills/slateyard";
+const LINK_TARGET: &str = "../../.agents/skills/slateyard";
+
+/// The skill is in place under `root` and reachable through the Claude Code link.
+#[track_caller]
+fn assert_skill_installed(root: &Path) {
+    assert_eq!(
+        fs::read_to_string(root.join(SKILL_PATH)).expect("skill"),
+        SKILL
+    );
+    assert_eq!(
+        fs::read_link(root.join(CLAUDE_LINK)).expect("link"),
+        Path::new(LINK_TARGET)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(CLAUDE_LINK).join("SKILL.md")).expect("through link"),
+        SKILL
+    );
+}
+
+/// The `written`, `unchanged`, or `skipped` paths of a report, relative to `root`.
+#[track_caller]
+fn reported(report: &Value, key: &str, root: &Path) -> Vec<String> {
+    report[key]
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|entry| {
+            let path = entry.as_str().or_else(|| entry["path"].as_str());
+            Path::new(path.expect("path"))
+                .strip_prefix(root)
+                .expect("under root")
+                .to_str()
+                .expect("utf-8")
+                .to_owned()
+        })
+        .collect()
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("read dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .into_string()
+                .expect("utf-8")
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn init_installs_the_agent_skill() {
+    let sandbox = Sandbox::new(vec![
+        board_created("app", "general"),
+        board_created("app", "general"),
+    ]);
+    let first = sandbox.run(&["init", "app"]).ok();
+    assert!(first.stdout.contains(SKILL_PATH), "{first:?}");
+    assert_skill_installed(sandbox.path());
+    let agents = fs::read_to_string(sandbox.path().join("AGENTS.md")).expect("agents");
+    assert!(agents.starts_with("<!-- slateyard:begin -->\n"), "{agents}");
+    assert!(agents.ends_with("<!-- slateyard:end -->\n"), "{agents}");
+    assert!(agents.contains(SKILL_PATH));
+
+    let second = sandbox.run(&["init", "--json"]).ok().json();
+    assert_eq!(second["board"]["name"], "app");
+    assert_eq!(second["skill"]["scope"], "repo");
+    assert_eq!(second["skill"]["written"], json!([]));
+    assert_eq!(
+        reported(&second["skill"], "unchanged", sandbox.path()),
+        [SKILL_PATH, CLAUDE_LINK, "AGENTS.md"]
+    );
+}
+
+#[test]
+fn init_no_skill_writes_only_the_board_config() {
+    let sandbox = Sandbox::new(vec![board_created("app", "general")]);
+    let run = sandbox.run(&["init", "app", "--no-skill", "--json"]).ok();
+    assert!(run.json().get("skill").is_none(), "{run:?}");
+    assert_eq!(entries(sandbox.path()), [".slateyard.toml", "d.sock"]);
+}
+
+#[test]
+fn init_stops_before_creating_a_board_when_agents_md_has_broken_markers() {
+    let sandbox = Sandbox::new(vec![]);
+    sandbox.write("AGENTS.md", "<!-- slateyard:begin -->\nhalf\n");
+    let run = sandbox.run(&["init", "app"]).exits(2);
+    assert!(run.stderr.contains("AGENTS.md"), "{run:?}");
+    assert_eq!(entries(sandbox.path()), ["AGENTS.md", "d.sock"]);
+    assert!(sandbox.requests().is_empty());
+}
+
+#[test]
+fn skill_install_targets_the_surrounding_working_tree() {
+    let sandbox = Sandbox::new(vec![]);
+    // A linked worktree: `.git` is a file. The skill belongs to it, not to the main checkout.
+    sandbox.write("wt/.git", "gitdir: ../gitdirs/wt\n");
+    sandbox.write("wt/src/lib.rs", "");
+    let root = sandbox.path().join("wt");
+    let run = sandbox
+        .run_in(&root.join("src"), &["skill", "install"])
+        .ok();
+    assert!(run.stdout.contains("wrote "), "{run:?}");
+    assert_skill_installed(&root);
+    assert!(root.join("AGENTS.md").is_file());
+    assert!(!root.join("src/.agents").exists());
+    assert!(!sandbox.path().join(".agents").exists());
+    assert!(sandbox.requests().is_empty());
+}
+
+#[test]
+fn skill_install_dry_run_reports_without_writing() {
+    let sandbox = Sandbox::new(vec![]);
+    let report = sandbox
+        .run(&["skill", "install", "--dry-run", "--json"])
+        .ok()
+        .json();
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(
+        reported(&report, "written", sandbox.path()),
+        [SKILL_PATH, CLAUDE_LINK, "AGENTS.md"]
+    );
+    assert_eq!(report["unchanged"], json!([]));
+    assert_eq!(report["skipped"], json!([]));
+    let text = sandbox.run(&["skill", "install", "--dry-run"]).ok();
+    assert!(text.stdout.contains("would write "), "{text:?}");
+    assert_eq!(entries(sandbox.path()), ["d.sock"]);
+}
+
+#[test]
+fn skill_install_updates_only_the_managed_agents_block() {
+    let sandbox = Sandbox::new(vec![]);
+    let before = "# Project\n\nKeep this line.\n";
+    let after = "\n## Testing\nNo final newline.";
+    let agents = sandbox.write(
+        "AGENTS.md",
+        &format!("{before}<!-- slateyard:begin -->\nstale\n<!-- slateyard:end -->\n{after}"),
+    );
+    fs::set_permissions(&agents, fs::Permissions::from_mode(0o640)).expect("chmod");
+    sandbox.write(SKILL_PATH, "edited by hand");
+
+    sandbox.run(&["skill", "install"]).ok();
+    let updated = fs::read_to_string(&agents).expect("agents");
+    assert!(updated.starts_with(&format!("{before}<!-- slateyard:begin -->\n")));
+    assert!(updated.ends_with(&format!("<!-- slateyard:end -->\n{after}")));
+    assert!(!updated.contains("stale"));
+    assert_eq!(updated.matches("<!-- slateyard:begin -->").count(), 1);
+    let mode = fs::metadata(&agents)
+        .expect("metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o640);
+    assert_skill_installed(sandbox.path());
+
+    let again = sandbox.run(&["skill", "install", "--json"]).ok().json();
+    assert_eq!(again["written"], json!([]));
+    assert_eq!(fs::read_to_string(&agents).expect("agents"), updated);
+    // No temporary files are left behind.
+    assert_eq!(
+        entries(sandbox.path()),
+        [".agents", ".claude", "AGENTS.md", "d.sock"]
+    );
+    assert_eq!(
+        entries(&sandbox.path().join(".agents/skills/slateyard")),
+        ["SKILL.md"]
+    );
+}
+
+#[test]
+fn skill_install_repoints_a_stale_link_and_keeps_a_real_directory() {
+    let sandbox = Sandbox::new(vec![]);
+    let link = sandbox.path().join(CLAUDE_LINK);
+    fs::create_dir_all(link.parent().expect("parent")).expect("mkdir");
+    symlink("../elsewhere", &link).expect("symlink");
+    sandbox.run(&["skill", "install", "--no-agents-md"]).ok();
+    assert_skill_installed(sandbox.path());
+    assert!(!sandbox.path().join("AGENTS.md").exists());
+
+    fs::remove_file(&link).expect("remove");
+    let own = sandbox.write(".claude/skills/slateyard/SKILL.md", "my own copy");
+    let report = sandbox.run(&["skill", "install", "--json"]).ok().json();
+    assert_eq!(reported(&report, "skipped", sandbox.path()), [CLAUDE_LINK]);
+    assert_eq!(fs::read_to_string(own).expect("kept"), "my own copy");
+}
+
+#[test]
+fn skill_install_accepts_a_claude_skills_directory_linked_to_the_shared_one() {
+    let sandbox = Sandbox::new(vec![]);
+    fs::create_dir_all(sandbox.path().join(".claude")).expect("mkdir");
+    symlink("../.agents/skills", sandbox.path().join(".claude/skills")).expect("symlink");
+    let report = sandbox.run(&["skill", "install", "--json"]).ok().json();
+    assert_eq!(
+        reported(&report, "unchanged", sandbox.path()),
+        [CLAUDE_LINK]
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.path().join(CLAUDE_LINK).join("SKILL.md")).expect("skill"),
+        SKILL
+    );
+    assert_eq!(report["skipped"], json!([]));
+    let again = sandbox.run(&["skill", "install", "--json"]).ok().json();
+    assert_eq!(again["written"], json!([]));
+    assert_eq!(again["skipped"], json!([]));
+}
+
+#[test]
+fn skill_install_never_writes_outside_the_repository() {
+    let sandbox = Sandbox::new(vec![]);
+    let outside = sandbox.write("outside/notes.md", "private");
+    sandbox.write("repo/.git/HEAD", "ref: refs/heads/main\n");
+    let root = sandbox.path().join("repo");
+    symlink(&outside, root.join("AGENTS.md")).expect("symlink");
+    symlink("../outside", root.join(".agents")).expect("symlink");
+    let report = sandbox
+        .run_in(&root, &["skill", "install", "--json"])
+        .ok()
+        .json();
+    assert_eq!(
+        reported(&report, "skipped", &root),
+        [SKILL_PATH, "AGENTS.md"]
+    );
+    assert_eq!(fs::read_to_string(&outside).expect("kept"), "private");
+    assert_eq!(entries(&sandbox.path().join("outside")), ["notes.md"]);
+}
+
+#[test]
+fn skill_install_follows_an_agents_md_link_inside_the_repository() {
+    let sandbox = Sandbox::new(vec![]);
+    let real = sandbox.write("CLAUDE.md", "# Project\n");
+    symlink("CLAUDE.md", sandbox.path().join("AGENTS.md")).expect("symlink");
+    sandbox.run(&["skill", "install"]).ok();
+    let agents = fs::symlink_metadata(sandbox.path().join("AGENTS.md")).expect("metadata");
+    assert!(agents.file_type().is_symlink());
+    assert!(
+        fs::read_to_string(real)
+            .expect("claude")
+            .contains("<!-- slateyard:begin -->")
+    );
+}
+
+#[test]
+fn skill_install_global_uses_home_and_leaves_agents_md_alone() {
+    let sandbox = Sandbox::new(vec![]);
+    let agents = sandbox.write("AGENTS.md", "# Untouched\n");
+    let home = sandbox.path().join("home");
+    sandbox.write("home/AGENTS.md", "# Also untouched\n");
+    let env = [("HOME", home.clone().into_os_string())];
+    let report = sandbox
+        .run_env(&["skill", "install", "--global", "--json"], &env)
+        .ok()
+        .json();
+    assert_eq!(report["scope"], "global");
+    assert_eq!(
+        reported(&report, "written", &home),
+        [SKILL_PATH, CLAUDE_LINK]
+    );
+    assert_skill_installed(&home);
+    assert_eq!(fs::read_to_string(agents).expect("cwd"), "# Untouched\n");
+    assert_eq!(
+        fs::read_to_string(home.join("AGENTS.md")).expect("home"),
+        "# Also untouched\n"
+    );
+    assert!(!sandbox.path().join(".agents").exists());
+    assert!(sandbox.requests().is_empty());
+}
+
+#[test]
+fn skill_install_global_links_absolutely_when_claude_lives_elsewhere() {
+    let sandbox = Sandbox::new(vec![]);
+    let home = sandbox.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir");
+    fs::create_dir_all(sandbox.path().join("dotfiles/claude")).expect("mkdir");
+    symlink("../dotfiles/claude", home.join(".claude")).expect("symlink");
+    let env = [("HOME", home.clone().into_os_string())];
+    sandbox
+        .run_env(&["skill", "install", "--global"], &env)
+        .ok();
+    assert_eq!(
+        fs::read_link(home.join(CLAUDE_LINK)).expect("link"),
+        home.join(".agents/skills/slateyard")
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(CLAUDE_LINK).join("SKILL.md")).expect("skill"),
+        SKILL
+    );
+}
+
+#[test]
+fn skill_show_prints_the_bundled_skill() {
+    let sandbox = Sandbox::new(vec![]);
+    assert_eq!(sandbox.run(&["skill", "show"]).ok().stdout, SKILL);
+    let json = sandbox.run(&["skill", "show", "--json"]).ok().json();
+    assert_eq!(json["skill"], SKILL);
+    assert_eq!(entries(sandbox.path()), ["d.sock"]);
+    assert!(sandbox.requests().is_empty());
 }
 
 #[test]

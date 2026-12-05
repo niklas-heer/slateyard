@@ -97,6 +97,30 @@ impl StateFilter {
     }
 }
 
+/// Scope filter for the Attention queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AttentionScope {
+    /// Items across every registered board (one unified review inbox).
+    #[default]
+    AllBoards,
+    /// Items belonging only to the currently selected board.
+    SelectedBoard,
+}
+
+impl AttentionScope {
+    /// Scopes in display order.
+    pub const ALL: [Self; 2] = [Self::AllBoards, Self::SelectedBoard];
+
+    /// Chip label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AllBoards => "All boards",
+            Self::SelectedBoard => "This board",
+        }
+    }
+}
+
 /// Connection state shown in the header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Connection {
@@ -207,7 +231,12 @@ pub fn load_snapshot(
     let threads = client
         .list_threads(&board, ThreadFilter::default())?
         .threads;
-    let status = client.status(Some(&board))?;
+    let status = client.status(None)?;
+    let active = status
+        .active
+        .into_iter()
+        .filter(|item| item.board == board)
+        .collect();
     let detail = match request.thread {
         Some(number) => match client.get_thread(&board, number) {
             Ok(detail) => Some(detail),
@@ -223,7 +252,7 @@ pub fn load_snapshot(
         board: Some(board),
         channels,
         threads,
-        active: status.active,
+        active,
         attention: status.attention,
         latchrun_sessions: status.latchrun_sessions,
         detail,
@@ -366,6 +395,8 @@ pub struct UiState {
     pub channel_filter: Option<String>,
     /// Lifecycle filter on the Board view.
     pub state_filter: StateFilter,
+    /// Board scope filter on the Attention view (defaults to all boards).
+    pub attention_scope: AttentionScope,
     /// Package inspected in the Scripts view.
     pub selected_script: Option<String>,
     /// Loaded revision of the inspected package.
@@ -390,6 +421,7 @@ impl UiState {
             selected_thread: None,
             channel_filter: None,
             state_filter: StateFilter::Open,
+            attention_scope: AttentionScope::AllBoards,
             selected_script: None,
             script_detail: None,
             attach: None,
@@ -574,7 +606,23 @@ impl UiState {
         &self.snapshot.latchrun_sessions
     }
 
-    /// Number of attention items (the Attention tab badge).
+    /// Attention items visible under the current [`AttentionScope`].
+    #[must_use]
+    pub fn visible_attention(&self) -> Vec<&AttentionItem> {
+        match self.attention_scope {
+            AttentionScope::AllBoards => self.snapshot.attention.iter().collect(),
+            AttentionScope::SelectedBoard => {
+                let selected = self.selected_board.as_deref();
+                self.snapshot
+                    .attention
+                    .iter()
+                    .filter(|item| selected.is_none_or(|name| item.board == name))
+                    .collect()
+            }
+        }
+    }
+
+    /// Number of attention items across all boards (the Attention tab badge).
     #[must_use]
     pub const fn attention_count(&self) -> usize {
         self.snapshot.attention.len()

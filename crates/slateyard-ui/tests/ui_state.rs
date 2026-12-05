@@ -26,7 +26,9 @@ use slateyard_model::{
 };
 use slateyard_ui::cards::{self, CardView};
 use slateyard_ui::lease::Urgency;
-use slateyard_ui::state::{Connection, SnapshotRequest, StateFilter, Tab, UiState, load_snapshot};
+use slateyard_ui::state::{
+    AttentionScope, Connection, SnapshotRequest, StateFilter, Tab, UiState, load_snapshot,
+};
 
 const PING_CURSOR: u64 = 40;
 const READ_CURSOR: u64 = 42;
@@ -141,11 +143,18 @@ fn attention() -> Vec<AttentionItem> {
             created_at_ms: 5,
         },
         AttentionItem {
+            board: "alpha".to_owned(),
+            thread: Some(ThreadNumber::new(2).unwrap()),
+            kind: "policy_denied".to_owned(),
+            summary: "Latchrun refused deploy alias".to_owned(),
+            created_at_ms: 6,
+        },
+        AttentionItem {
             board: "beta".to_owned(),
             thread: None,
             kind: "hook_failed".to_owned(),
             summary: "hook notify failed".to_owned(),
-            created_at_ms: 6,
+            created_at_ms: 7,
         },
     ]
 }
@@ -321,7 +330,7 @@ fn load_snapshot_round_trip_over_a_unix_socket() {
     assert_eq!(snapshot.channels.len(), 2);
     assert_eq!(snapshot.threads.len(), 4);
     assert_eq!(snapshot.active.len(), 2);
-    assert_eq!(snapshot.attention.len(), 2);
+    assert_eq!(snapshot.attention.len(), 3);
     assert_eq!(snapshot.scripts.first().unwrap().name, "review.handoff");
     assert_eq!(snapshot.hooks.len(), 1);
     assert_eq!(snapshot.hook_runs.len(), 2);
@@ -348,7 +357,7 @@ fn load_snapshot_round_trip_over_a_unix_socket() {
                 label: None,
                 ..
             } => "threads",
-            Request::Status { .. } => "status",
+            Request::Status { board: None } => "status",
             Request::GetThread { .. } => "thread",
             Request::ListScripts { .. } => "scripts",
             Request::ListHooks { .. } => "hooks",
@@ -466,8 +475,24 @@ fn badges_sessions_and_selection_follow_the_snapshot() {
 
     assert_eq!(state.connection, Connection::Connected);
     assert_eq!(state.connection_label(), "Connected · seq #40");
-    assert_eq!(state.attention_count(), 2);
-    assert_eq!(state.tab_badge(Tab::Attention), Some(2));
+    assert_eq!(state.attention_count(), 3);
+    assert_eq!(state.tab_badge(Tab::Attention), Some(3));
+    assert_eq!(state.visible_attention().len(), 3);
+    assert!(
+        state
+            .visible_attention()
+            .iter()
+            .any(|item| item.board == "alpha")
+    );
+    state.attention_scope = AttentionScope::SelectedBoard;
+    assert_eq!(state.visible_attention().len(), 2);
+    assert!(
+        state
+            .visible_attention()
+            .iter()
+            .all(|item| item.board == "beta")
+    );
+    state.attention_scope = AttentionScope::AllBoards;
     assert_eq!(state.tab_badge(Tab::Board), Some(2));
     assert_eq!(state.tab_badge(Tab::Sessions), Some(2));
     assert_eq!(state.tab_badge(Tab::Scripts), Some(1));

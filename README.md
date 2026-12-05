@@ -44,16 +44,20 @@ Create a board in your repository and post a thread:
 
 ```sh
 cd ~/src/my-app
-slateyard init
+slateyard init --channel backend
 slateyard thread new "Fix login redirect loop" --channel backend --label bug
 # 42
 ```
 
-Add the built-in instructions to your repository's agent guide:
+`slateyard init` also installs the Slateyard [agent skill](.agents/skills/slateyard/SKILL.md), a short file that teaches coding agents these commands. It writes `.agents/skills/slateyard/SKILL.md`, links it from `.claude/skills/slateyard` for Claude Code, and adds a marked block to `AGENTS.md`. Commit these files so that new worktrees contain them. Pass `--no-skill` to skip all of it. To install or refresh the skill later:
 
 ```sh
-slateyard agent-guide >> AGENTS.md
+slateyard skill install            # this repository
+slateyard skill install --global   # your home directory, for all repositories; leaves AGENTS.md alone
+slateyard skill install --dry-run  # show what would change
 ```
+
+If your agent does not load skills, `slateyard agent-guide` prints the instructions as plain text for you to paste.
 
 Claim the thread and launch an agent in its own worktree and tmux session (0.1):
 
@@ -131,7 +135,7 @@ Slateyard never reads, stores, or forwards secret values. Through a thin Latchru
 
 ### Which coding agents work with Slateyard?
 
-Any agent that can run shell commands works out of the box (Claude Code, Codex, Gemini CLI, OpenCode, or custom loops). Every command accepts `--json` output and returns stable exit codes (`0` success, `1` error, `2` usage, `3` conflict such as `lease_held`, `4` timeout). Running `slateyard agent-guide` prints a short instruction block you can add to `AGENTS.md`.
+Any agent that can run shell commands works out of the box (Claude Code, Codex, Gemini CLI, OpenCode, or custom loops). Every command accepts `--json` output and returns stable exit codes (`0` success, `1` error, `2` usage, `3` conflict such as `lease_held`, `4` timeout). Agents that load Agent Skills pick up the skill from `slateyard init` or `slateyard skill install`. For others, `slateyard agent-guide` prints a short instruction block.
 
 ### Can I embed Slateyard as a Rust library?
 

@@ -16,10 +16,12 @@ use slateyard_model::{
 use crate::cli::{
     BoardCommand, ChannelCommand, ClaimArgs, Cli, Command, DaemonCommand, ExecArgs, HookCommand,
     LatchrunAliasCommand, LatchrunCommand, PostArgs, ReleaseArgs, RenewArgs, RunArgs, RunnerArg,
-    SchemaCommand, ScriptCommand, ThreadCommand, WaitArgs, parse_thread,
+    SchemaCommand, ScriptCommand, SkillCommand, SkillInstallArgs, ThreadCommand, WaitArgs,
+    parse_thread,
 };
 use crate::context::{Context, THREAD_ENV, env_text};
 use crate::error::CliError;
+use crate::skill::{self, Scope};
 use crate::{git, guide, output};
 
 const MAX_SCHEMA_FILE_BYTES: u64 = 1024 * 1024;
@@ -53,7 +55,13 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
     }
     let context = Context::new(cli.global)?;
     match cli.command {
-        Command::Init { name, channel } => init(&context, name, channel),
+        Command::Init {
+            name,
+            channel,
+            no_skill,
+        } => init(&context, name, channel, !no_skill),
+        Command::Skill(SkillCommand::Install(args)) => install_skill(&context, &args),
+        Command::Skill(SkillCommand::Show) => show_skill(context.global.json),
         Command::Claim(args) => claim(&context, args),
         Command::Post(args) => post(&context, args),
         Command::Renew(args) => renew(&context, &args),
@@ -120,10 +128,35 @@ fn agent_guide(json: bool) -> Result<Outcome, CliError> {
     Ok(Outcome::success(text))
 }
 
+fn show_skill(json: bool) -> Result<Outcome, CliError> {
+    let text = if json {
+        output::to_json(&serde_json::json!({ "skill": skill::SKILL_MD }))?
+    } else {
+        skill::SKILL_MD.trim_end().to_owned()
+    };
+    Ok(Outcome::success(text))
+}
+
+fn install_skill(context: &Context, args: &SkillInstallArgs) -> Result<Outcome, CliError> {
+    let (scope, root) = if args.global {
+        (Scope::Global, skill::home_dir()?)
+    } else {
+        (Scope::Repo, skill::repo_root(&context.cwd))
+    };
+    let report = skill::plan(scope, &root, !args.no_agents_md)?.apply(args.dry_run)?;
+    let text = if context.global.json {
+        output::to_json(&report)?
+    } else {
+        report.text()
+    };
+    Ok(Outcome::success(text))
+}
+
 fn init(
     context: &Context,
     name: Option<String>,
     channel: Option<String>,
+    with_skill: bool,
 ) -> Result<Outcome, CliError> {
     let requested = match (name, context.global.board.clone()) {
         (Some(name), Some(flag)) if name != flag => {
@@ -174,6 +207,10 @@ fn init(
         None => (None, None),
     };
 
+    // Planned before the board exists, so an unusable AGENTS.md stops `init` with nothing done.
+    let skill_plan = with_skill
+        .then(|| skill::plan(Scope::Repo, &skill::repo_root(&context.cwd), true))
+        .transpose()?;
     let client = context.client(context.explicit_agent()?);
     let response = client.call(Request::InitBoard {
         name: board,
@@ -192,7 +229,40 @@ fn init(
     {
         outcome.stdout = format!("{}\nwrote {}", outcome.stdout, config_path.display());
     }
+    if let Some(plan) = skill_plan
+        && matches!(response, Response::Board { .. })
+    {
+        add_skill_report(context, &response, plan, &mut outcome)?;
+    }
     Ok(outcome)
+}
+
+/// Install the skill for `init` and add what happened to its output.
+fn add_skill_report(
+    context: &Context,
+    response: &Response,
+    plan: skill::Plan,
+    outcome: &mut Outcome,
+) -> Result<(), CliError> {
+    let report = plan.apply(false).map_err(|error| {
+        CliError::new(
+            ErrorCode::Io,
+            format!(
+                "the board is ready, but the agent skill is not installed: {}",
+                error.api().message
+            ),
+        )
+    })?;
+    if context.global.json {
+        let mut value = serde_json::json!(response);
+        if let Some(object) = value.as_object_mut() {
+            object.insert("skill".to_owned(), serde_json::json!(report));
+        }
+        outcome.stdout = value.to_string();
+    } else {
+        outcome.stdout.push_str(&report.changes_text());
+    }
+    Ok(())
 }
 
 /// Names end up in `.slateyard.toml` and in terminal output.
