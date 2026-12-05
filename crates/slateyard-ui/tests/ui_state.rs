@@ -70,6 +70,7 @@ fn lease(actor: &str, remaining_ms: u64, with_session: bool) -> LeaseSummary {
             attempt_id,
             session_id: "sy-7".to_owned(),
             pane_id: Some("%1".to_owned()),
+            link: None,
         }),
     }
 }
@@ -476,6 +477,8 @@ fn badges_sessions_and_selection_follow_the_snapshot() {
     let tmux = sessions.first().unwrap();
     assert_eq!(tmux.runner, RunnerKind::Tmux);
     assert!(tmux.has_session);
+    assert_eq!(tmux.session_id.as_deref(), Some("sy-7"));
+    assert_eq!(tmux.link, None);
     assert_eq!(tmux.worktree.as_deref(), Some("/wt/claude-1"));
     assert_eq!(
         tmux.session_state,
@@ -485,6 +488,7 @@ fn badges_sessions_and_selection_follow_the_snapshot() {
     let unmanaged = sessions.get(1).unwrap();
     assert_eq!(unmanaged.runner, RunnerKind::None);
     assert!(!unmanaged.has_session);
+    assert_eq!(unmanaged.session_id, None);
     assert_eq!(unmanaged.preview, None);
     let latchrun = state.latchrun_sessions();
     assert_eq!(latchrun.len(), 1);

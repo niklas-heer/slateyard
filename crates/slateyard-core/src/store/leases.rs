@@ -623,6 +623,8 @@ fn enqueue_claim_effects(
                 "attempt_id": attempt_id,
                 "runner": input.runner,
                 "command": input.command,
+                "runner_options": input.runner_options,
+                "title": thread.title,
             }),
         )?);
     }
@@ -728,6 +730,11 @@ impl BoardStore {
         if matches!(input.runner, RunnerKind::None) && !input.command.is_empty() {
             return Err(CoreError::invalid(
                 "a runner command requires a runner backend",
+            ));
+        }
+        if !matches!(input.runner, RunnerKind::T3) && !input.runner_options.is_empty() {
+            return Err(CoreError::invalid(
+                "provider, model, and model options require the t3 runner",
             ));
         }
         if let Some(channel) = &input.channel {

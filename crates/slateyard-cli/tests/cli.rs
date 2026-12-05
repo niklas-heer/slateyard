@@ -26,8 +26,8 @@ use serde_json::{Value, json};
 use slateyard_api::{ApiError, DoctorCheck, Request, RequestEnvelope, Response, ResponseEnvelope};
 use slateyard_model::{
     AttachSpec, Board, BoardEvent, BoardId, Card, CardId, Channel, ChannelId, Epoch, ErrorCode,
-    EventSeq, InstanceId, LeaseProof, RunnerKind, SchemaId, Thread, ThreadId, ThreadNumber,
-    ThreadState,
+    EventSeq, InstanceId, LeaseProof, RunnerKind, RunnerOptions, SchemaId, SessionHandle, Thread,
+    ThreadId, ThreadNumber, ThreadState,
 };
 use tempfile::TempDir;
 
@@ -381,6 +381,7 @@ fn claim_next_sends_filters_and_ttl_and_prints_the_proof_without_a_worktree() {
             worktree: false,
             runner: RunnerKind::None,
             command: vec![],
+            runner_options: RunnerOptions::default(),
             base_commit: None,
             from_attempt: None,
             resume: false,
@@ -430,6 +431,110 @@ fn claim_passes_the_runner_command_through_verbatim() {
 }
 
 #[test]
+fn claim_starts_a_t3_thread_with_provider_model_options_and_prompt() {
+    let reply = Ok(Response::Claimed {
+        thread: number(42),
+        actor: "claude-1".to_owned(),
+        proof: proof(42),
+        remaining_ms: 1_200_000,
+        expires_at_ms: 0,
+        worktree: None,
+        session: Some(SessionHandle {
+            kind: RunnerKind::T3,
+            attempt_id: proof(42).attempt_id,
+            session_id: "thread-1".to_owned(),
+            pane_id: None,
+            link: Some("https://app.t3.codes/threads/env/thread-1".to_owned()),
+        }),
+    });
+    let sandbox = Sandbox::configured(vec![reply]);
+    let run = sandbox
+        .run(&[
+            "claim",
+            "42",
+            "--agent",
+            "claude-1",
+            "--runner",
+            "t3",
+            "--t3-provider",
+            "claudeAgent",
+            "--t3-model",
+            "claude-opus-5-5",
+            "--t3-option",
+            "effort=high",
+            "--t3-option",
+            "thinking=on",
+            "--",
+            "Fix bug",
+        ])
+        .ok();
+    assert!(
+        run.stdout
+            .contains("session: t3 thread-1 (steer it with `slateyard send 42 <message>`)"),
+        "{run:?}"
+    );
+    assert!(
+        run.stdout
+            .contains("link: https://app.t3.codes/threads/env/thread-1"),
+        "{run:?}"
+    );
+    match &sandbox.requests()[0].request {
+        Request::ClaimThread {
+            runner,
+            command,
+            runner_options,
+            ..
+        } => {
+            assert_eq!(*runner, RunnerKind::T3);
+            assert_eq!(command, &["Fix bug"]);
+            assert_eq!(
+                runner_options,
+                &RunnerOptions {
+                    provider: Some("claudeAgent".to_owned()),
+                    model: Some("claude-opus-5-5".to_owned()),
+                    options: vec!["effort=high".to_owned(), "thinking=on".to_owned()],
+                }
+            );
+        }
+        other => panic!("expected claim, got {other:?}"),
+    }
+}
+
+#[test]
+fn send_joins_words_and_reports_the_session() {
+    let sent = || {
+        Ok(Response::SessionMessageSent {
+            thread: number(42),
+            session_id: "thread-1".to_owned(),
+        })
+    };
+    let sandbox = Sandbox::configured(vec![sent(), sent()]);
+    let run = sandbox
+        .run(&["send", "42", "--", "Please", "add", "--tests", "too"])
+        .ok();
+    assert_eq!(run.stdout, "sent message to thread 42 (session thread-1)\n");
+    let json = sandbox.run(&["send", "42", "hi", "--json"]).ok();
+    assert_eq!(json.json()["kind"], "session_message_sent");
+    let requests = sandbox.requests();
+    assert_eq!(
+        requests[0].request,
+        Request::SendSessionMessage {
+            board: "app".to_owned(),
+            thread: number(42),
+            message: "Please add --tests too".to_owned(),
+        }
+    );
+    assert_eq!(
+        requests[1].request,
+        Request::SendSessionMessage {
+            board: "app".to_owned(),
+            thread: number(42),
+            message: "hi".to_owned(),
+        }
+    );
+}
+
+#[test]
 fn usage_errors_exit_2_without_contacting_the_daemon() {
     let sandbox = Sandbox::configured(vec![]);
     let cases: &[&[&str]] = &[
@@ -439,6 +544,44 @@ fn usage_errors_exit_2_without_contacting_the_daemon() {
         &["claim", "42", "--agent", "a", "--", "sh"],
         &["claim", "0", "--agent", "a"],
         &["claim", "42", "--ttl", "soon", "--agent", "a"],
+        &["claim", "42", "--agent", "a", "--t3-model", "m"],
+        &[
+            "claim",
+            "42",
+            "--agent",
+            "a",
+            "--runner",
+            "tmux",
+            "--t3-provider",
+            "p",
+        ],
+        &[
+            "claim",
+            "42",
+            "--agent",
+            "a",
+            "--runner",
+            "t3",
+            "--t3-option",
+            "effort=high",
+        ],
+        &[
+            "claim",
+            "42",
+            "--agent",
+            "a",
+            "--runner",
+            "t3",
+            "--t3-provider",
+            "p",
+            "--t3-model",
+            "m",
+            "--t3-option",
+            "effort",
+        ],
+        &["claim", "42", "--agent", "a", "--runner", "kitty"],
+        &["send", "42"],
+        &["send", "42", " "],
         &["wait", "--timeout", "18446744073709551615h"],
         &["wait", "--timeout", "18446744073709551615"],
         &["post", "42", "status", "plain text"],

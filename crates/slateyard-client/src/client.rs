@@ -21,8 +21,8 @@ use thiserror::Error;
 use crate::types::{
     AddHookParams, AddLatchrunAliasParams, AttachInfo, BoardInit, CardPosted, ClaimParams, Claimed,
     ExecLatchrunParams, HookList, InitBoardParams, LatchrunExec, Pong, PostCardParams, Released,
-    Renewed, RunScriptParams, ScriptDetail, ScriptRun, StatusSnapshot, ThreadDetail, ThreadFilter,
-    ThreadList, WaitParams,
+    Renewed, RunScriptParams, ScriptDetail, ScriptRun, SessionMessageSent, StatusSnapshot,
+    ThreadDetail, ThreadFilter, ThreadList, WaitParams,
 };
 
 /// Largest response line the client accepts, excluding the terminating newline.
@@ -819,6 +819,7 @@ impl SlateyardClient {
             worktree: params.worktree,
             runner: params.runner,
             command: params.command,
+            runner_options: params.runner_options,
             base_commit: params.base_commit,
             from_attempt: params.from_attempt,
             resume: params.resume,
@@ -941,6 +942,30 @@ impl SlateyardClient {
         match self.call(request)? {
             Response::Attach { thread, attach } => Ok(AttachInfo { thread, attach }),
             other => Err(unexpected("attach", &other)),
+        }
+    }
+
+    /// Queue a message for the agent in a thread's active runner session (T3 Code only).
+    ///
+    /// # Errors
+    /// Returns [`ErrorCode::InvalidInput`] for runners that cannot be steered and
+    /// [`ErrorCode::NotFound`] when the thread has no active session. See also [`Self::call`].
+    pub fn send_session_message(
+        &self,
+        board: &str,
+        thread: ThreadNumber,
+        message: &str,
+    ) -> Result<SessionMessageSent, ClientError> {
+        let request = Request::SendSessionMessage {
+            board: board.to_owned(),
+            thread,
+            message: message.to_owned(),
+        };
+        match self.call(request)? {
+            Response::SessionMessageSent { thread, session_id } => {
+                Ok(SessionMessageSent { thread, session_id })
+            }
+            other => Err(unexpected("session_message_sent", &other)),
         }
     }
 
@@ -1121,6 +1146,7 @@ const fn is_mutation(request: &Request) -> bool {
         | Request::AddLatchrunAlias { .. }
         | Request::RemoveLatchrunAlias { .. }
         | Request::ExecLatchrun { .. }
+        | Request::SendSessionMessage { .. }
         | Request::Shutdown => true,
         Request::Ping
         | Request::ListBoards
@@ -1158,6 +1184,7 @@ const fn expected_kind(request: &Request) -> &'static str {
         Request::ReleaseLease { .. } => "released",
         Request::Status { .. } => "status",
         Request::AttachInfo { .. } => "attach",
+        Request::SendSessionMessage { .. } => "session_message_sent",
         Request::WaitEvent { .. } => "event",
         Request::Doctor => "doctor",
         Request::Backup { .. } => "backup_complete",
@@ -1195,6 +1222,7 @@ const fn response_kind(response: &Response) -> &'static str {
         Response::Released { .. } => "released",
         Response::Status { .. } => "status",
         Response::Attach { .. } => "attach",
+        Response::SessionMessageSent { .. } => "session_message_sent",
         Response::Event { .. } => "event",
         Response::Doctor { .. } => "doctor",
         Response::BackupComplete { .. } => "backup_complete",

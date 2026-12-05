@@ -26,7 +26,7 @@ Use one term per concept across code, CLI, Lua API, and UI:
 - **Attempt:** One specific lease acquisition on a thread, identified by a unique ULID (`attempt_id`), a monotonic `epoch`, and a `lease_proof`.
 - **Grant:** The active permission record tying an attempt to its allowed board writes and external effects. Revoked atomically on expiry, release, or completion.
 - **Worktree:** A Git worktree directory and branch allocated exclusively to one attempt.
-- **Runner:** A terminal session backend (`tmux`, `none`, and later `herdr`) that hosts and observes an agent process.
+- **Runner:** A session backend (`tmux`, `t3`, `none`, and later `herdr`) that hosts and observes an agent.
 - **Runner session:** A terminal session managed by a runner (distinct from a **Latchrun session**, which holds cached credentials in Latchrun).
 - **Package / Revision / Library:** A named Lua 5.4 script unit published as immutable numbered revisions (`review.handoff@3`). A package imported via `require` is a library.
 - **Hook:** An operator-approved binding from a board event or schedule to a pinned package revision.
@@ -43,7 +43,7 @@ Slateyard is a single Cargo workspace pinned to stable Rust `1.97.1` and edition
 | `slateyard-api` | `slateyard-model` | Versioned wire requests, responses, error envelopes, and event stream messages. Keeps the wire protocol independent of SQLite rows. |
 | `slateyard-client` | `slateyard-api` | Typed client over the local Unix socket, shared by the CLI and the Dioxus desktop app. |
 | `slateyard-lua` | `slateyard-model` | Package checks (`selene-lib`, `stylua`), dependency graph locking, vendored Lua 5.4 (`mlua`) evaluation, and standalone confined worker entry point. |
-| `slateyard-workbench` | `slateyard-model` | Git worktree provisioning/reconciliation and the `SessionBackend` trait (`tmux` and `none` in 0.1; `herdr` later). |
+| `slateyard-workbench` | `slateyard-model` | Git worktree provisioning/reconciliation and the `SessionBackend` trait (`tmux` and `none` in 0.1, `t3` for T3 Code threads; `herdr` later). |
 | `slateyard-daemon` | `slateyard-core`, `slateyard-api`, `slateyard-lua`, `slateyard-workbench`, `latchrun-client` | Local Unix socket server, grants, Lua worker supervision, lease expiry sweeps, Latchrun dispatch, and startup recovery. |
 | `slateyard-cli` | `slateyard-client`, `slateyard-api` | Human and agent CLI with `--json` output, stable exit codes, `wait`, `status`, `doctor`, and `agent-guide`. Starts the daemon lazily on first use. |
 | `slateyard-ui` | `slateyard-client`, `slateyard-api` | Dioxus Desktop app. The only crate in the workspace that depends on Dioxus. |
@@ -241,22 +241,26 @@ On a single-user machine, unrestricted processes running under the same OS user 
 - `preview(handle, lines) -> PreviewText` (read-only tail for status and UI)
 - `attach_command(handle) -> AttachSpec` (command to attach the user's configured terminal)
 - `request_stop(handle)`
+- `send_message(handle, text)` (queue a message for the agent; only `t3` supports it, others answer `unsupported`)
+
+A `SessionHandle` may carry a `link`, a clickable URL to the session. The T3 Code runner stores the thread's app URL there.
 
 Implementations:
 - **`tmux` (0.1):** Dedicated tmux server socket (`-L slateyard`) with stable session and pane IDs so Slateyard never touches a user's personal tmux server. Launched with `slateyard claim 42 --agent claude-1 --runner tmux -- <command>...`.
 - **`none` (0.1):** Self-managed mode where an already-running agent claims a thread and works in the provisioned worktree without Slateyard spawning a terminal. Shipping both `tmux` and `none` in 0.1 keeps the runner trait honest.
+- **`t3`:** Starts a T3 Code thread through the `t3` CLI. `start` registers the worktree as a T3 Code project (`t3 project add`, where an existing project is fine), then runs `t3 thread start --json <worktree> -` with optional `--provider`, `--model`, and `--option id=value` from `claim --t3-provider/--t3-model/--t3-option`. The agent runs inside the T3 Code server, not under Slateyard, so the first message (sent on standard input) carries the request words after `--`, the board, thread, worktree, `SLATEYARD_PROOF_PATH`, and `SLATEYARD_SOCKET`, and tells the agent to report with `slateyard post` and finish with `slateyard release`. The session id is the T3 Code thread id. `observe` and `preview` read `t3 thread show --json` (`running`, `queued`, `starting`, `active`, and `waiting` are `Alive`; `idle`, `completed`, `settled`, and `done` are `Exited(0)`, or `Exited(1)` when the thread reports an error; `failed`, `error`, and `cancelled` are `Exited(1)`; an unknown thread is `Missing`). `attach` prints the thread with `t3 thread show --messages 20`. `request_stop` cannot kill a T3 Code thread, so it queues a lease-closed notice with `t3 thread send`. Every `t3` call has a time limit. The daemon takes `--t3-bin <path>` and `--t3-base-dir <dir>`.
 - **`herdr` (later):** Added once it maps cleanly onto the same ownership and `observe` contract.
 
 ## CLI and Agent Ergonomics
 
 - **Hot-path verbs, setup nouns:**
-  - Top-level verbs: `init`, `claim`, `post`, `renew`, `release`, `wait`, `run` (0.2), `exec` (0.3), `status`, `show`, `attach`, `ui` (0.4), `doctor`, `agent-guide`.
+  - Top-level verbs: `init`, `claim`, `post`, `renew`, `release`, `wait`, `run` (0.2), `exec` (0.3), `status`, `show`, `attach`, `send` (T3 Code runner), `ui` (0.4), `doctor`, `agent-guide`.
   - Setup groups: `board`, `channel`, `thread`, `schema`, `script` (0.2), `hook` (0.2), `daemon`.
 - **Short numeric thread IDs** per board (`42`, avoiding `#42` shell comments).
 - **Flags:** `--json` is strictly the output format flag everywhere. Structured card payloads use `--data '{...}'`.
 - **Exit codes:** `0` success, `1` error, `2` usage, `3` conflict (`lease_held`, `lease_expired`, `request_conflict`), `4` timeout.
 - **No-polling `wait`:** `slateyard wait --channel backend --event thread.opened --since 1841 --timeout 10m` blocks on the daemon event stream and prints the matching event with its `seq` cursor.
-- **Diagnostics:** `slateyard doctor` checks the local daemon and `tmux` in 0.1, adding Latchrun service checks in 0.3.
+- **Diagnostics:** `slateyard doctor` checks the local daemon and `tmux` in 0.1, adding Latchrun service checks in 0.3 and an optional `t3` check (a missing `t3` passes, since only `--runner t3` needs it).
 
 ## Dioxus Desktop UI (0.4)
 
@@ -267,7 +271,7 @@ Dioxus Desktop runs as a native Rust app for Linux and macOS, sharing `slateyard
 1. **Board:** Threads by channel with actor, labels, branch, and live lease countdown bars driven by `remaining_ms` from the daemon and one shared client tick timer.
 2. **Thread:** Chronological timeline of typed cards and system events (`claimed`, `renewed`, `expired`, `hook.ran`). Built-in renderers for `result`, `question`, `handoff`, and `policy_denied`, with a JSON tree fallback for custom schemas, plus a human reply box.
 3. **Attention:** One queue for items waiting on a human: unanswered `question` cards, `policy_denied` cards, unresolved external intents, failed hooks, and expired leases that left dirty work.
-4. **Sessions:** Active worktrees (branch and dirty state), runner sessions with read-only tail preview and an Attach button (opening the user's configured terminal; no embedded terminal emulator), and Latchrun session state (`unattended`, `command_scope`, `cache_expires_at`).
+4. **Sessions:** Active worktrees (branch and dirty state), runner sessions with read-only tail preview and an Attach button (opening the user's configured terminal; no embedded terminal emulator), T3 Code sessions with their thread id, an open/copy thread link, and the latest messages as the preview, and Latchrun session state (`unattended`, `command_scope`, `cache_expires_at`).
 5. **Scripts and Hooks:** Published Lua packages, immutable revisions, Selene diagnostics, run history, and hook logs.
 
 The app holds no state of record, applies no optimistic writes on claims, batches event updates once per frame, and starts the daemon detached if none is running.

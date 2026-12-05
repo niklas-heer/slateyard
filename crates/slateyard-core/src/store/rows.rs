@@ -86,6 +86,7 @@ pub fn parse_runner(raw: &str) -> CoreResult<RunnerKind> {
     match raw {
         "none" => Ok(RunnerKind::None),
         "tmux" => Ok(RunnerKind::Tmux),
+        "t3" => Ok(RunnerKind::T3),
         other => Err(CoreError::internal(format!("unknown runner `{other}`"))),
     }
 }

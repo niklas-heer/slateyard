@@ -320,6 +320,10 @@ pub struct SessionRow {
     pub runner: RunnerKind,
     /// Whether a runner session is bound (and so attachable).
     pub has_session: bool,
+    /// Runner session id (for tmux the session name, for T3 Code the thread id).
+    pub session_id: Option<String>,
+    /// Clickable session link (for T3 Code, the thread's app URL).
+    pub link: Option<String>,
     /// Observed runner state.
     pub session_state: Option<SessionState>,
     /// Live countdown.
@@ -551,6 +555,8 @@ impl UiState {
                     branch: worktree.map(|worktree| worktree.branch.clone()),
                     runner: session.map_or(RunnerKind::None, |session| session.kind),
                     has_session: session.is_some(),
+                    session_id: session.map(|session| session.session_id.clone()),
+                    link: session.and_then(|session| session.link.clone()),
                     session_state: active.session_state.clone(),
                     countdown: lease.map(|lease| self.countdown(lease, now)),
                     preview: active

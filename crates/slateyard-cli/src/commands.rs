@@ -10,7 +10,7 @@ use slateyard_client::SlateyardClient;
 use slateyard_client::paths::REPO_CONFIG_FILE;
 use slateyard_model::{
     AttachSpec, ErrorCode, EventSeq, LatchrunExecResult, LeaseProof, PROGRESS_CARD_TYPES,
-    ScriptKind, ThreadNumber,
+    RunnerOptions, ScriptKind, ThreadNumber,
 };
 
 use crate::cli::{
@@ -64,6 +64,7 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
             on_board(&context, |board| Ok(Request::GetThread { board, thread }))
         }
         Command::Attach { thread } => attach(&context, thread),
+        Command::Send { thread, message } => send_message(&context, thread, &message),
         Command::Doctor => doctor(&context),
         Command::AgentGuide => agent_guide(context.global.json),
         Command::Board(BoardCommand::List) => {
@@ -240,9 +241,10 @@ fn claim(context: &Context, args: ClaimArgs) -> Result<Outcome, CliError> {
     })?;
     if args.runner == RunnerArg::None && !args.command.is_empty() {
         return Err(CliError::invalid(
-            "a command after `--` needs a runner to launch it: add --runner tmux",
+            "a command after `--` needs a runner to launch it: add --runner tmux or --runner t3",
         ));
     }
+    let runner_options = t3_options(&args)?;
     let client = context.client(Some(actor.clone()));
     let board = context.board(&client, None)?;
     send(
@@ -258,11 +260,70 @@ fn claim(context: &Context, args: ClaimArgs) -> Result<Outcome, CliError> {
             worktree: !args.no_worktree,
             runner: args.runner.into(),
             command: args.command,
+            runner_options,
             base_commit: args.base,
             from_attempt: args.from_attempt,
             resume: args.resume,
         },
     )
+}
+
+/// The `--t3-*` flags, which only `--runner t3` accepts.
+fn t3_options(args: &ClaimArgs) -> Result<RunnerOptions, CliError> {
+    let options = RunnerOptions {
+        provider: args.t3_provider.clone(),
+        model: args.t3_model.clone(),
+        options: args.t3_option.clone(),
+    };
+    if options.is_empty() {
+        return Ok(options);
+    }
+    if args.runner != RunnerArg::T3 {
+        return Err(CliError::invalid(
+            "--t3-provider, --t3-model, and --t3-option need --runner t3",
+        ));
+    }
+    if !options.options.is_empty() && (options.provider.is_none() || options.model.is_none()) {
+        return Err(CliError::invalid(
+            "--t3-option needs both --t3-provider and --t3-model",
+        ));
+    }
+    if let Some(bad) = options
+        .options
+        .iter()
+        .find(|option| option.split_once('=').is_none_or(|(id, _)| id.is_empty()))
+    {
+        return Err(CliError::invalid(format!(
+            "--t3-option `{bad}` is not ID=VALUE, for example effort=high"
+        )));
+    }
+    Ok(options)
+}
+
+fn send_message(
+    context: &Context,
+    thread: ThreadNumber,
+    words: &[String],
+) -> Result<Outcome, CliError> {
+    let message = if words == ["-"] {
+        let mut text = String::new();
+        io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|error| CliError::new(ErrorCode::Io, format!("cannot read stdin: {error}")))?;
+        text
+    } else {
+        words.join(" ")
+    };
+    if message.trim().is_empty() {
+        return Err(CliError::invalid("nothing to send: the message is empty"));
+    }
+    on_board(context, |board| {
+        Ok(Request::SendSessionMessage {
+            board,
+            thread,
+            message,
+        })
+    })
 }
 
 fn card_data(args: &PostArgs) -> Result<serde_json::Value, CliError> {

@@ -314,6 +314,8 @@ pub enum RunnerKind {
     None,
     /// Dedicated tmux server (`-L slateyard`) managed by Slateyard.
     Tmux,
+    /// A T3 Code thread started and steered through the `t3` CLI.
+    T3,
 }
 
 impl RunnerKind {
@@ -323,6 +325,7 @@ impl RunnerKind {
         match self {
             Self::None => "none",
             Self::Tmux => "tmux",
+            Self::T3 => "t3",
         }
     }
 }
@@ -358,6 +361,31 @@ pub struct SessionHandle {
     pub session_id: String,
     /// Optional pane identifier (for tmux, `%N`).
     pub pane_id: Option<String>,
+    /// Optional clickable link to the session (for T3 Code, the thread's app URL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+/// Runner-specific launch options. Only the T3 Code runner uses them today.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RunnerOptions {
+    /// Provider instance id (for T3 Code, for example `claudeAgent` or `codex`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Model slug (for example `claude-opus-5-5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Model options as `id=value` pairs (for example `effort=high`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+}
+
+impl RunnerOptions {
+    /// Whether no option is set.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.provider.is_none() && self.model.is_none() && self.options.is_empty()
+    }
 }
 
 /// Command invocation to attach a user's terminal to a managed runner session.

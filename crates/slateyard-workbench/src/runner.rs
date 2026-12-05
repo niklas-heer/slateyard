@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 use slateyard_model::{
-    AttachSpec, AttemptId, RunnerKind, SessionHandle, SessionState, ThreadNumber,
+    AttachSpec, AttemptId, RunnerKind, RunnerOptions, SessionHandle, SessionState, ThreadNumber,
 };
 
 use crate::error::WorkbenchError;
@@ -32,8 +32,13 @@ pub struct SessionStartSpec {
     pub proof_path: PathBuf,
     /// Optional daemon Unix socket path, exported as `SLATEYARD_SOCKET`.
     pub socket_path: Option<PathBuf>,
-    /// Literal argument vector to run; empty starts the default shell.
+    /// Literal argument vector to run; empty starts the default shell. The T3 Code runner
+    /// joins it with spaces into the request at the top of the thread's first message.
     pub command: Vec<String>,
+    /// Runner-specific launch options (T3 Code provider, model, and model options).
+    pub runner_options: RunnerOptions,
+    /// Title of the Slateyard thread, when known.
+    pub thread_title: Option<String>,
 }
 
 /// A terminal session backend that hosts and observes agent processes.
@@ -56,6 +61,21 @@ pub trait SessionBackend: Send + Sync {
     /// Returns a [`WorkbenchError`] if the session cannot be read.
     fn preview(&self, handle: &SessionHandle, lines: u16) -> Result<String, WorkbenchError>;
 
+    /// Observe a session and, while it is alive or kept after exiting, read up to `lines`
+    /// trailing lines of its output. Backends that can answer both with one call override
+    /// this; a preview that cannot be read is `None`.
+    fn observe_with_preview(
+        &self,
+        handle: &SessionHandle,
+        lines: u16,
+    ) -> (SessionState, Option<String>) {
+        let state = self.observe(handle);
+        let preview = matches!(state, SessionState::Alive | SessionState::Exited { .. })
+            .then(|| self.preview(handle, lines).ok())
+            .flatten();
+        (state, preview)
+    }
+
     /// Return the command that attaches a user's terminal to the session.
     ///
     /// # Errors
@@ -67,6 +87,19 @@ pub trait SessionBackend: Send + Sync {
     /// # Errors
     /// Returns a [`WorkbenchError`] if the session may still be running.
     fn request_stop(&self, handle: &SessionHandle) -> Result<(), WorkbenchError>;
+
+    /// Deliver a message to the agent working in the session, without interrupting it.
+    ///
+    /// # Errors
+    /// Returns [`WorkbenchError::Unsupported`] for backends that cannot steer their session,
+    /// and another [`WorkbenchError`] if the message could not be delivered.
+    fn send_message(&self, handle: &SessionHandle, message: &str) -> Result<(), WorkbenchError> {
+        let _ = (handle, message);
+        Err(WorkbenchError::Unsupported {
+            runner: self.kind(),
+            operation: "send",
+        })
+    }
 
     /// Check the backend's dependencies and return a version description.
     ///
@@ -310,6 +343,7 @@ impl SessionBackend for TmuxBackend {
             attempt_id: spec.attempt_id.clone(),
             session_id: name,
             pane_id,
+            link: None,
         };
         if output.status.success() && created {
             return Ok(Some(handle));

@@ -7,8 +7,8 @@ use slateyard_api::{ActiveThreadStatus, ApiError, AttentionItem, DoctorCheck, Re
 use slateyard_model::{
     Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, EventSeq, Hook, HookRun,
     LatchrunAliasRecord, LatchrunExecResult, LatchrunSessionInfo, LeaseAttempt, LeaseProof,
-    ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle, SessionState, Thread, ThreadNumber,
-    WorktreeBinding,
+    RunnerKind, ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle, SessionState, Thread,
+    ThreadNumber, WorktreeBinding,
 };
 
 use crate::duration::format_millis;
@@ -195,11 +195,9 @@ pub fn response_text(response: &Response) -> String {
             attention,
             latchrun_sessions,
         } => status_response_text(*cursor, active, attention, latchrun_sessions),
-        Response::Attach { thread, attach } => format!(
-            "thread {thread}: {} {}",
-            clean(&attach.program),
-            clean(&attach.args.join(" "))
-        ),
+        Response::Attach { .. } | Response::SessionMessageSent { .. } => {
+            session_response_text(response)
+        }
         Response::Event { event } => event_text(event),
         Response::Doctor { checks } => doctor_text(checks),
         Response::BackupComplete { destination } => {
@@ -218,6 +216,22 @@ pub fn response_text(response: &Response) -> String {
         | Response::LatchrunAliasRemoved { .. }
         | Response::LatchrunSessions { .. }
         | Response::LatchrunExecuted { .. } => latchrun_response_text(response),
+    }
+}
+
+/// Text for the runner session responses; other responses are rendered by [`response_text`].
+fn session_response_text(response: &Response) -> String {
+    match response {
+        Response::Attach { thread, attach } => format!(
+            "thread {thread}: {} {}",
+            clean(&attach.program),
+            clean(&attach.args.join(" "))
+        ),
+        Response::SessionMessageSent { thread, session_id } => format!(
+            "sent message to thread {thread} (session {})",
+            clean(session_id)
+        ),
+        _ => String::new(),
     }
 }
 
@@ -600,6 +614,16 @@ fn detail_text(thread: &Thread, cards: &[Card], attempts: &[LeaseAttempt]) -> St
                 lines.push(format!("worktree: {}", clean(&worktree.path)));
                 lines.push(format!("branch: {}", clean(&worktree.branch)));
             }
+            if let Some(session) = &lease.session {
+                lines.push(format!(
+                    "session: {} {}",
+                    session.kind.as_str(),
+                    clean(&session.session_id)
+                ));
+                if let Some(link) = &session.link {
+                    lines.push(format!("link: {}", clean(link)));
+                }
+            }
         }
         None => lines.push("lease: none".to_owned()),
     }
@@ -668,11 +692,19 @@ fn claimed_text(
         format!("lease: {} remaining", format_millis(remaining_ms)),
     ];
     if let Some(session) = session {
+        let hint = if session.kind == RunnerKind::T3 {
+            format!("steer it with `slateyard send {thread} <message>`")
+        } else {
+            format!("run `slateyard attach {thread}`")
+        };
         lines.push(format!(
-            "session: {} {} (run `slateyard attach {thread}`)",
+            "session: {} {} ({hint})",
             session.kind.as_str(),
             clean(&session.session_id)
         ));
+        if let Some(link) = &session.link {
+            lines.push(format!("link: {}", clean(link)));
+        }
     }
     if let Some(worktree) = worktree {
         lines.push(format!("worktree: {}", clean(&worktree.path)));
@@ -750,14 +782,33 @@ fn status_text(active: &[ActiveThreadStatus], attention: &[AttentionItem]) -> St
         );
     }
     for item in active {
+        let session = item
+            .thread
+            .active_lease
+            .as_ref()
+            .and_then(|lease| lease.session.as_ref());
+        if let Some(link) = session.and_then(|session| session.link.as_deref()) {
+            let _ = write!(
+                text,
+                "\n\nthread {} {} session: {}",
+                item.thread.number,
+                session.map_or("", |session| session.kind.as_str()),
+                clean(link)
+            );
+        }
         if let Some(preview) = item
             .session_preview
             .as_deref()
             .filter(|tail| !tail.is_empty())
         {
+            let source = if session.is_some_and(|session| session.kind == RunnerKind::T3) {
+                "messages"
+            } else {
+                "terminal"
+            };
             let _ = write!(
                 text,
-                "\n\nthread {} terminal:\n  {}",
+                "\n\nthread {} {source}:\n  {}",
                 item.thread.number,
                 clean_block(preview, "  ")
             );

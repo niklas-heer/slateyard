@@ -368,6 +368,8 @@ mod e2e {
             proof_path: working_dir.join("proof"),
             socket_path: None,
             command: command.iter().map(|arg| (*arg).to_owned()).collect(),
+            runner_options: slateyard_model::RunnerOptions::default(),
+            thread_title: None,
         }
     }
 
@@ -407,6 +409,7 @@ mod e2e {
             attempt_id: AttemptId::new("01TEST").unwrap(),
             session_id: "none".to_owned(),
             pane_id: None,
+            link: None,
         };
         assert_eq!(backend.observe(&handle), SessionState::Missing);
         assert!(backend.request_stop(&handle).is_ok());

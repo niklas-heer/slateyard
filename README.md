@@ -26,7 +26,7 @@ Status hides inside terminal scrollback, so you check four panes just to learn w
 
 **Expiring task leases.** To work on a thread, an agent claims a lease. A lease grants temporary, exclusive ownership for 20 minutes by default. Each new lease gets a higher number than the last, so Slateyard can tell the current owner from an old one. Posting progress to the thread renews the lease, or the agent can renew it explicitly. If an agent stalls or crashes, the lease expires and the thread opens again. An expired agent can no longer write guarded updates or start credentialed commands.
 
-**Isolated worktrees and managed terminal runners.** Claiming a thread provisions a fresh Git worktree: an isolated working copy of the repository on its own branch. It can also launch the agent inside a managed tmux session (with a runner interface planned for tools like Herdr, an agent terminal multiplexer). Each claim gets its own worktree path and branch. A late or hung process keeps its old directory and does not share one with the next agent.
+**Isolated worktrees and managed terminal runners.** Claiming a thread provisions a fresh Git worktree: an isolated working copy of the repository on its own branch. It can also launch the agent inside a managed tmux session, or hand the claim to a new T3 Code thread through the `t3` command-line tool. A runner interface for tools like Herdr, an agent terminal multiplexer, is planned. Each claim gets its own worktree path and branch. A late or hung process keeps its old directory and does not share one with the next agent.
 
 **Agent-shared Lua scripts.** Agents can write, check, and publish small Lua scripts and shared libraries to the board. Lua is a compact scripting language built to run inside other programs. Slateyard checks every script on publish and runs it in a strict sandbox with no file, shell, or network access. Any agent can call a published script by name or import a shared library with `require`. Attaching a script to automatic board events requires your approval. Repetitive board chores run in milliseconds without spending model tokens.
 
@@ -61,6 +61,13 @@ Claim the thread and launch an agent in its own worktree and tmux session (0.1):
 slateyard claim 42 --agent claude-1 --runner tmux -- claude "Fix thread 42"
 ```
 
+Or give the claim to a T3 Code agent. Slateyard starts a T3 Code thread in the worktree, tells the agent which board, thread, and lease proof it works on, and keeps the thread's link with the lease. `slateyard send` queues a follow-up message for that agent:
+
+```sh
+slateyard claim 42 --agent claude-1 --runner t3 --t3-provider claudeAgent --t3-model claude-opus-5-5 -- "Fix thread 42"
+slateyard send 42 "Please also add a regression test"
+```
+
 Inside that worktree, the agent reads its lease proof automatically, posts typed progress, and closes the thread (0.1):
 
 ```sh
@@ -86,7 +93,7 @@ Check active work from the terminal or open the desktop app:
 
 ```sh
 slateyard status      # active leases, remaining time, and attention items (0.1)
-slateyard attach 42   # attach to the tmux session for thread 42 (0.1)
+slateyard attach 42   # attach to the tmux session (or show the T3 Code thread) for thread 42
 slateyard ui          # open the desktop app (0.4)
 ```
 
@@ -162,6 +169,7 @@ Slateyard is built in four releases. All four are implemented and tested on `mai
 | **0.2** | Implemented | Sandboxed Lua 5.4 runtime (`mlua`) in a confined worker process, Selene lint and StyLua format checks on publish, immutable versioned packages with digest-locked `require` libraries, atomic board-mutation plans (`script`, `run`), and operator-approved event hooks with loop prevention (`hook`) |
 | **0.3** | Implemented | Latchrun client integration through `slateyard exec <alias>` and `slateyard latchrun alias add/list/remove`. Aliases are human-approved exact commands, and only the live lease holder can run them. Each run is tracked durably by operation ID, retries never run a command twice, and a lost reply becomes an unresolved item in the Attention queue. Refusals post `policy_denied` cards. `status`, `latchrun sessions`, and `doctor` report Latchrun sessions. Lua scripts cannot submit Latchrun commands yet. **Upstream gaps:** Latchrun cannot yet run a command in the claim's worktree (`working_dir`), so commands run in the session profile's project directory. Latchrun also does not yet enforce status-only output on the server side. Slateyard never reads or stores command output, but Latchrun still captures it. |
 | **0.4** | Implemented | Dioxus desktop app (`slateyard-ui`, opened with `slateyard ui`) over the Unix socket: Board, Thread, Attention, Sessions (with a read-only terminal preview and Latchrun sessions), and Scripts/Hooks views. On Linux, building and testing it needs `webkit2gtk` and `libxdo` (the `xdotool` package), so it is outside the default workspace members. Build it with `cargo build -p slateyard-ui` and run its tests with `mise run test-ui`. |
+| **T3** | Implemented | `t3` runner: `claim --runner t3` (with optional `--t3-provider`, `--t3-model`, and repeatable `--t3-option`) starts a T3 Code thread in the claim's worktree through the `t3` CLI. `status`, `show`, and the desktop app show the thread link and its latest messages, `slateyard send` steers the agent, and releasing or expiring the lease sends the thread a stop notice. The daemon takes `--t3-bin` and `--t3-base-dir`; `doctor` reports `t3` as optional. |
 | **Later** | Planned | Herdr runner adapter, loopback web UI with local auth, bounded attachments, MCP adapter, advisory path-overlap warnings |
 
 ## Documentation

@@ -266,13 +266,65 @@ CREATE TABLE latchrun_aliases (
     UNIQUE (board_id, name)
 ) STRICT;
 ",
+    // Allow the `t3` runner. `SQLite` cannot alter a CHECK constraint, so the table is
+    // rebuilt; `migrate` turns foreign key enforcement off around it and checks every
+    // reference before the commit.
+    r"
+CREATE TABLE lease_attempts_v4 (
+    attempt_id TEXT PRIMARY KEY NOT NULL,
+    board_id TEXT NOT NULL REFERENCES boards(id),
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    actor TEXT NOT NULL,
+    epoch INTEGER NOT NULL CHECK (epoch > 0),
+    instance_id TEXT NOT NULL,
+    token TEXT NOT NULL,
+    clock_id TEXT NOT NULL,
+    deadline_ns INTEGER NOT NULL,
+    ttl_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    disposition TEXT NOT NULL
+        CHECK (disposition IN ('active', 'released', 'completed', 'expired', 'invalidated')),
+    runner TEXT NOT NULL CHECK (runner IN ('none', 'tmux', 't3')),
+    worktree_json TEXT,
+    session_json TEXT,
+    from_attempt_id TEXT REFERENCES lease_attempts(attempt_id),
+    created_at_ms INTEGER NOT NULL,
+    closed_at_ms INTEGER,
+    grant_revoked_at_ms INTEGER,
+    UNIQUE (thread_id, epoch)
+) STRICT;
+INSERT INTO lease_attempts_v4 SELECT attempt_id, board_id, thread_id, actor, epoch,
+    instance_id, token, clock_id, deadline_ns, ttl_ms, expires_at_ms, disposition, runner,
+    worktree_json, session_json, from_attempt_id, created_at_ms, closed_at_ms,
+    grant_revoked_at_ms FROM lease_attempts;
+DROP TABLE lease_attempts;
+ALTER TABLE lease_attempts_v4 RENAME TO lease_attempts;
+CREATE INDEX lease_attempts_active ON lease_attempts(disposition) WHERE disposition = 'active';
+",
 ];
 
 /// Number of migrations shipped with this build.
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
 
 /// Apply every pending migration, each in its own `BEGIN IMMEDIATE` transaction.
+///
+/// Foreign key enforcement is switched off while migrating, as `SQLite` requires for table
+/// rebuilds, and every transaction verifies all references with `foreign_key_check` before
+/// it commits. The connection's previous setting is restored afterwards.
 pub fn migrate(conn: &mut Connection) -> CoreResult<()> {
+    let enforced: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    if enforced == 0 {
+        return migrate_pending(conn);
+    }
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let result = migrate_pending(conn);
+    let restored = conn.pragma_update(None, "foreign_keys", "ON");
+    result?;
+    restored?;
+    Ok(())
+}
+
+fn migrate_pending(conn: &mut Connection) -> CoreResult<()> {
     loop {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -287,6 +339,16 @@ pub fn migrate(conn: &mut Connection) -> CoreResult<()> {
             return Ok(());
         };
         tx.execute_batch(script)?;
+        let broken = tx
+            .prepare("PRAGMA foreign_key_check")?
+            .query([])?
+            .next()?
+            .is_some();
+        if broken {
+            return Err(CoreError::internal(format!(
+                "schema migration {current} left dangling foreign keys"
+            )));
+        }
         let next = current
             .checked_add(1)
             .ok_or_else(|| CoreError::internal("schema version overflow"))?;
@@ -339,5 +401,73 @@ mod tests {
         assert_eq!(depth, 0);
         // Migrating again is a no-op.
         migrate(&mut conn).unwrap();
+    }
+
+    #[test]
+    fn version_three_databases_accept_the_t3_runner_and_keep_their_attempts() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for script in &MIGRATIONS[..3] {
+            conn.execute_batch(script).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "INSERT INTO boards (id, name, created_at_ms) VALUES ('b', 'app', 1);
+             INSERT INTO card_schemas (id, card_type, revision, schema_json, created_at_ms)
+             VALUES ('s', 'note', 1, '{}', 1);
+             INSERT INTO channels (id, board_id, name, created_at_ms)
+             VALUES ('c', 'b', 'general', 1);
+             INSERT INTO threads (id, board_id, channel_id, number, title, state, last_epoch,
+                                  created_at_ms, updated_at_ms)
+             VALUES ('t', 'b', 'c', 1, 'demo', 'open', 1, 1, 1);
+             INSERT INTO lease_attempts (attempt_id, board_id, thread_id, actor, epoch,
+                 instance_id, token, clock_id, deadline_ns, ttl_ms, expires_at_ms,
+                 disposition, runner, created_at_ms)
+             VALUES ('a1', 'b', 't', 'ada', 1, 'i', 'tok', 'clk', 1, 1, 1, 'active', 'tmux', 1);
+             UPDATE threads SET current_attempt_id = 'a1' WHERE id = 't';
+             INSERT INTO grants (attempt_id, thread_id, scope_json, created_at_ms)
+             VALUES ('a1', 't', '{}', 1);",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        let enforced: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(enforced, 1, "foreign key enforcement is restored");
+        let runner: String = conn
+            .query_row(
+                "SELECT runner FROM lease_attempts WHERE attempt_id = 'a1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(runner, "tmux");
+        conn.execute_batch(
+            "INSERT INTO lease_attempts (attempt_id, board_id, thread_id, actor, epoch,
+                 instance_id, token, clock_id, deadline_ns, ttl_ms, expires_at_ms,
+                 disposition, runner, from_attempt_id, created_at_ms)
+             VALUES ('a2', 'b', 't', 'ada', 2, 'i', 'tok', 'clk', 1, 1, 1, 'active', 't3',
+                     'a1', 1);",
+        )
+        .unwrap();
+        // References into the rebuilt table are still enforced.
+        assert!(
+            conn.execute_batch(
+                "INSERT INTO grants (attempt_id, thread_id, scope_json, created_at_ms)
+                 VALUES ('missing', 't', '{}', 1);"
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute_batch(
+                "INSERT INTO lease_attempts (attempt_id, board_id, thread_id, actor, epoch,
+                     instance_id, token, clock_id, deadline_ns, ttl_ms, expires_at_ms,
+                     disposition, runner, created_at_ms)
+                 VALUES ('a3', 'b', 't', 'ada', 3, 'i', 'tok', 'clk', 1, 1, 1, 'active',
+                         'bogus', 1);"
+            )
+            .is_err()
+        );
     }
 }

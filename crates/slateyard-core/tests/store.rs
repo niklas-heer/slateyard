@@ -19,7 +19,7 @@ use slateyard_core::{
 };
 use slateyard_model::{
     AttemptDisposition, EffectKind, EffectStatus, ErrorCode, EventSeq, LeaseProof, RunnerKind,
-    SessionHandle, SystemIdSource, ThreadNumber, ThreadState, WorktreeBinding,
+    RunnerOptions, SessionHandle, SystemIdSource, ThreadNumber, ThreadState, WorktreeBinding,
 };
 use support::{SimClock, SimIds, ctx, ctx_req, memory_store};
 
@@ -957,6 +957,7 @@ fn bindings_and_effect_status_transitions() {
         attempt_id: a.proof.attempt_id.clone(),
         session_id: "sy-1".into(),
         pane_id: Some("%1".into()),
+        link: None,
     };
     store
         .attach_session(&daemon, &a.proof.attempt_id, &handle)
@@ -1018,6 +1019,85 @@ fn effect_status(store: &BoardStore, claimed: &Claimed, kind: EffectKind) -> Eff
         .find(|e| e.kind == kind)
         .unwrap()
         .status
+}
+
+#[test]
+fn t3_claims_carry_runner_options_and_bind_a_linked_session() {
+    let (_clock, mut store) = setup();
+    let options = RunnerOptions {
+        provider: Some("claudeAgent".into()),
+        model: Some("claude-opus-5-5".into()),
+        options: vec!["effort=high".into()],
+    };
+    // Provider and model options are only meaningful for the t3 runner.
+    let refused = store
+        .claim_thread(
+            &ctx("claude-1"),
+            &ClaimThread {
+                runner_options: options.clone(),
+                ..claim_input(1, RunnerKind::Tmux)
+            },
+        )
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::InvalidInput);
+
+    let claimed = store
+        .claim_thread(
+            &ctx("claude-1"),
+            &ClaimThread {
+                command: vec!["Fix bug".into()],
+                runner_options: options,
+                ..claim_input(1, RunnerKind::T3)
+            },
+        )
+        .unwrap();
+    let start = own(&claimed, EffectKind::RunnerStart);
+    assert_eq!(start.payload["runner"], "t3");
+    assert_eq!(start.payload["command"], json!(["Fix bug"]));
+    assert_eq!(start.payload["title"], "first");
+    assert_eq!(
+        start.payload["runner_options"],
+        json!({
+            "provider": "claudeAgent",
+            "model": "claude-opus-5-5",
+            "options": ["effort=high"],
+        })
+    );
+
+    let session = SessionHandle {
+        kind: RunnerKind::T3,
+        attempt_id: claimed.proof.attempt_id.clone(),
+        session_id: "c7e716b4-2656-43cc-8cd0-5db22dd70e14".into(),
+        pane_id: None,
+        link: Some("https://app.t3.codes/threads/env/c7e716b4".into()),
+    };
+    store
+        .attach_session(&ctx("slateyard"), &claimed.proof.attempt_id, &session)
+        .unwrap();
+    let detail = store.get_thread(BOARD, n(1)).unwrap();
+    let lease = detail.thread.active_lease.unwrap();
+    assert_eq!(lease.session, Some(session));
+
+    // Releasing asks the runner to stop the T3 Code thread.
+    let released = store
+        .release_lease(
+            &ctx("claude-1"),
+            &ReleaseLease {
+                board: BOARD.into(),
+                thread: n(1),
+                proof: claimed.proof,
+                done: true,
+                keep_session: false,
+            },
+        )
+        .unwrap();
+    let stop = released
+        .effects
+        .iter()
+        .find(|effect| effect.kind == EffectKind::RunnerStop)
+        .unwrap();
+    assert_eq!(stop.payload["session"]["kind"], "t3");
+    assert_eq!(stop.payload["runner"], "t3");
 }
 
 #[test]

@@ -15,6 +15,7 @@ Identify yourself once, with a name nobody else uses: `export SLATEYARD_AGENT=<y
 - Claiming creates a separate Git worktree. `cd` into the printed path and work only there.
   Commands run inside it find your lease proof automatically.
 - With `--no-worktree`, save the printed proof and pass `--proof <path-or-json>` from then on.
+- `--runner t3 -- "task"` gives the claim to a T3 Code agent; `slateyard send 42 "hi"` steers it.
 
 ### Report progress
 - `slateyard post 42 status --data '{"state":"implementing"}'`
@@ -31,8 +32,7 @@ Identify yourself once, with a name nobody else uses: `export SLATEYARD_AGENT=<y
   `slateyard claim 42 --resume`. If someone else holds it, leave it alone.
 
 ### Finish
-- `slateyard release 42 --done` completes the task. Commit and post your handoff first.
-- `slateyard release 42` without `--done` returns the task to the queue.
+- Commit, post a handoff, then `slateyard release 42 --done`. Without `--done` it is requeued.
 
 ### Wait and inspect
 - `slateyard wait --event thread.opened --since <seq> --timeout 10m` blocks until an event

@@ -61,6 +61,8 @@ pub struct Harness {
     pub worktrees: PathBuf,
     pub tmux_socket: String,
     pub lua_worker: PathBuf,
+    /// Flags appended to every daemon invocation, for example `--t3-bin <fake>`.
+    pub extra_flags: Vec<String>,
     pub daemon: Option<Child>,
 }
 
@@ -78,6 +80,7 @@ impl Harness {
             worktrees: root.join("data").join("worktrees"),
             tmux_socket: format!("slateyard-e2e-{}-{id}", std::process::id()),
             lua_worker: lua_worker_path(),
+            extra_flags: Vec::new(),
             dir,
             daemon: None,
         }
@@ -96,7 +99,7 @@ impl Harness {
     }
 
     pub fn daemon_flags(&self) -> Vec<String> {
-        vec![
+        let mut flags = vec![
             "--socket".to_owned(),
             path_str(&self.socket),
             "--db".to_owned(),
@@ -111,7 +114,9 @@ impl Harness {
             "100".to_owned(),
             "--lua-worker".to_owned(),
             path_str(&self.lua_worker),
-        ]
+        ];
+        flags.extend(self.extra_flags.iter().cloned());
+        flags
     }
 
     pub fn spawn_daemon(&mut self) {
@@ -385,6 +390,7 @@ pub fn claim(
         } else {
             Vec::new()
         },
+        runner_options: slateyard_model::RunnerOptions::default(),
         base_commit: None,
         from_attempt: None,
         resume: false,

@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 use slateyard_model::{
     AttachSpec, AttemptId, Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, EventSeq, Hook,
     HookRun, InstanceId, LatchrunAliasRecord, LatchrunExecResult, LatchrunSessionInfo,
-    LeaseAttempt, LeaseProof, RequestId, RunnerKind, SchemaId, ScriptKind, ScriptPackage,
-    ScriptPlan, ScriptRevision, SessionHandle, SessionState, Thread, ThreadNumber, ThreadState,
-    WorktreeBinding,
+    LeaseAttempt, LeaseProof, RequestId, RunnerKind, RunnerOptions, SchemaId, ScriptKind,
+    ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle, SessionState, Thread, ThreadNumber,
+    ThreadState, WorktreeBinding,
 };
 
 /// Wire protocol version.
@@ -222,11 +222,15 @@ pub enum Request {
         ttl_secs: Option<u64>,
         /// Whether to provision a Git worktree when the board is Git-backed.
         worktree: bool,
-        /// Runner backend (`none` or `tmux`).
+        /// Runner backend (`none`, `tmux`, or `t3`).
         runner: RunnerKind,
-        /// Optional command argv to launch inside the runner session.
+        /// Optional command argv to launch inside the runner session. For `t3`, the words
+        /// are joined into the request that opens the T3 Code thread.
         #[serde(default)]
         command: Vec<String>,
+        /// T3 Code provider, model, and model options (`t3` runner only).
+        #[serde(default, skip_serializing_if = "RunnerOptions::is_empty")]
+        runner_options: RunnerOptions,
         /// Optional explicit base commit SHA for the worktree.
         base_commit: Option<String>,
         /// Optional prior attempt ID to carry forward commits from.
@@ -271,6 +275,15 @@ pub enum Request {
         board: String,
         /// Board-local thread number.
         thread: ThreadNumber,
+    },
+    /// Send a message to the agent in a thread's active runner session (T3 Code only).
+    SendSessionMessage {
+        /// Board name.
+        board: String,
+        /// Board-local thread number.
+        thread: ThreadNumber,
+        /// Message text for the agent.
+        message: String,
     },
     /// Block until a matching event arrives after `since` or `timeout_ms` elapses.
     WaitEvent {
@@ -559,6 +572,13 @@ pub enum Response {
         thread: ThreadNumber,
         /// Command invocation to attach.
         attach: AttachSpec,
+    },
+    /// A message was queued on a thread's runner session.
+    SessionMessageSent {
+        /// Thread number.
+        thread: ThreadNumber,
+        /// Runner session that received the message (for T3 Code, the thread id).
+        session_id: String,
     },
     /// Event returned by `wait`.
     Event {

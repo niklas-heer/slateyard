@@ -44,6 +44,8 @@ impl InProcessDaemon {
             proofs_dir: harness.root().join("data").join("proofs"),
             tmux_socket: harness.tmux_socket.clone(),
             tmux_config: Some("/dev/null".into()),
+            t3_program: harness.root().join("no-t3"),
+            t3_base_dir: None,
             sweep_interval: Duration::from_millis(100),
             default_actor: default_actor(None),
             lua_worker: harness.lua_worker.clone(),

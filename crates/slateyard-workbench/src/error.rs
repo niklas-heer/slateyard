@@ -29,6 +29,30 @@ pub enum WorkbenchError {
         /// Trimmed standard error output.
         stderr: String,
     },
+    /// A `t3` command ran and reported failure.
+    #[error("t3 {operation} failed ({}): {stderr}", exit_label(*status))]
+    T3 {
+        /// The `t3` subcommand.
+        operation: String,
+        /// Exit code, or `None` if `t3` was terminated by a signal.
+        status: Option<i32>,
+        /// First line of the error output.
+        stderr: String,
+    },
+    /// A `t3` command did not finish in time and was killed.
+    #[error("t3 {operation} did not finish within {seconds} s")]
+    T3Timeout {
+        /// The `t3` subcommand.
+        operation: String,
+        /// Time limit in seconds.
+        seconds: u64,
+    },
+    /// The T3 Code thread bound to a session no longer exists.
+    #[error("T3 Code thread {thread_id} no longer exists")]
+    T3ThreadMissing {
+        /// T3 Code thread id.
+        thread_id: String,
+    },
     /// An external program could not be started at all.
     #[error("could not run {program}: {source}")]
     Spawn {
@@ -161,9 +185,12 @@ impl WorkbenchError {
     #[must_use]
     pub const fn code(&self) -> ErrorCode {
         match self {
-            Self::Git { .. } | Self::Tmux { .. } | Self::SetupFailed { .. } => ErrorCode::Internal,
+            Self::Git { .. } | Self::Tmux { .. } | Self::T3 { .. } | Self::SetupFailed { .. } => {
+                ErrorCode::Internal
+            }
+            Self::T3Timeout { .. } => ErrorCode::Timeout,
             Self::Spawn { .. } => ErrorCode::Unavailable,
-            Self::MissingRepository { .. } => ErrorCode::NotFound,
+            Self::MissingRepository { .. } | Self::T3ThreadMissing { .. } => ErrorCode::NotFound,
             Self::RepositoryMismatch { .. }
             | Self::DirtyWorktree { .. }
             | Self::OutsideManagedRoot { .. }

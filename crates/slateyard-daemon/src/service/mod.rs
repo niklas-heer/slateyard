@@ -25,12 +25,12 @@ use slateyard_core::{
 };
 use slateyard_model::{
     AttemptDisposition, AttemptId, Board, EffectIntent, EffectKind, EffectStatus, ErrorCode,
-    EventSeq, LeaseProof, RequestId, RunnerKind, SessionHandle, SessionState, ThreadNumber,
-    ThreadState, WorktreeBinding,
+    EventSeq, LeaseProof, RequestId, RunnerKind, RunnerOptions, SessionHandle, SessionState,
+    ThreadNumber, ThreadState, WorktreeBinding,
 };
 use slateyard_workbench::{
-    SessionBackend as _, SessionStartSpec, TmuxBackend, WorkbenchError, WorktreeManager,
-    WorktreeProvisionSpec, tmux_session_name,
+    NoneBackend, SessionBackend, SessionStartSpec, T3Backend, TmuxBackend, WorkbenchError,
+    WorktreeManager, WorktreeProvisionSpec, tmux_session_name,
 };
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -52,7 +52,7 @@ pub struct Service {
     cursor: watch::Receiver<EventSeq>,
     shutdown: watch::Receiver<bool>,
     worktrees: WorktreeManager,
-    tmux: TmuxBackend,
+    runners: Runners,
     proofs_dir: PathBuf,
     socket_path: PathBuf,
     default_actor: String,
@@ -75,6 +75,8 @@ pub struct ServiceParts {
     pub worktrees: WorktreeManager,
     /// Dedicated tmux backend.
     pub tmux: TmuxBackend,
+    /// T3 Code thread backend.
+    pub t3: T3Backend,
     /// Directory for proofs of runner sessions without a worktree.
     pub proofs_dir: PathBuf,
     /// Daemon Unix socket path exported to managed runner sessions.
@@ -89,6 +91,23 @@ pub struct ServiceParts {
     pub lua_worker: PathBuf,
     /// Client for the local Latchrun service.
     pub latchrun: LatchrunHandle,
+}
+
+/// Every runner backend, so each session is handled by the backend that started it.
+#[derive(Debug, Clone)]
+struct Runners {
+    tmux: TmuxBackend,
+    t3: T3Backend,
+}
+
+impl Runners {
+    fn get(&self, kind: RunnerKind) -> &dyn SessionBackend {
+        match kind {
+            RunnerKind::None => &NoneBackend,
+            RunnerKind::Tmux => &self.tmux,
+            RunnerKind::T3 => &self.t3,
+        }
+    }
 }
 
 /// Terminal lines shown in a runner session's status preview.
@@ -148,6 +167,10 @@ struct StartParams {
     runner: RunnerKind,
     #[serde(default)]
     command: Vec<String>,
+    #[serde(default)]
+    runner_options: RunnerOptions,
+    #[serde(default)]
+    title: Option<String>,
 }
 
 impl Service {
@@ -159,7 +182,10 @@ impl Service {
             cursor: parts.cursor,
             shutdown: parts.shutdown,
             worktrees: parts.worktrees,
-            tmux: parts.tmux,
+            runners: Runners {
+                tmux: parts.tmux,
+                t3: parts.t3,
+            },
             proofs_dir: parts.proofs_dir,
             socket_path: parts.socket_path,
             default_actor: parts.default_actor,
@@ -375,6 +401,7 @@ impl Service {
                 worktree,
                 runner,
                 command,
+                runner_options,
                 base_commit,
                 from_attempt,
                 resume,
@@ -389,6 +416,7 @@ impl Service {
                     worktree,
                     runner,
                     command,
+                    runner_options,
                     base_commit,
                     resolved_base_commit: None,
                     from_attempt,
@@ -439,6 +467,11 @@ impl Service {
             }
             Request::Status { board } => self.status(board).await,
             Request::AttachInfo { board, thread } => self.attach_info(board, thread).await,
+            Request::SendSessionMessage {
+                board,
+                thread,
+                message,
+            } => self.send_session_message(board, thread, message).await,
             Request::WaitEvent {
                 board,
                 channel,
@@ -707,13 +740,14 @@ impl Service {
             .await
     }
 
-    /// A runner start whose outcome was lost may have left a tmux session behind. Once its
-    /// attempt no longer holds the lease, stop that session by its deterministic name.
+    /// A runner start whose outcome was lost may have left a session behind. Once its
+    /// attempt no longer holds the lease, stop that session: the recorded handle, or for tmux
+    /// the deterministic session name. A T3 Code thread is only known by its recorded id.
     async fn stop_orphaned_start(&self, effect: &EffectIntent) -> Result<(), ApiError> {
         let Ok(params) = serde_json::from_value::<StartParams>(effect.payload.clone()) else {
             return Ok(());
         };
-        if params.runner != RunnerKind::Tmux {
+        if params.runner == RunnerKind::None {
             return Ok(());
         }
         let attempt_id = effect.attempt_id.clone();
@@ -729,16 +763,17 @@ impl Service {
         }
         let handle = match record.attempt.session {
             Some(handle) => handle,
-            None => deterministic_session(
+            None if params.runner == RunnerKind::Tmux => deterministic_session(
                 &record.board,
                 record.attempt.thread_number,
                 record.attempt.attempt_id,
             )
             .map_err(|error| workbench_error(&error))?,
+            None => return Ok(()),
         };
         tracing::info!(session = %handle.session_id, "stopping the session of an orphaned runner start");
-        let tmux = self.tmux.clone();
-        blocking(move || tmux.request_stop(&handle))
+        let runners = self.runners.clone();
+        blocking(move || runners.get(handle.kind).request_stop(&handle))
             .await?
             .map_err(|error| workbench_error(&error))
     }
@@ -1064,7 +1099,7 @@ impl Service {
                 return Err(internal(message));
             }
         };
-        if params.runner != RunnerKind::Tmux {
+        if params.runner == RunnerKind::None {
             self.record(
                 effect,
                 EffectStatus::Succeeded,
@@ -1076,7 +1111,7 @@ impl Service {
         let proofs_dir = self.proofs_dir.clone();
         let fallback_dir = board.repo_root.clone().map(PathBuf::from);
         let worktree_path = worktree.map(|binding| PathBuf::from(&binding.path));
-        let tmux = self.tmux.clone();
+        let runners = self.runners.clone();
         let proof = claimed.proof.clone();
         let spec_board = board.name.clone();
         let thread_number = claimed.thread;
@@ -1094,7 +1129,7 @@ impl Service {
                     .unwrap_or_else(|| PathBuf::from("/"));
                 (working_dir, proof_path)
             };
-            tmux.start(&SessionStartSpec {
+            runners.get(params.runner).start(&SessionStartSpec {
                 board_name: spec_board,
                 thread_number,
                 attempt_id,
@@ -1103,6 +1138,8 @@ impl Service {
                 proof_path,
                 socket_path: Some(socket_path),
                 command: params.command,
+                runner_options: params.runner_options,
+                thread_title: params.title,
             })
         })
         .await?;
@@ -1144,8 +1181,8 @@ impl Service {
         }
     }
 
-    /// If the lease ended while tmux was starting, its runner stop may have run before the
-    /// session existed. Stop the new session so it cannot outlive the lease.
+    /// If the lease ended while the runner was starting, its runner stop may have run before
+    /// the session existed. Stop the new session so it cannot outlive the lease.
     async fn stop_if_lease_ended(&self, handle: SessionHandle) {
         let attempt_id = handle.attempt_id.clone();
         let active = self
@@ -1159,9 +1196,9 @@ impl Service {
         match active {
             Ok(true) => {}
             Ok(false) => {
-                let tmux = self.tmux.clone();
+                let runners = self.runners.clone();
                 let session = handle.session_id.clone();
-                match blocking(move || tmux.request_stop(&handle)).await {
+                match blocking(move || runners.get(handle.kind).request_stop(&handle)).await {
                     Ok(Ok(())) => {
                         tracing::info!(%session, "stopped a session whose lease ended during start");
                     }
@@ -1280,10 +1317,10 @@ impl Service {
             }
         };
         let outcome = match handle {
-            Some(handle) if handle.kind == RunnerKind::Tmux => {
-                let tmux = self.tmux.clone();
+            Some(handle) if handle.kind != RunnerKind::None => {
+                let runners = self.runners.clone();
                 let session = handle.session_id.clone();
-                blocking(move || tmux.request_stop(&handle))
+                blocking(move || runners.get(handle.kind).request_stop(&handle))
                     .await?
                     .map(|()| json!({ "stopped": true, "session_id": session }))
             }
@@ -1361,24 +1398,8 @@ impl Service {
                     .and_then(|lease| lease.session.clone())
             })
             .collect();
-        let tmux = self.tmux.clone();
-        let observed = blocking(move || {
-            handles
-                .iter()
-                .map(|handle| {
-                    let Some(handle) = handle.as_ref() else {
-                        return (None, None);
-                    };
-                    let state = observe(&tmux, handle);
-                    let preview =
-                        matches!(state, SessionState::Alive | SessionState::Exited { .. })
-                            .then(|| tmux.preview(handle, SESSION_PREVIEW_LINES).ok())
-                            .flatten();
-                    (Some(state), preview)
-                })
-                .collect::<Vec<_>>()
-        })
-        .await?;
+        let runners = self.runners.clone();
+        let observed = blocking(move || observe_all(&runners, &handles)).await?;
         let active = snapshot
             .active
             .into_iter()
@@ -1426,17 +1447,50 @@ impl Service {
                     format!("thread {thread} has no active runner session"),
                 )
             })?;
-        if handle.kind != RunnerKind::Tmux {
+        if handle.kind == RunnerKind::None {
             return Err(ApiError::new(
                 ErrorCode::NotFound,
                 format!("thread {thread} has no attachable runner session"),
             ));
         }
-        let tmux = self.tmux.clone();
-        let attach = blocking(move || tmux.attach_command(&handle))
+        let runners = self.runners.clone();
+        let attach = blocking(move || runners.get(handle.kind).attach_command(&handle))
             .await?
             .map_err(|error| workbench_error(&error))?;
         Ok(Response::Attach { thread, attach })
+    }
+
+    /// Queue a message on the runner session of a thread's active lease. Only runners that
+    /// can steer their agent (T3 Code) accept it; the others answer `invalid_input`.
+    async fn send_session_message(
+        &self,
+        board: String,
+        thread: ThreadNumber,
+        message: String,
+    ) -> Result<Response, ApiError> {
+        if message.trim().is_empty() {
+            return Err(invalid("the message must not be empty"));
+        }
+        let detail = self
+            .store
+            .run(move |store| store.get_thread(&board, thread))
+            .await?;
+        let handle = detail
+            .thread
+            .active_lease
+            .and_then(|lease| lease.session)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("thread {thread} has no active runner session"),
+                )
+            })?;
+        let session_id = handle.session_id.clone();
+        let runners = self.runners.clone();
+        blocking(move || runners.get(handle.kind).send_message(&handle, &message))
+            .await?
+            .map_err(|error| workbench_error(&error))?;
+        Ok(Response::SessionMessageSent { thread, session_id })
     }
 
     /// Return the first matching event after the cursor, waiting on cursor notifications
@@ -1537,13 +1591,17 @@ impl Service {
                 Err(error) => Err(format!("cannot run git: {error}")),
             },
         ));
-        let tmux = self.tmux.clone();
+        let tmux = self.runners.tmux.clone();
         let tmux_check = match blocking(move || tmux.check_available()).await {
-            Ok(Ok(version)) => Ok(format!("{version} (socket -L {})", self.tmux.socket_name())),
+            Ok(Ok(version)) => Ok(format!(
+                "{version} (socket -L {})",
+                self.runners.tmux.socket_name()
+            )),
             Ok(Err(error)) => Err(error.to_string()),
             Err(error) => Err(error.message),
         };
         checks.push(check("tmux", tmux_check));
+        checks.push(self.t3_check().await);
         checks.push(self.lua_worker_check().await);
         checks.push(self.latchrun_check().await);
         checks
@@ -1554,6 +1612,72 @@ impl Service {
     pub fn cursor_feed(&self) -> watch::Receiver<EventSeq> {
         self.cursor.clone()
     }
+}
+
+impl Service {
+    /// `t3` is optional: only `--runner t3` needs it, so a missing executable passes.
+    async fn t3_check(&self) -> DoctorCheck {
+        let t3 = self.runners.t3.clone();
+        let program = t3.program().display().to_string();
+        let base_dir = t3
+            .base_dir()
+            .map(|dir| format!(", base dir {}", dir.display()))
+            .unwrap_or_default();
+        match blocking(move || t3.check_available()).await {
+            Ok(Ok(version)) => check("t3", Ok(format!("{version} ({program}{base_dir})"))),
+            Ok(Err(WorkbenchError::Spawn { source, .. }))
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                check(
+                    "t3",
+                    Ok(format!(
+                        "{program} not found (optional: only `claim --runner t3` needs T3 Code)"
+                    )),
+                )
+            }
+            Ok(Err(error)) => check("t3", Err(error.to_string())),
+            Err(error) => check("t3", Err(error.message)),
+        }
+    }
+}
+
+/// Observe every bound session (and read its preview) concurrently: each runner call is an
+/// external process, and a T3 Code call can take most of a second.
+fn observe_all(
+    runners: &Runners,
+    handles: &[Option<SessionHandle>],
+) -> Vec<(Option<SessionState>, Option<String>)> {
+    std::thread::scope(|scope| {
+        #[expect(
+            clippy::needless_collect,
+            reason = "every observer must start before the first join, or they run one by one"
+        )]
+        let pending: Vec<_> = handles
+            .iter()
+            .map(|handle| {
+                handle.as_ref().map(|handle| {
+                    scope.spawn(move || {
+                        runners
+                            .get(handle.kind)
+                            .observe_with_preview(handle, SESSION_PREVIEW_LINES)
+                    })
+                })
+            })
+            .collect();
+        pending
+            .into_iter()
+            .map(|task| match task.map(std::thread::ScopedJoinHandle::join) {
+                None => (None, None),
+                Some(Ok((state, preview))) => (Some(state), preview),
+                Some(Err(_)) => (
+                    Some(SessionState::Unknown {
+                        reason: "observing the session failed".to_owned(),
+                    }),
+                    None,
+                ),
+            })
+            .collect()
+    })
 }
 
 /// The tmux session a runner start for this attempt creates, derived from its identity.
@@ -1567,6 +1691,7 @@ fn deterministic_session(
         session_id: tmux_session_name(board, thread, &attempt_id)?,
         attempt_id,
         pane_id: None,
+        link: None,
     })
 }
 
@@ -1575,13 +1700,6 @@ fn own_effect(claimed: &Claimed, kind: EffectKind) -> Option<&EffectIntent> {
         .effects
         .iter()
         .find(|effect| effect.kind == kind && effect.attempt_id == claimed.attempt.attempt_id)
-}
-
-fn observe(tmux: &TmuxBackend, handle: &SessionHandle) -> SessionState {
-    match handle.kind {
-        RunnerKind::Tmux => tmux.observe(handle),
-        RunnerKind::None => SessionState::Missing,
-    }
 }
 
 fn check(name: &str, result: Result<String, String>) -> DoctorCheck {

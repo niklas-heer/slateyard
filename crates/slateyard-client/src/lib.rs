@@ -16,6 +16,6 @@ pub use paths::{
 pub use types::{
     AddHookParams, AddLatchrunAliasParams, AttachInfo, BoardInit, CardPosted, ClaimParams, Claimed,
     ExecLatchrunParams, HookList, InitBoardParams, LatchrunExec, Pong, PostCardParams, Released,
-    Renewed, RunScriptParams, ScriptDetail, ScriptRun, StatusSnapshot, ThreadDetail, ThreadFilter,
-    ThreadList, WaitParams,
+    Renewed, RunScriptParams, ScriptDetail, ScriptRun, SessionMessageSent, StatusSnapshot,
+    ThreadDetail, ThreadFilter, ThreadList, WaitParams,
 };

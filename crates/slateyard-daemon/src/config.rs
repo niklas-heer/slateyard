@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use slateyard_client::paths::{default_data_dir, default_socket_path};
-use slateyard_workbench::DEFAULT_TMUX_SOCKET;
+use slateyard_workbench::{DEFAULT_T3_PROGRAM, DEFAULT_TMUX_SOCKET};
 
 use crate::error::DaemonError;
 
@@ -49,6 +49,12 @@ pub struct DaemonArgs {
     /// Configuration file for the dedicated tmux server (`tmux -f <path>`)
     #[arg(long, value_name = "PATH")]
     pub tmux_config: Option<PathBuf>,
+    /// T3 Code command-line interface used by `--runner t3` [default: `t3` on `PATH`]
+    #[arg(long, value_name = "PATH")]
+    pub t3_bin: Option<PathBuf>,
+    /// T3 Code data directory passed to `t3 --base-dir` [default: T3 Code's own]
+    #[arg(long, value_name = "PATH")]
+    pub t3_base_dir: Option<PathBuf>,
     /// Milliseconds between lease expiry sweeps
     #[arg(
         long,
@@ -82,6 +88,10 @@ pub struct DaemonConfig {
     pub tmux_socket: String,
     /// Optional tmux configuration file.
     pub tmux_config: Option<PathBuf>,
+    /// `t3` executable (a bare name is looked up on `PATH`).
+    pub t3_program: PathBuf,
+    /// Optional T3 Code data directory.
+    pub t3_base_dir: Option<PathBuf>,
     /// Interval between lease expiry sweeps.
     pub sweep_interval: Duration,
     /// Actor used for requests that do not name one.
@@ -116,6 +126,13 @@ impl DaemonArgs {
                 .unwrap_or_else(|| default_data_dir().join(WORKTREES_DIR)),
         )?;
         let tmux_config = self.tmux_config.as_deref().map(absolute).transpose()?;
+        // A bare program name stays a `PATH` lookup; anything with a directory is resolved.
+        let t3_program = match self.t3_bin {
+            Some(path) if path.components().count() > 1 => absolute(&path)?,
+            Some(path) => path,
+            None => PathBuf::from(DEFAULT_T3_PROGRAM),
+        };
+        let t3_base_dir = self.t3_base_dir.as_deref().map(absolute).transpose()?;
         let lua_worker = match self.lua_worker {
             Some(path) => absolute(&path)?,
             None => default_lua_worker(),
@@ -127,6 +144,8 @@ impl DaemonArgs {
             worktrees_root,
             tmux_socket: self.tmux_socket,
             tmux_config,
+            t3_program,
+            t3_base_dir,
             sweep_interval: Duration::from_millis(self.sweep_interval_ms),
             default_actor: default_actor(std::env::var_os("USER")),
             lua_worker,
@@ -216,6 +235,10 @@ mod tests {
             "50",
             "--lua-worker",
             "/opt/sy/worker",
+            "--t3-bin",
+            "/opt/t3/bin/t3",
+            "--t3-base-dir",
+            "/data/t3",
         ])
         .expect("parse");
         let config = args.resolve().expect("resolve");
@@ -227,6 +250,8 @@ mod tests {
         assert_eq!(config.tmux_config, Some(PathBuf::from("/dev/null")));
         assert_eq!(config.sweep_interval, Duration::from_millis(50));
         assert_eq!(config.lua_worker, PathBuf::from("/opt/sy/worker"));
+        assert_eq!(config.t3_program, PathBuf::from("/opt/t3/bin/t3"));
+        assert_eq!(config.t3_base_dir, Some(PathBuf::from("/data/t3")));
     }
 
     #[test]
@@ -243,6 +268,8 @@ mod tests {
         assert_eq!(config.db_path, data_dir.join(DATABASE_FILE));
         assert_eq!(config.worktrees_root, data_dir.join(WORKTREES_DIR));
         assert_eq!(config.tmux_socket, DEFAULT_TMUX_SOCKET);
+        assert_eq!(config.t3_program, PathBuf::from(DEFAULT_T3_PROGRAM));
+        assert_eq!(config.t3_base_dir, None);
         assert_eq!(
             config.sweep_interval,
             Duration::from_millis(DEFAULT_SWEEP_INTERVAL_MS)

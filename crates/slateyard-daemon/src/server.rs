@@ -14,7 +14,7 @@ use slateyard_api::{ApiError, PROTOCOL_VERSION, Request, RequestEnvelope, Respon
 use slateyard_core::{BoardStore, SystemClock};
 use slateyard_latchrun::{LatchrunClient, UnixLatchrunClient};
 use slateyard_model::{Clock, SystemIdSource};
-use slateyard_workbench::{TmuxBackend, WorktreeManager};
+use slateyard_workbench::{T3Backend, TmuxBackend, WorktreeManager};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
@@ -91,12 +91,17 @@ impl Daemon {
         if let Some(path) = &config.tmux_config {
             tmux = tmux.config_file(path);
         }
+        let mut t3 = T3Backend::new().with_program(&config.t3_program);
+        if let Some(base_dir) = &config.t3_base_dir {
+            t3 = t3.with_base_dir(base_dir);
+        }
         let service = Arc::new(Service::new(ServiceParts {
             store: actor.handle,
             cursor: actor.cursor,
             shutdown: shutdown_rx,
             worktrees: WorktreeManager::new(&config.worktrees_root),
             tmux,
+            t3,
             proofs_dir: config.proofs_dir.clone(),
             socket_path: config.socket_path.clone(),
             default_actor: config.default_actor.clone(),

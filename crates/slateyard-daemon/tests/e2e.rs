@@ -810,6 +810,7 @@ fn failed_worktree_retry_never_starts_tmux_in_the_original_checkout() {
         session_id: tmux_session_name("broken", thread_number(1), &attempt.attempt_id)
             .expect("session name"),
         pane_id: None,
+        link: None,
     };
     assert_eq!(harness.tmux().observe(&session), SessionState::Missing);
     thread::sleep(Duration::from_millis(300));
@@ -861,6 +862,8 @@ fn orphaned_runner(
             proof_path: harness.root().join("unused-proof.json"),
             socket_path: None,
             command: vec!["sleep".to_owned(), "30".to_owned()],
+            runner_options: slateyard_model::RunnerOptions::default(),
+            thread_title: None,
         })
         .expect("start tmux")
         .expect("session handle");

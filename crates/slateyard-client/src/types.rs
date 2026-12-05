@@ -3,8 +3,9 @@
 use slateyard_api::{ActiveThreadStatus, AttentionItem};
 use slateyard_model::{
     AttachSpec, AttemptId, Board, Card, Channel, EventSeq, Hook, HookRun, InstanceId,
-    LatchrunExecResult, LatchrunSessionInfo, LeaseAttempt, LeaseProof, RunnerKind, ScriptPackage,
-    ScriptPlan, ScriptRevision, SessionHandle, Thread, ThreadNumber, ThreadState, WorktreeBinding,
+    LatchrunExecResult, LatchrunSessionInfo, LeaseAttempt, LeaseProof, RunnerKind, RunnerOptions,
+    ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle, Thread, ThreadNumber, ThreadState,
+    WorktreeBinding,
 };
 
 /// Daemon liveness information.
@@ -116,8 +117,10 @@ pub struct ClaimParams {
     pub worktree: bool,
     /// Runner backend.
     pub runner: RunnerKind,
-    /// Command argv launched inside the runner session.
+    /// Command argv launched inside the runner session (for `t3`, the opening request).
     pub command: Vec<String>,
+    /// T3 Code provider, model, and model options (`t3` runner only).
+    pub runner_options: RunnerOptions,
     /// Explicit base commit for the worktree.
     pub base_commit: Option<String>,
     /// Prior attempt to carry commits forward from.
@@ -185,6 +188,15 @@ pub struct AttachInfo {
     pub thread: ThreadNumber,
     /// Command to run to attach.
     pub attach: AttachSpec,
+}
+
+/// Result of sending a message to a thread's runner session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMessageSent {
+    /// Thread number.
+    pub thread: ThreadNumber,
+    /// Runner session that received the message.
+    pub session_id: String,
 }
 
 /// Parameters for `wait_event`.

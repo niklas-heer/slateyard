@@ -1,10 +1,11 @@
 //! Sessions view: active worktrees and runner sessions with an Attach action, a read-only
-//! terminal preview, and the local Latchrun sessions.
+//! terminal (or T3 Code message) preview, T3 Code thread links, and the local Latchrun
+//! sessions.
 
 use std::time::Instant;
 
 use dioxus::prelude::*;
-use slateyard_model::{LatchrunSessionInfo, ThreadNumber};
+use slateyard_model::{LatchrunSessionInfo, RunnerKind, ThreadNumber};
 
 use super::widgets::LeaseBar;
 use super::{app_client, refresh_now};
@@ -78,9 +79,15 @@ fn LatchrunSessions(sessions: Vec<LatchrunSessionInfo>) -> Element {
 fn SessionItem(state: Signal<UiState>, row: SessionRow) -> Element {
     let (session_text, session_class) = format::session_state_badge(row.session_state.as_ref());
     let runner = row.runner.as_str();
+    let is_t3 = row.runner == RunnerKind::T3;
     let board = row.board.clone();
     let number = row.number;
     let open_board = row.board.clone();
+    let preview_title = if is_t3 {
+        "Latest T3 Code messages (read-only)"
+    } else {
+        "Last lines of the runner terminal (read-only)"
+    };
     rsx! {
         div { class: "session",
             div {
@@ -108,8 +115,16 @@ fn SessionItem(state: Signal<UiState>, row: SessionRow) -> Element {
                 } else {
                     div { class: "path", "no worktree" }
                 }
+                if is_t3 {
+                    if let Some(id) = &row.session_id {
+                        div { class: "path", title: "T3 Code thread id", "T3 thread {id}" }
+                    }
+                }
+                if let Some(link) = row.link.clone() {
+                    SessionLink { state, link }
+                }
                 if let Some(preview) = &row.preview {
-                    pre { class: "terminal-tail", title: "Last lines of the runner terminal (read-only)", "{preview}" }
+                    pre { class: "terminal-tail", title: "{preview_title}", "{preview}" }
                 }
             }
             div {
@@ -125,6 +140,42 @@ fn SessionItem(state: Signal<UiState>, row: SessionRow) -> Element {
                     onclick: move |_| load_attach(state, board.clone(), number),
                     "Attach"
                 }
+            }
+        }
+    }
+}
+
+/// A session's web link (a T3 Code thread) with open and copy actions.
+#[component]
+fn SessionLink(state: Signal<UiState>, link: String) -> Element {
+    let open_target = link.clone();
+    let copy_target = link.clone();
+    let clickable = attach::is_web_link(&link);
+    rsx! {
+        div { class: "actions",
+            if clickable {
+                a {
+                    class: "link",
+                    href: "{link}",
+                    title: "Open the T3 Code thread",
+                    onclick: move |event| {
+                        event.prevent_default();
+                        let message = attach::open_link(&open_target).unwrap_or_else(|error| error);
+                        state.write().notice = Some(message);
+                    },
+                    "{link}"
+                }
+            } else {
+                code { class: "path", "{link}" }
+            }
+            button {
+                class: "btn",
+                title: "Copy the session link",
+                onclick: move |_| {
+                    let message = attach::copy_to_clipboard(&copy_target).unwrap_or_else(|error| error);
+                    state.write().notice = Some(message);
+                },
+                "Copy link"
             }
         }
     }

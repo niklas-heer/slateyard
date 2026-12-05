@@ -87,6 +87,41 @@ pub fn launch_in_terminal(spec: &AttachSpec) -> Result<String, String> {
     Ok(format!("Opened in {}.", program.to_string_lossy()))
 }
 
+/// Programs that open a URL in the user's browser, tried in order.
+const URL_OPENERS: &[&str] = &["xdg-open", "open"];
+
+/// Whether `url` is a web link the UI may hand to the system opener.
+#[must_use]
+pub fn is_web_link(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Open a web link (such as a T3 Code thread) in the user's browser, detached from the UI.
+///
+/// # Errors
+/// Returns a message for anything but an `http(s)` URL, or when no opener could start.
+pub fn open_link(url: &str) -> Result<String, String> {
+    if !is_web_link(url) {
+        return Err("Only http(s) links can be opened.".to_owned());
+    }
+    for program in URL_OPENERS {
+        let Ok(mut child) = Command::new(program)
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        // Reap the opener when it exits so it never lingers as a zombie.
+        std::thread::spawn(move || drop(child.wait()));
+        return Ok(format!("Opened with {program}."));
+    }
+    Err("No link opener found (xdg-open or open). Copy the link instead.".to_owned())
+}
+
 /// Clipboard programs tried in order, as `(program, args)`.
 const CLIPBOARD_TOOLS: &[(&str, &[&str])] = &[
     ("wl-copy", &[]),
@@ -128,6 +163,16 @@ pub fn copy_to_clipboard(text: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_web_links_are_opened() {
+        assert!(is_web_link("https://app.t3.codes/threads/env/thread-1"));
+        assert!(is_web_link("http://localhost:3773/threads/x"));
+        assert!(!is_web_link("file:///etc/passwd"));
+        assert!(!is_web_link("--help"));
+        assert!(!is_web_link("https://a b"));
+        assert!(open_link("javascript:alert(1)").is_err());
+    }
 
     fn tmux_spec() -> AttachSpec {
         AttachSpec {

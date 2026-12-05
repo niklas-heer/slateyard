@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use slateyard_model::{
     AttemptId, Board, BoardEvent, Card, Channel, EffectId, EffectIntent, Epoch, EventSeq, Hook,
     HookId, HookRun, InstanceId, LatchrunAliasRecord, LeaseAttempt, LeaseProof, LockedDependency,
-    ProposedMutation, RequestId, RunnerKind, SchemaId, ScriptKind, ScriptPackage, ScriptPlan,
-    ScriptRevision, Thread, ThreadNumber, ThreadState,
+    ProposedMutation, RequestId, RunnerKind, RunnerOptions, SchemaId, ScriptKind, ScriptPackage,
+    ScriptPlan, ScriptRevision, Thread, ThreadNumber, ThreadState,
 };
 
 use crate::error::{CoreError, CoreResult};
@@ -230,6 +230,10 @@ pub struct ClaimThread {
     pub runner: RunnerKind,
     /// Command to launch in the runner.
     pub command: Vec<String>,
+    /// Runner-specific launch options (T3 Code provider, model, and model options). Left out
+    /// of the fingerprint when empty, so receipts written before the field existed still match.
+    #[serde(default, skip_serializing_if = "RunnerOptions::is_empty")]
+    pub runner_options: RunnerOptions,
     /// Explicit base commit for the worktree, as the caller requested it.
     pub base_commit: Option<String>,
     /// Commit the daemon resolved for the worktree (the requested commit, a prior attempt's

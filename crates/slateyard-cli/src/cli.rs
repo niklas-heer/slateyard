@@ -82,6 +82,16 @@ pub enum Command {
         #[arg(value_parser = parse_thread)]
         thread: ThreadNumber,
     },
+    /// Send a message to the T3 Code agent working on a thread (`claim --runner t3`)
+    Send {
+        /// Thread number
+        #[arg(value_parser = parse_thread)]
+        thread: ThreadNumber,
+        /// Message words, joined with spaces (put words starting with `-` after `--`); a
+        /// single `-` reads the message from stdin
+        #[arg(required = true, value_name = "MESSAGE")]
+        message: Vec<String>,
+    },
     /// Check the daemon and its dependencies
     Doctor,
     /// Print instructions to add to a repository's AGENTS.md
@@ -211,7 +221,17 @@ pub struct ClaimArgs {
     /// Resume your own expired attempt
     #[arg(long, conflicts_with = "next")]
     pub resume: bool,
-    /// Command to launch in the runner session (requires --runner tmux)
+    /// With --runner t3: T3 Code provider instance, for example claudeAgent or codex
+    #[arg(long, value_name = "PROVIDER")]
+    pub t3_provider: Option<String>,
+    /// With --runner t3: model slug, for example claude-opus-5-5
+    #[arg(long, value_name = "MODEL")]
+    pub t3_model: Option<String>,
+    /// With --runner t3: model option as ID=VALUE, for example effort=high (repeatable;
+    /// needs --t3-provider and --t3-model)
+    #[arg(long, value_name = "ID=VALUE")]
+    pub t3_option: Vec<String>,
+    /// With --runner tmux: the command to launch. With --runner t3: the request for the agent
     #[arg(last = true, value_name = "COMMAND")]
     pub command: Vec<String>,
 }
@@ -462,6 +482,8 @@ pub enum RunnerArg {
     None,
     /// Launch in Slateyard's tmux server
     Tmux,
+    /// Start a T3 Code thread in the worktree
+    T3,
 }
 
 impl From<RunnerArg> for RunnerKind {
@@ -469,6 +491,7 @@ impl From<RunnerArg> for RunnerKind {
         match value {
             RunnerArg::None => Self::None,
             RunnerArg::Tmux => Self::Tmux,
+            RunnerArg::T3 => Self::T3,
         }
     }
 }
