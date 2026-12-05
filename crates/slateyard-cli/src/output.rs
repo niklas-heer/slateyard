@@ -147,7 +147,8 @@ pub fn response_text(response: &Response) -> String {
         ),
         Response::Schemas { schemas } => schemas_text(schemas),
         // Only the number, so `id=$(slateyard thread new ...)` works.
-        Response::Thread { thread } => thread.number.to_string(),
+        // An existing thread returned for `--key` prints the same way, so scripts need no branch.
+        Response::Thread { thread, .. } => thread.number.to_string(),
         Response::Threads { threads, cursor } => {
             format!("{}\ncursor: {cursor}", threads_text(threads))
         }
@@ -602,6 +603,9 @@ fn detail_text(thread: &Thread, cards: &[Card], attempts: &[LeaseAttempt]) -> St
             }
         ),
     ];
+    if let Some(key) = &thread.external_key {
+        lines.push(format!("key: {}", clean(key)));
+    }
     match &thread.active_lease {
         Some(lease) => {
             lines.push(format!(

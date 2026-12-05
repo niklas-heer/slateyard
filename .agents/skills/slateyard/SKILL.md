@@ -59,6 +59,19 @@ slateyard thread new "Fix login redirect loop" --label bug
 channel that already exists (`slateyard channel list`, `slateyard channel add
 backend`). `slateyard init` sets up a board if the repository has none.
 
+For recurring work, give the thread a key that names the cycle:
+
+```sh
+slateyard thread new "Weekly maintenance" --key maintenance/2026-w49
+slateyard thread list --key maintenance/2026-w49
+```
+
+`--key <external_key>` makes `thread new` safe to repeat. While an open thread on
+the board has that key, it prints that thread's number instead of opening a
+duplicate, and `--json` reports `"created": false`. Once that thread is done or
+cancelled, the same key opens a new thread. `thread list --key <external_key>`
+shows every thread with the key, in any state.
+
 ## Claim a thread
 
 ```sh

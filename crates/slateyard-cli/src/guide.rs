@@ -25,8 +25,8 @@ Identify yourself once, with a name nobody else uses: `export SLATEYARD_AGENT=<y
 - Custom card types need `--data`. `slateyard schema list` shows the accepted types.
 
 ### Keep your lease alive
-- A lease lasts 20 minutes unless you pass `--ttl` (2m to 4h).
-- `status`, `result`, and `handoff` posts renew it. `note` and `question` posts do not.
+- A lease lasts 20 minutes (`--ttl` 2m to 4h). Posting any card with your live proof renews
+  it, including a worktree proof. A post without a proof, or with `--no-proof`, never does.
 - Run `slateyard renew --ttl 1h` before any command that may outlast the remaining time.
 - On `lease_expired` or `lease_stale`, stop changing the task. Claim it again with
   `slateyard claim 42 --resume`. If someone else holds it, leave it alone.

@@ -83,12 +83,14 @@ impl SnapshotReader for SnapshotAdapter<'_> {
                 channel,
                 state,
                 label,
+                external_key,
             } => self
                 .0
                 .threads(&ThreadFilter {
                     channel,
                     state,
                     label,
+                    external_key,
                 })
                 .map(SnapshotReply::Threads),
             SnapshotQuery::Cards {

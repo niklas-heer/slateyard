@@ -310,6 +310,7 @@ pub struct ThreadRow {
     pub channel_name: String,
     pub number: ThreadNumber,
     pub title: String,
+    pub external_key: Option<String>,
     pub state: ThreadState,
     pub last_epoch: Epoch,
     pub current_attempt_id: Option<AttemptId>,
@@ -324,6 +325,7 @@ type ThreadRaw = (
     String,
     i64,
     String,
+    Option<String>,
     String,
     i64,
     Option<String>,
@@ -332,7 +334,10 @@ type ThreadRaw = (
 );
 
 pub const THREAD_COLUMNS: &str = "t.id, t.board_id, t.channel_id, c.name, t.number, t.title, \
-     t.state, t.last_epoch, t.current_attempt_id, t.created_at_ms, t.updated_at_ms";
+     t.external_key, t.state, t.last_epoch, t.current_attempt_id, t.created_at_ms, t.updated_at_ms";
+
+/// Number of columns in [`THREAD_COLUMNS`]; extra selected columns start at this index.
+pub const THREAD_COLUMN_COUNT: usize = 12;
 
 pub const THREAD_FROM: &str = "threads t JOIN channels c ON c.id = t.channel_id";
 
@@ -349,6 +354,7 @@ pub fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadRaw> {
         row.get(8)?,
         row.get(9)?,
         row.get(10)?,
+        row.get(11)?,
     ))
 }
 
@@ -360,6 +366,7 @@ pub fn thread_from_raw(raw: ThreadRaw) -> CoreResult<ThreadRow> {
         channel_name,
         number,
         title,
+        external_key,
         state,
         last_epoch,
         current,
@@ -373,6 +380,7 @@ pub fn thread_from_raw(raw: ThreadRaw) -> CoreResult<ThreadRow> {
         channel_name,
         number: thread_number(number)?,
         title,
+        external_key,
         state: parse_thread_state(&state)?,
         last_epoch: Epoch::new(to_u64(last_epoch, "epoch")?),
         current_attempt_id: current.map(AttemptId::new).transpose()?,
@@ -433,6 +441,7 @@ pub fn build_thread(conn: &Connection, row: &ThreadRow, now: &ClockReading) -> C
         channel_name: row.channel_name.clone(),
         number: row.number,
         title: row.title.clone(),
+        external_key: row.external_key.clone(),
         state: row.state,
         last_epoch: row.last_epoch,
         active_lease,

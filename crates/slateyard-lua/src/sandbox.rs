@@ -41,6 +41,9 @@ pub enum SnapshotQuery {
         state: Option<ThreadState>,
         /// Attached label.
         label: Option<String>,
+        /// External key (matches threads in any state).
+        #[serde(default)]
+        external_key: Option<String>,
     },
     /// Cards on one thread.
     Cards {
@@ -361,14 +364,20 @@ fn threads_query(filter: Option<Table>) -> mlua::Result<SnapshotQuery> {
             channel: None,
             state: None,
             label: None,
+            external_key: None,
         });
     };
-    check_keys(&filter, "slateyard.threads", &["channel", "state", "label"])?;
+    check_keys(
+        &filter,
+        "slateyard.threads",
+        &["channel", "state", "label", "external_key"],
+    )?;
     let state: Option<String> = filter.raw_get("state")?;
     Ok(SnapshotQuery::Threads {
         channel: filter.raw_get("channel")?,
         state: state.as_deref().map(parse_state).transpose()?,
         label: filter.raw_get("label")?,
+        external_key: filter.raw_get("external_key")?,
     })
 }
 

@@ -24,6 +24,31 @@ pub const BUILTIN_CARD_TYPES: &[&str] = &[
     "policy_denied",
 ];
 
+/// Maximum length of a thread external key in bytes.
+pub const MAX_EXTERNAL_KEY_BYTES: usize = 256;
+
+/// Check a caller-chosen thread external key (for example, `maintenance/2026-w49`).
+///
+/// A valid key is non-empty, has no leading or trailing whitespace, is at most
+/// [`MAX_EXTERNAL_KEY_BYTES`] bytes long, and contains no control characters.
+///
+/// # Errors
+/// Returns [`ModelError::InvalidExternalKey`] describing the first rule the key breaks.
+pub fn validate_external_key(key: &str) -> Result<(), ModelError> {
+    let reason = if key.is_empty() {
+        "must not be empty"
+    } else if key.trim() != key {
+        "must not start or end with whitespace"
+    } else if key.len() > MAX_EXTERNAL_KEY_BYTES {
+        "must be at most 256 bytes"
+    } else if key.chars().any(char::is_control) {
+        "must not contain control characters"
+    } else {
+        return Ok(());
+    };
+    Err(ModelError::InvalidExternalKey(reason))
+}
+
 /// Progress card types that implicitly renew the active lease when posted with a live proof.
 pub const PROGRESS_CARD_TYPES: &[&str] = &["status", "result", "handoff"];
 
@@ -198,6 +223,9 @@ pub enum ModelError {
     /// Epoch counter reached `u64::MAX`.
     #[error("lease epoch overflow")]
     EpochOverflow,
+    /// A thread external key broke a validation rule.
+    #[error("thread external key {0}")]
+    InvalidExternalKey(&'static str),
 }
 
 /// Stable machine-readable error codes shared across core, daemon, client, and CLI.
@@ -545,6 +573,10 @@ pub struct Thread {
     pub number: ThreadNumber,
     /// Short task title.
     pub title: String,
+    /// Caller-chosen key, unique among the board's open threads, that makes creation
+    /// idempotent across runs (for example, one thread per weekly maintenance cycle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_key: Option<String>,
     /// Lifecycle state (`open`, `done`, or `cancelled`).
     pub state: ThreadState,
     /// Latest fencing epoch allocated for this thread.
@@ -1009,5 +1041,35 @@ impl IdSource for SystemIdSource {
         let a = ulid::Ulid::new();
         let b = ulid::Ulid::new();
         format!("{a}{b}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_keys_must_be_trimmed_short_printable_text() {
+        assert_eq!(validate_external_key("maintenance/2026-w49"), Ok(()));
+        assert_eq!(
+            validate_external_key(&"k".repeat(MAX_EXTERNAL_KEY_BYTES)),
+            Ok(())
+        );
+        for bad in [
+            String::new(),
+            " padded".to_owned(),
+            "padded\t".to_owned(),
+            "k".repeat(MAX_EXTERNAL_KEY_BYTES + 1),
+            "line\nbreak".to_owned(),
+            "bell\u{7}".to_owned(),
+        ] {
+            assert!(
+                matches!(
+                    validate_external_key(&bad),
+                    Err(ModelError::InvalidExternalKey(_))
+                ),
+                "{bad:?} should be rejected"
+            );
+        }
     }
 }

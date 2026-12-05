@@ -4,22 +4,22 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 use slateyard_model::{
     AttemptId, BoardId, Card, CardId, ClockReading, PROGRESS_CARD_TYPES, SchemaId, Thread,
-    ThreadId, ThreadNumber, ThreadState,
+    ThreadId, ThreadNumber, ThreadState, validate_external_key,
 };
 
 use super::BoardStore;
 use super::boards::{validate_label, validate_name};
 use super::leases::{renew_in_tx, verify_live_proof};
 use super::rows::{
-    NewEvent, THREAD_COLUMNS, THREAD_FROM, TxEnv, board_by_name, build_thread, current_cursor,
-    find_channel, insert_event, query_attempts, resolve_schema, thread_cards, thread_from_raw,
-    thread_from_row, thread_row, to_u64,
+    NewEvent, THREAD_COLUMNS, THREAD_FROM, ThreadRow, TxEnv, board_by_name, build_thread,
+    current_cursor, find_channel, insert_event, query_attempts, resolve_schema, thread_cards,
+    thread_from_raw, thread_from_row, thread_row, to_u64,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::schemas::validate_payload;
 use crate::types::{
-    CardPosted, CreateThread, LabelThread, PostCard, ThreadDetail, ThreadFilter, ThreadList,
-    WriteContext,
+    CardPosted, CreateThread, CreateThreadResult, LabelThread, PostCard, ThreadDetail,
+    ThreadFilter, ThreadList, WriteContext,
 };
 
 const MAX_TITLE_BYTES: usize = 512;
@@ -149,6 +149,7 @@ pub(super) fn query_threads(
            AND (?3 IS NULL OR t.state = ?3)
            AND (?4 IS NULL OR EXISTS (
                 SELECT 1 FROM thread_labels l WHERE l.thread_id = t.id AND l.label = ?4))
+           AND (?5 IS NULL OR t.external_key = ?5)
          ORDER BY t.number"
     ))?;
     let raws = stmt
@@ -158,6 +159,7 @@ pub(super) fn query_threads(
                 filter.channel,
                 filter.state.map(ThreadState::as_str),
                 filter.label,
+                filter.external_key,
             ],
             thread_from_row,
         )?
@@ -208,17 +210,42 @@ pub(super) fn label_in_tx(
     build_thread(tx, &row, &env.now)
 }
 
+/// The open thread on `board_id` that carries `key`, if any.
+fn open_thread_by_key(
+    tx: &Transaction<'_>,
+    board_id: &BoardId,
+    key: &str,
+) -> CoreResult<Option<ThreadRow>> {
+    tx.query_row(
+        &format!(
+            "SELECT {THREAD_COLUMNS} FROM {THREAD_FROM}
+             WHERE t.board_id = ?1 AND t.external_key = ?2 AND t.state = 'open'"
+        ),
+        params![board_id.as_str(), key],
+        thread_from_row,
+    )
+    .optional()?
+    .map(thread_from_raw)
+    .transpose()
+}
+
 impl BoardStore {
     /// Open a new thread in a channel with the next board-local number.
     ///
+    /// With an `external_key`, creation is create-or-get: if an open thread on the board
+    /// already carries that key, it is returned unchanged with `created = false` (no event,
+    /// no new labels). The lookup and the insert share one `BEGIN IMMEDIATE` transaction, so
+    /// concurrent callers with the same key end up with exactly one open thread. Once that
+    /// thread is done or cancelled, the key opens a new thread again.
+    ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] for an unknown board or channel and
-    /// [`CoreError::InvalidInput`] for an invalid title or label.
+    /// [`CoreError::InvalidInput`] for an invalid title, label, or external key.
     pub fn create_thread(
         &mut self,
         ctx: &WriteContext,
         input: &CreateThread,
-    ) -> CoreResult<Thread> {
+    ) -> CoreResult<CreateThreadResult> {
         let title = input.title.trim();
         if title.is_empty() || title.len() > MAX_TITLE_BYTES || title.chars().any(char::is_control)
         {
@@ -229,10 +256,21 @@ impl BoardStore {
         for label in &input.labels {
             validate_label(label)?;
         }
+        if let Some(key) = &input.external_key {
+            validate_external_key(key)?;
+        }
         self.write(ctx, "create_thread", input, |tx, env| {
             let board = board_by_name(tx, &input.board)?;
             let channel = find_channel(tx, &board.id, &input.channel)?
                 .ok_or_else(|| CoreError::not_found("channel", input.channel.as_str()))?;
+            if let Some(key) = &input.external_key
+                && let Some(existing) = open_thread_by_key(tx, &board.id, key)?
+            {
+                return Ok(CreateThreadResult {
+                    thread: build_thread(tx, &existing, &env.now)?,
+                    created: false,
+                });
+            }
             let next: i64 = tx.query_row(
                 "SELECT next_thread_number FROM boards WHERE id = ?1",
                 [board.id.as_str()],
@@ -248,15 +286,16 @@ impl BoardStore {
             let number = ThreadNumber::new(to_u64(next, "thread number")?)?;
             let thread_id = ThreadId::new(env.ids.next_ulid())?;
             tx.execute(
-                "INSERT INTO threads (id, board_id, channel_id, number, title, state, last_epoch,
-                                      created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', 0, ?6, ?6)",
+                "INSERT INTO threads (id, board_id, channel_id, number, title, external_key,
+                                      state, last_epoch, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', 0, ?7, ?7)",
                 params![
                     thread_id.as_str(),
                     board.id.as_str(),
                     channel.id.as_str(),
                     next,
                     title,
+                    input.external_key,
                     env.now.utc_ms,
                 ],
             )?;
@@ -264,6 +303,11 @@ impl BoardStore {
                 add_label(tx, env, &thread_id, board.id.as_str(), label)?;
             }
             let row = thread_row(tx, &board.id, number)?;
+            let mut payload =
+                json!({ "thread_id": thread_id, "title": title, "labels": input.labels });
+            if let (Some(key), Some(fields)) = (&input.external_key, payload.as_object_mut()) {
+                fields.insert("external_key".to_owned(), json!(key));
+            }
             insert_event(
                 tx,
                 &env.now,
@@ -272,14 +316,17 @@ impl BoardStore {
                     &row,
                     env.actor,
                     thread_id.as_str(),
-                    json!({ "thread_id": thread_id, "title": title, "labels": input.labels }),
+                    payload,
                 ),
             )?;
-            build_thread(tx, &row, &env.now)
+            Ok(CreateThreadResult {
+                thread: build_thread(tx, &row, &env.now)?,
+                created: true,
+            })
         })
     }
 
-    /// List threads with optional channel, state, and label filters.
+    /// List threads with optional channel, state, label, and external key filters.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] for an unknown board.

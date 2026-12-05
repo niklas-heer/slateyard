@@ -83,6 +83,7 @@ fn thread(value: u64) -> Thread {
         channel_name: "backend".to_owned(),
         number: number(value),
         title: "Renew leases".to_owned(),
+        external_key: Some("maintenance/2026-w49".to_owned()),
         state: ThreadState::Open,
         last_epoch: Epoch::new(1),
         active_lease: None,
@@ -723,7 +724,12 @@ fn output_cap_rejects_oversized_results() {
 #[test]
 fn host_api_validates_arguments_and_covers_every_mutation() {
     let source = r#"return function()
-	local threads = slateyard.threads({ channel = "backend", state = "open", label = "lease" })
+	local threads = slateyard.threads({
+		channel = "backend",
+		state = "open",
+		label = "lease",
+		external_key = "maintenance/2026-w49",
+	})
 	slateyard.unlabel(threads[1].number, "lease")
 	slateyard.renew(7, 600)
 	slateyard.renew(7)
@@ -731,12 +737,20 @@ fn host_api_validates_arguments_and_covers_every_mutation() {
 	local ok, err = pcall(slateyard.threads, { colour = "red" })
 	local bad_state = pcall(slateyard.threads, { state = "sleeping" })
 	local zero = pcall(slateyard.label, 0, "x")
-	return { count = #threads, ok = ok, err = err, bad_state = bad_state, zero = zero }
+	return {
+		count = #threads,
+		key = threads[1].external_key,
+		ok = ok,
+		err = err,
+		bad_state = bad_state,
+		zero = zero,
+	}
 end
 "#;
     let snapshot = FakeSnapshot::default();
     let plan = run_script(&context(source, BTreeMap::new()), &snapshot).unwrap();
     assert_eq!(plan.result["count"], json!(1));
+    assert_eq!(plan.result["key"], json!("maintenance/2026-w49"));
     assert_eq!(plan.result["ok"], json!(false));
     assert!(
         plan.result["err"]
@@ -776,6 +790,7 @@ end
             channel: Some("backend".to_owned()),
             state: Some(ThreadState::Open),
             label: Some("lease".to_owned()),
+            external_key: Some("maintenance/2026-w49".to_owned()),
         }
     );
 }

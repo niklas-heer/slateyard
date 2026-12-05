@@ -6,8 +6,8 @@ use slateyard_model::{BoardEvent, BoardId, EventSeq};
 
 use super::BoardStore;
 use super::rows::{
-    THREAD_COLUMNS, THREAD_FROM, board_by_name, build_thread, current_cursor, thread_from_raw,
-    thread_from_row, thread_number, to_i64, to_u64,
+    THREAD_COLUMN_COUNT, THREAD_COLUMNS, THREAD_FROM, board_by_name, build_thread, current_cursor,
+    thread_from_raw, thread_from_row, thread_number, to_i64, to_u64,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::types::{ActiveLease, AttentionItem, AttentionKind, EventQuery, StatusSnapshot};
@@ -50,7 +50,7 @@ impl BoardStore {
             ))?;
             let leased = stmt
                 .query_map([board_param], |row| {
-                    Ok((thread_from_row(row)?, row.get::<_, String>(11)?))
+                    Ok((thread_from_row(row)?, row.get(THREAD_COLUMN_COUNT)?))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             let mut active = Vec::new();

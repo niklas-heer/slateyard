@@ -68,7 +68,7 @@ fn cli_lifecycle_runs_git_worktree_and_tmux_session() {
     };
     assert_eq!(channel.name, "backend");
 
-    let Response::Thread { thread } = harness.cli(
+    let Response::Thread { thread, .. } = harness.cli(
         &cli,
         &repo,
         &["thread", "new", "Fix the parser", "--channel", "backend"],
@@ -207,6 +207,79 @@ fn cli_lifecycle_runs_git_worktree_and_tmux_session() {
     harness.daemon = None;
     assert!(status.success(), "daemon exited with {status}");
     assert!(!harness.socket.exists());
+}
+
+#[test]
+fn keyed_thread_new_returns_the_open_thread_until_it_is_done() {
+    let Some(cli) = cli_binary() else {
+        return;
+    };
+    let mut harness = Harness::new();
+    let repo = harness.init_repo();
+    harness.spawn_daemon();
+    let Response::Board { board, .. } = harness.cli(&cli, &repo, &["init"]) else {
+        panic!("init did not return a board");
+    };
+    let board = board.name;
+
+    let new = [
+        "thread",
+        "new",
+        "Weekly maintenance",
+        "--key",
+        "maintenance/2026-w49",
+    ];
+    let keyed = |harness: &Harness| match harness.cli(&cli, &repo, &new) {
+        Response::Thread {
+            thread,
+            created: Some(created),
+        } => (thread, created),
+        other => panic!("thread new returned {other:?}"),
+    };
+    let (first, created) = keyed(&harness);
+    assert!(created);
+    assert_eq!(first.external_key.as_deref(), Some("maintenance/2026-w49"));
+    let (again, created) = keyed(&harness);
+    assert!(
+        !created,
+        "an open thread with the key is returned, not duplicated"
+    );
+    assert_eq!(again.number, first.number);
+    let Response::Threads { threads, .. } = harness.cli(
+        &cli,
+        &repo,
+        &["thread", "list", "--key", "maintenance/2026-w49"],
+    ) else {
+        panic!("thread list did not return threads");
+    };
+    assert_eq!(threads.len(), 1);
+
+    let client = harness.client();
+    let claimed = client
+        .claim_thread(claim(
+            &board,
+            first.number.get(),
+            "codex-1",
+            RunnerKind::None,
+            false,
+        ))
+        .expect("claim");
+    client
+        .release_lease(&board, first.number, claimed.proof, true, false)
+        .expect("release");
+
+    let (next, created) = keyed(&harness);
+    assert!(created, "a done thread frees its key for the next cycle");
+    assert_ne!(next.number, first.number);
+    let Response::Threads { threads, .. } = harness.cli(
+        &cli,
+        &repo,
+        &["thread", "list", "--key", "maintenance/2026-w49"],
+    ) else {
+        panic!("thread list did not return threads");
+    };
+    let states: Vec<_> = threads.iter().map(|t| t.state).collect();
+    assert_eq!(states, [ThreadState::Done, ThreadState::Open]);
 }
 
 #[test]
@@ -905,6 +978,7 @@ fn runner_stop_without_a_session_handle_stops_the_deterministic_session() {
                     channel: "general".to_owned(),
                     title: title.to_owned(),
                     labels: Vec::new(),
+                    external_key: None,
                 },
             )
             .expect("thread");

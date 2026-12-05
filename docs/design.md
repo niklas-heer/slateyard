@@ -60,7 +60,7 @@ Slateyard is a single Cargo workspace pinned to stable Rust `1.97.1` and edition
 
 ### Schema Overview
 
-- **Board structure:** `boards`, `channels`, `threads` (lifecycle state `open`, `done`, or `cancelled`), `cards`, append-only `card_revisions`, `labels`, `thread_labels`, and `card_schemas` (immutable JSON Schema Draft 2020-12 revisions).
+- **Board structure:** `boards`, `channels`, `threads` (lifecycle state `open`, `done`, or `cancelled`, plus an optional `external_key` that a partial unique index keeps unique among a board's open threads, so `create_thread` with a key is create-or-get and a closed thread frees its key for the next cycle), `cards`, append-only `card_revisions`, `labels`, `thread_labels`, and `card_schemas` (immutable JSON Schema Draft 2020-12 revisions).
 - **Ownership and leases:** `lease_attempts` stored separately from `threads`. Each thread tracks `last_epoch` and `current_attempt_id`. Each attempt records `attempt_id` (ULID), `actor`, `epoch`, `clock_id`, `deadline_ns`, `disposition` (`active`, `released`, `completed`, `expired`, `invalidated`), `grant_revoked_at`, and bindings to its worktree and runner session.
 - **Durability and streaming:**
   - `events`: strictly increasing `seq`, `event_version`, `kind`, `actor`, `entity_id`, `causal_id`, and JSON payload.

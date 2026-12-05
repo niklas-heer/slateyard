@@ -631,6 +631,7 @@ fn thread(context: &Context, command: ThreadCommand) -> Result<Outcome, CliError
             title,
             channel,
             labels,
+            external_key,
         } => on_board(context, |board| {
             let channel = match channel {
                 Some(channel) => channel,
@@ -641,18 +642,21 @@ fn thread(context: &Context, command: ThreadCommand) -> Result<Outcome, CliError
                 channel,
                 title,
                 labels,
+                external_key,
             })
         }),
         ThreadCommand::List {
             channel,
             state,
             label,
+            external_key,
         } => on_board(context, |board| {
             Ok(Request::ListThreads {
                 board,
                 channel,
                 state: state.map(Into::into),
                 label,
+                external_key,
             })
         }),
         ThreadCommand::Label { thread, label } => set_label(context, thread, label, true),
@@ -676,7 +680,7 @@ fn set_label(
     })?;
     match &response {
         // `thread new` shares this response and prints only the number, so spell out the labels.
-        Response::Thread { thread } if !context.global.json => {
+        Response::Thread { thread, .. } if !context.global.json => {
             Ok(Outcome::success(output::labels_text(thread)))
         }
         _ => render(context, &response),

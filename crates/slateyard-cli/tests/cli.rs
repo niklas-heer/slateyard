@@ -263,6 +263,7 @@ fn thread(value: u64, title: &str) -> Thread {
         channel_name: "backend".to_owned(),
         number: number(value),
         title: title.to_owned(),
+        external_key: None,
         state: ThreadState::Open,
         last_epoch: Epoch::new(0),
         active_lease: None,
@@ -705,6 +706,7 @@ fn thread_new_prints_only_the_number_and_json_prints_the_response() {
     let reply = || {
         Ok(Response::Thread {
             thread: thread(42, "Fix login"),
+            created: Some(true),
         })
     };
     let sandbox = Sandbox::configured(vec![reply(), reply(), reply()]);
@@ -728,6 +730,7 @@ fn thread_new_prints_only_the_number_and_json_prints_the_response() {
             channel: "backend".to_owned(),
             title: "Fix login".to_owned(),
             labels: vec!["bug".to_owned()],
+            external_key: None,
         }
     );
     assert!(matches!(
@@ -738,6 +741,76 @@ fn thread_new_prints_only_the_number_and_json_prints_the_response() {
         requests[2].request,
         Request::LabelThread { add: true, .. }
     ));
+}
+
+#[test]
+fn thread_new_with_a_key_reports_an_existing_thread_and_list_and_show_use_the_key() {
+    let mut keyed = thread(7, "Weekly maintenance");
+    keyed.external_key = Some("maintenance/2026-w49".to_owned());
+    let sandbox = Sandbox::configured(vec![
+        Ok(Response::Thread {
+            thread: keyed.clone(),
+            created: Some(false),
+        }),
+        Ok(Response::Thread {
+            thread: keyed.clone(),
+            created: Some(false),
+        }),
+        Ok(Response::Threads {
+            threads: vec![keyed.clone()],
+            cursor: EventSeq::new(3),
+        }),
+        Ok(Response::ThreadDetail {
+            thread: keyed,
+            cards: Vec::new(),
+            attempts: Vec::new(),
+            cursor: EventSeq::new(3),
+        }),
+    ]);
+    let args = [
+        "thread",
+        "new",
+        "Weekly maintenance",
+        "--key",
+        "maintenance/2026-w49",
+    ];
+    // Human output is the number whether the thread is new or existing.
+    assert_eq!(sandbox.run(&args).ok().stdout, "7\n");
+    let json = sandbox.run(&[&args[..], &["--json"]].concat()).ok().json();
+    assert_eq!(json["created"], false);
+    assert_eq!(json["thread"]["number"], 7);
+    assert_eq!(json["thread"]["external_key"], "maintenance/2026-w49");
+    sandbox
+        .run(&["thread", "list", "--key", "maintenance/2026-w49"])
+        .ok();
+    let shown = sandbox.run(&["show", "7"]).ok();
+    assert!(
+        shown.stdout.contains("\nkey: maintenance/2026-w49\n"),
+        "{}",
+        shown.stdout
+    );
+
+    let requests = sandbox.requests();
+    assert_eq!(
+        requests[0].request,
+        Request::CreateThread {
+            board: "app".to_owned(),
+            channel: "backend".to_owned(),
+            title: "Weekly maintenance".to_owned(),
+            labels: Vec::new(),
+            external_key: Some("maintenance/2026-w49".to_owned()),
+        }
+    );
+    assert_eq!(
+        requests[2].request,
+        Request::ListThreads {
+            board: "app".to_owned(),
+            channel: None,
+            state: None,
+            label: None,
+            external_key: Some("maintenance/2026-w49".to_owned()),
+        }
+    );
 }
 
 #[test]

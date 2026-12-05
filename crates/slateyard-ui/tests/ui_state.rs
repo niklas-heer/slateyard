@@ -90,6 +90,7 @@ fn thread(
         channel_name: channel_name.to_owned(),
         number: ThreadNumber::new(number).unwrap(),
         title: format!("Thread {number}"),
+        external_key: None,
         state,
         last_epoch: Epoch::new(3),
         active_lease,

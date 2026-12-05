@@ -301,6 +301,7 @@ impl Service {
                 channel,
                 title,
                 labels,
+                external_key,
             } => {
                 let ctx = self.context(actor, request_id, None)?;
                 let input = CreateThread {
@@ -308,23 +309,29 @@ impl Service {
                     channel,
                     title,
                     labels,
+                    external_key,
                 };
-                let thread = self
+                let result = self
                     .store
                     .run(move |store| store.create_thread(&ctx, &input))
                     .await?;
-                Ok(Response::Thread { thread })
+                Ok(Response::Thread {
+                    thread: result.thread,
+                    created: Some(result.created),
+                })
             }
             Request::ListThreads {
                 board,
                 channel,
                 state,
                 label,
+                external_key,
             } => {
                 let filter = ThreadFilter {
                     channel,
                     state,
                     label,
+                    external_key,
                 };
                 let list = self
                     .store
@@ -389,7 +396,10 @@ impl Service {
                     .store
                     .run(move |store| store.label_thread(&ctx, &input))
                     .await?;
-                Ok(Response::Thread { thread })
+                Ok(Response::Thread {
+                    thread,
+                    created: None,
+                })
             }
             Request::ClaimThread {
                 board,

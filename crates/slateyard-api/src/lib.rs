@@ -162,6 +162,10 @@ pub enum Request {
         /// Initial labels.
         #[serde(default)]
         labels: Vec<String>,
+        /// Optional board-scoped key: while an open thread carries it, that thread is
+        /// returned (`created: false`) instead of opening a duplicate.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_key: Option<String>,
     },
     /// List threads in a board with optional filters.
     ListThreads {
@@ -173,6 +177,9 @@ pub enum Request {
         state: Option<ThreadState>,
         /// Optional label filter.
         label: Option<String>,
+        /// Optional external key filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_key: Option<String>,
     },
     /// Fetch a thread, its cards, and its attempt history.
     GetThread {
@@ -493,6 +500,10 @@ pub enum Response {
     Thread {
         /// Thread metadata.
         thread: Thread,
+        /// For `create_thread`: whether the call opened a new thread (`false` when an open
+        /// thread with the same external key was returned). Absent for other requests.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created: Option<bool>,
     },
     /// List of threads.
     Threads {

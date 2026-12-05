@@ -61,6 +61,7 @@ fn seed(store: &mut BoardStore) {
                     channel: "general".into(),
                     title: title.into(),
                     labels: Vec::new(),
+                    external_key: None,
                 },
             )
             .unwrap();

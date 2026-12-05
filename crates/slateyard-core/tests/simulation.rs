@@ -28,7 +28,8 @@ use rand::{RngExt, SeedableRng};
 use serde_json::json;
 use slateyard_core::{
     BoardStore, CardPosted, ClaimThread, Claimed, CoreError, CreateChannel, CreateThread,
-    EventQuery, InitBoard, PostCard, ReleaseLease, RenewLease, Renewed, ThreadFilter, WriteContext,
+    CreateThreadResult, EventQuery, InitBoard, PostCard, ReleaseLease, RenewLease, Renewed,
+    ThreadFilter, WriteContext,
 };
 use slateyard_model::{
     AttemptDisposition, AttemptId, BoardEvent, EffectKind, EffectStatus, ErrorCode, EventSeq,
@@ -48,6 +49,7 @@ const BOARD: &str = "sim";
 const ACTORS: [&str; 4] = ["claude-1", "codex-2", "gemini-3", "human"];
 const CHANNELS: [&str; 2] = ["general", "backend"];
 const LABELS: [&str; 2] = ["api", "ui"];
+const KEYS: [&str; 2] = ["maintenance/weekly", "triage/daily"];
 const PROGRESS: [&str; 3] = ["status", "result", "handoff"];
 const TTLS_SECS: [u64; 3] = [120, 300, 1_200];
 const MAX_THREADS: usize = 10;
@@ -116,6 +118,7 @@ struct ModelThread {
     number: u64,
     channel: &'static str,
     labels: Vec<&'static str>,
+    external_key: Option<&'static str>,
     state: ThreadState,
     last_epoch: u64,
     cards: usize,
@@ -137,6 +140,13 @@ impl Model {
 
     fn thread(&self, number: u64) -> &ModelThread {
         self.threads.iter().find(|t| t.number == number).unwrap()
+    }
+
+    /// The open thread carrying `key`, which a keyed create must return.
+    fn open_with_key(&self, key: &str) -> Option<&ModelThread> {
+        self.threads
+            .iter()
+            .find(|t| t.state == ThreadState::Open && t.external_key == Some(key))
     }
 
     fn thread_mut(&mut self, number: u64) -> &mut ModelThread {
@@ -196,6 +206,7 @@ enum Retry {
     Claim(WriteContext, ClaimThread, Box<Claimed>),
     Renew(WriteContext, RenewLease, Renewed),
     Post(WriteContext, PostCard, Box<CardPosted>),
+    Create(WriteContext, CreateThread, Box<CreateThreadResult>),
 }
 
 struct Sim {
@@ -431,7 +442,9 @@ impl Sim {
     // -- operations --------------------------------------------------------------------
 
     fn op_create(&mut self) {
-        if self.model.threads.len() >= MAX_THREADS {
+        let key = self.rng.random_bool(0.4).then(|| self.pick(&KEYS));
+        let reuses = key.is_some_and(|key| self.model.open_with_key(key).is_some());
+        if !reuses && self.model.threads.len() >= MAX_THREADS {
             return self.op_advance();
         }
         let channel = self.pick(&CHANNELS);
@@ -440,39 +453,81 @@ impl Sim {
             .copied()
             .filter(|_| self.rng.random_bool(0.4))
             .collect();
-        let expected = u64::try_from(self.model.threads.len())
-            .unwrap()
-            .checked_add(1)
-            .unwrap();
+        let ctx = self.write_ctx("human");
+        self.create_with(&ctx, channel, labels, key);
+    }
+
+    /// Create a thread and check the store against the model: a key held by an open thread
+    /// returns that thread without writing anything, otherwise a new thread opens.
+    fn create_with(
+        &mut self,
+        ctx: &WriteContext,
+        channel: &'static str,
+        labels: Vec<&'static str>,
+        key: Option<&'static str>,
+    ) {
+        let existing = key.and_then(|key| self.model.open_with_key(key).map(|t| t.number));
+        let expected = existing.unwrap_or_else(|| {
+            u64::try_from(self.model.threads.len())
+                .unwrap()
+                .checked_add(1)
+                .unwrap()
+        });
+        let op = match (key, existing) {
+            (None, _) => "create_thread",
+            (Some(_), None) => "create_keyed",
+            (Some(_), Some(_)) => "create_existing",
+        };
         self.note(
-            "create_thread",
-            &format!("#{expected} in {channel} {labels:?}"),
+            op,
+            &format!("#{expected} in {channel} {labels:?} key={key:?}"),
         );
-        let thread = ok!(
-            self,
-            "create_thread",
-            self.store.create_thread(
-                &ctx("human"),
-                &CreateThread {
-                    board: BOARD.into(),
-                    channel: channel.into(),
-                    title: format!("task {expected}"),
-                    labels: labels.iter().map(|l| (*l).to_owned()).collect(),
-                },
-            ),
-        );
-        self.check(thread.number == n(expected), || {
-            format!("thread number {} != {expected}", thread.number)
+        let input = CreateThread {
+            board: BOARD.into(),
+            channel: channel.into(),
+            title: format!("task {expected}"),
+            labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+            external_key: key.map(str::to_owned),
+        };
+        let before = ok!(self, "cursor", self.store.cursor());
+        let result = ok!(self, op, self.store.create_thread(ctx, &input));
+        self.check(result.thread.number == n(expected), || {
+            format!("thread number {} != {expected}", result.thread.number)
         });
-        self.model.threads.push(ModelThread {
-            number: expected,
-            channel,
-            labels,
-            state: ThreadState::Open,
-            last_epoch: 0,
-            cards: 0,
-            holder: None,
+        self.check(result.created == existing.is_none(), || {
+            format!(
+                "#{expected} created={} but model expected the opposite",
+                result.created
+            )
         });
+        self.check(result.thread.external_key.as_deref() == key, || {
+            format!(
+                "#{expected} key {:?} != {key:?}",
+                result.thread.external_key
+            )
+        });
+        let after = ok!(self, "cursor", self.store.cursor());
+        self.check((after > before) == result.created, || {
+            format!(
+                "#{expected} created={} but cursor {before} -> {after}",
+                result.created
+            )
+        });
+        if existing.is_none() {
+            self.model.threads.push(ModelThread {
+                number: expected,
+                channel,
+                labels,
+                external_key: key,
+                state: ThreadState::Open,
+                last_epoch: 0,
+                cards: 0,
+                holder: None,
+            });
+        }
+        if ctx.request_id().is_some() {
+            self.retry = Some(Retry::Create(ctx.clone(), input, Box::new(result)));
+        }
     }
 
     fn op_label(&mut self) {
@@ -937,6 +992,10 @@ impl Sim {
         };
         let done = self.rng.random_bool(0.3);
         let keep_session = self.rng.random_bool(0.3);
+        self.release_with(&proof, done, keep_session);
+    }
+
+    fn release_with(&mut self, proof: &LeaseProof, done: bool, keep_session: bool) {
         self.note(
             "release",
             &format!(
@@ -961,7 +1020,7 @@ impl Sim {
             );
             return;
         }
-        if let Err(code) = self.model.check_proof(&proof, &self.clock) {
+        if let Err(code) = self.model.check_proof(proof, &self.clock) {
             self.expect_code("release with dead proof", result, code);
         } else {
             let released = ok!(self, "release", result);
@@ -1166,6 +1225,24 @@ impl Sim {
                     });
                 }
             }
+            Retry::Create(ctx, mut input, saved) => {
+                self.note("retry_create", &format!("conflicting={conflicting}"));
+                if conflicting {
+                    input.title.push_str(" (changed)");
+                    let result = self.store.create_thread(&ctx, &input);
+                    self.expect_code(
+                        "conflicting create retry",
+                        result,
+                        ErrorCode::RequestConflict,
+                    );
+                } else {
+                    // The saved receipt comes back even if the thread was since closed.
+                    let replay = ok!(self, "create retry", self.store.create_thread(&ctx, &input));
+                    self.check(replay == *saved, || {
+                        "create retry returned a different response".into()
+                    });
+                }
+            }
         }
         // Invariants then confirm no deadline moved and no card or attempt was added.
     }
@@ -1350,6 +1427,23 @@ impl Sim {
 
     fn check_invariants(&mut self) {
         self.new_events();
+        for key in KEYS {
+            let open = ok!(
+                self,
+                "list_threads by key",
+                self.store.list_threads(
+                    BOARD,
+                    &ThreadFilter {
+                        state: Some(ThreadState::Open),
+                        external_key: Some(key.to_owned()),
+                        ..ThreadFilter::default()
+                    }
+                ),
+            );
+            self.check(open.threads.len() <= 1, || {
+                format!("{} open threads share key {key}", open.threads.len())
+            });
+        }
         let now = self.clock.monotonic_ns();
         let listed = ok!(
             self,
@@ -1366,6 +1460,12 @@ impl Sim {
             });
             self.check(thread.state == model.state, || {
                 format!("#{number} state {:?} vs {:?}", thread.state, model.state)
+            });
+            self.check(thread.external_key.as_deref() == model.external_key, || {
+                format!(
+                    "#{number} key {:?} vs {:?}",
+                    thread.external_key, model.external_key
+                )
             });
             self.check(thread.last_epoch.get() == model.last_epoch, || {
                 format!(
@@ -1515,6 +1615,9 @@ fn lease_state_machine_matches_reference_model() {
     );
     eprintln!("operations: {totals:?}");
     for op in [
+        "create_keyed",
+        "create_existing",
+        "retry_create",
         "claim",
         "claim_next",
         "post_progress",
@@ -1573,4 +1676,61 @@ fn exact_deadline_race_is_deterministic() {
         sim.model.check_proof(&lease.proof, &sim.clock),
         Err(ErrorCode::LeaseExpired)
     );
+}
+
+/// A keyed create returns the open thread with that key, and once that thread is done the
+/// same key opens a new one. Request-ID retries replay the saved result either way.
+#[test]
+fn external_key_create_or_get_and_reuse_after_done_is_deterministic() {
+    let mut sim = Sim::new(7_007);
+    let key = KEYS[0];
+    sim.create_with(&ctx("human"), "general", vec!["api"], Some(key));
+    sim.create_with(
+        &support::ctx_req("human", "weekly-1"),
+        "backend",
+        Vec::new(),
+        Some(key),
+    );
+    sim.create_with(&ctx("human"), "general", Vec::new(), None);
+    sim.check_invariants();
+    assert_eq!(
+        sim.model.threads.len(),
+        2,
+        "the second keyed create reused #1"
+    );
+
+    let input = ClaimThread {
+        board: BOARD.into(),
+        thread: Some(n(1)),
+        ttl_secs: Some(300),
+        ..ClaimThread::default()
+    };
+    sim.claim_with(&ctx("claude-1"), &input, "claude-1");
+    let proof = sim.model.thread(1).holder.clone().unwrap().proof;
+    sim.release_with(&proof, true, false);
+    assert_eq!(sim.model.thread(1).state, ThreadState::Done);
+
+    sim.create_with(&ctx("human"), "general", Vec::new(), Some(key));
+    sim.check_invariants();
+    assert_eq!(sim.model.threads.len(), 3, "a done thread frees its key");
+    assert_eq!(sim.model.open_with_key(key).map(|t| t.number), Some(3));
+
+    // Replaying the earlier request returns its saved answer (thread #1, not created),
+    // even though #1 is done and #3 now holds the key.
+    let replay = sim
+        .store
+        .create_thread(
+            &support::ctx_req("human", "weekly-1"),
+            &CreateThread {
+                board: BOARD.into(),
+                channel: "backend".into(),
+                title: "task 1".into(),
+                labels: Vec::new(),
+                external_key: Some(key.to_owned()),
+            },
+        )
+        .unwrap();
+    assert_eq!(replay.thread.number, n(1));
+    assert!(!replay.created);
+    sim.check_invariants();
 }

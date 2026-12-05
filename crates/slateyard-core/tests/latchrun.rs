@@ -47,6 +47,7 @@ fn setup(clock: &std::sync::Arc<SimClock>) -> BoardStore {
                 channel: "general".into(),
                 title: "deploy".into(),
                 labels: Vec::new(),
+                external_key: None,
             },
         )
         .unwrap();

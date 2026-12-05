@@ -445,6 +445,10 @@ pub enum ThreadCommand {
         /// Label (repeatable)
         #[arg(long = "label", value_name = "LABEL")]
         labels: Vec<String>,
+        /// External key: while an open thread on the board has this key, print that
+        /// thread instead of opening a duplicate
+        #[arg(long = "key", value_name = "KEY")]
+        external_key: Option<String>,
     },
     /// List threads
     List {
@@ -457,6 +461,9 @@ pub enum ThreadCommand {
         /// Only threads carrying this label
         #[arg(long, value_name = "LABEL")]
         label: Option<String>,
+        /// Only threads with this external key
+        #[arg(long = "key", value_name = "KEY")]
+        external_key: Option<String>,
     },
     /// Add a label to a thread
     Label {

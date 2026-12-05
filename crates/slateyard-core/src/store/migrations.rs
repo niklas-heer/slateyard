@@ -301,6 +301,14 @@ DROP TABLE lease_attempts;
 ALTER TABLE lease_attempts_v4 RENAME TO lease_attempts;
 CREATE INDEX lease_attempts_active ON lease_attempts(disposition) WHERE disposition = 'active';
 ",
+    // Board-scoped external keys. Only open threads must have unique keys, so a key can
+    // name the thread of one cycle and be reused once that thread is done or cancelled.
+    r"
+ALTER TABLE threads ADD COLUMN external_key TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_threads_board_open_external_key
+    ON threads(board_id, external_key)
+    WHERE state = 'open' AND external_key IS NOT NULL;
+",
 ];
 
 /// Number of migrations shipped with this build.
@@ -469,5 +477,63 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn version_four_databases_gain_board_scoped_open_external_keys() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for script in &MIGRATIONS[..4] {
+            conn.execute_batch(script).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 4).unwrap();
+        conn.execute_batch(
+            "INSERT INTO boards (id, name, created_at_ms) VALUES ('b', 'app', 1), ('b2', 'web', 1);
+             INSERT INTO channels (id, board_id, name, created_at_ms)
+             VALUES ('c', 'b', 'general', 1), ('c2', 'b2', 'general', 1);
+             INSERT INTO threads (id, board_id, channel_id, number, title, state, last_epoch,
+                                  created_at_ms, updated_at_ms)
+             VALUES ('t1', 'b', 'c', 1, 'old', 'open', 0, 1, 1);",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, i64::try_from(SCHEMA_VERSION).unwrap());
+        let key: Option<String> = conn
+            .query_row(
+                "SELECT external_key FROM threads WHERE id = 't1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(key, None, "existing threads keep no key");
+
+        let insert = |id: &str, board: &str, number: i64, state: &str| {
+            let channel = if board == "b" { "c" } else { "c2" };
+            conn.execute(
+                "INSERT INTO threads (id, board_id, channel_id, number, title, external_key,
+                                      state, last_epoch, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 'keyed', 'weekly', ?5, 0, 1, 1)",
+                rusqlite::params![id, board, channel, number, state],
+            )
+        };
+        insert("t2", "b", 2, "done").unwrap();
+        insert("t3", "b", 3, "open").unwrap();
+        assert!(
+            insert("t4", "b", 4, "open").is_err(),
+            "two open threads on one board share a key"
+        );
+        insert("t5", "b", 5, "cancelled").unwrap();
+        insert("t6", "b2", 1, "open").unwrap();
+        // Unkeyed open threads never collide.
+        conn.execute_batch(
+            "INSERT INTO threads (id, board_id, channel_id, number, title, state, last_epoch,
+                                  created_at_ms, updated_at_ms)
+             VALUES ('t7', 'b', 'c', 7, 'plain', 'open', 0, 1, 1);",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
     }
 }

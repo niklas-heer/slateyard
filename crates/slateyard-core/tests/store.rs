@@ -56,6 +56,7 @@ fn setup() -> (Arc<SimClock>, BoardStore) {
                     channel: "general".into(),
                     title: title.into(),
                     labels: vec!["backend".into()],
+                    external_key: None,
                 },
             )
             .unwrap();
@@ -213,6 +214,7 @@ fn system_clock_and_ids_drive_a_real_claim() {
                 channel: "general".into(),
                 title: "t".into(),
                 labels: vec![],
+                external_key: None,
             },
         )
         .unwrap();
@@ -260,6 +262,7 @@ fn channels_labels_and_thread_listing() {
                 channel: "backend".into(),
                 title: "api".into(),
                 labels: vec![],
+                external_key: None,
             },
         )
         .unwrap();
@@ -304,6 +307,7 @@ fn channels_labels_and_thread_listing() {
                 channel: "missing".into(),
                 title: "x".into(),
                 labels: vec![],
+                external_key: None,
             },
         )
         .unwrap_err();
@@ -717,6 +721,7 @@ fn reboot_invalidates_but_same_boot_restart_preserves() {
                 channel: "general".into(),
                 title: "t".into(),
                 labels: vec![],
+                external_key: None,
             },
         )
         .unwrap();
@@ -796,6 +801,7 @@ fn backup_restore_rotates_identity_and_flags_intents() {
                     channel: "general".into(),
                     title: "t".into(),
                     labels: vec![],
+                    external_key: None,
                 },
             )
             .unwrap();
@@ -1329,6 +1335,7 @@ fn backups_are_private_scrubbed_and_rotate_on_first_startup() {
                 channel: "general".into(),
                 title: "t".into(),
                 labels: vec![],
+                external_key: None,
             },
         )
         .unwrap();
@@ -1401,4 +1408,267 @@ fn backups_are_private_scrubbed_and_rotate_on_first_startup() {
         .unwrap();
     assert_ne!(again.proof, claimed.proof);
     assert_eq!(again.proof.instance_id, restored.instance_id().unwrap());
+}
+
+fn keyed(title: &str, key: &str) -> CreateThread {
+    CreateThread {
+        board: BOARD.into(),
+        channel: "general".into(),
+        title: title.into(),
+        labels: Vec::new(),
+        external_key: Some(key.into()),
+    }
+}
+
+fn by_key(store: &BoardStore, key: &str) -> Vec<slateyard_model::Thread> {
+    store
+        .list_threads(
+            BOARD,
+            &ThreadFilter {
+                external_key: Some(key.into()),
+                ..ThreadFilter::default()
+            },
+        )
+        .unwrap()
+        .threads
+}
+
+#[test]
+fn keyed_create_returns_the_open_thread_without_a_new_event_or_labels() {
+    let (_clock, mut store) = setup();
+    let first = store
+        .create_thread(&ctx("human"), &keyed("Weekly maintenance", "maint/w49"))
+        .unwrap();
+    assert!(first.created);
+    assert_eq!(first.thread.number, n(4));
+    assert_eq!(first.thread.external_key.as_deref(), Some("maint/w49"));
+    let opened = events(&store, "thread.opened");
+    assert_eq!(opened.len(), 4);
+    assert_eq!(opened[3].payload["external_key"], "maint/w49");
+    assert!(opened[0].payload.get("external_key").is_none());
+
+    let mut again = keyed("A different title", "maint/w49");
+    again.channel = "general".into();
+    again.labels = vec!["ignored".into()];
+    let second = store.create_thread(&ctx("codex-1"), &again).unwrap();
+    assert!(!second.created);
+    assert_eq!(
+        second.thread, first.thread,
+        "the existing thread is returned unchanged"
+    );
+    assert_eq!(
+        events(&store, "thread.opened").len(),
+        4,
+        "no second thread.opened"
+    );
+
+    // Keys are board-scoped per key: another key opens its own thread.
+    let other = store
+        .create_thread(&ctx("human"), &keyed("Daily triage", "triage/d1"))
+        .unwrap();
+    assert!(other.created);
+    assert_eq!(other.thread.number, n(5));
+    assert_eq!(by_key(&store, "maint/w49").len(), 1);
+    // A thread without a key is unaffected by key lookups.
+    assert_eq!(
+        store.get_thread(BOARD, n(1)).unwrap().thread.external_key,
+        None
+    );
+}
+
+#[test]
+fn keyed_create_retries_replay_the_saved_result() {
+    let (_clock, mut store) = setup();
+    let input = keyed("Weekly maintenance", "maint/w49");
+    let created = store
+        .create_thread(&ctx_req("human", "open-weekly"), &input)
+        .unwrap();
+    assert!(created.created);
+    // A different request for the same key sees the open thread.
+    let got = store
+        .create_thread(&ctx_req("human", "open-weekly-2"), &input)
+        .unwrap();
+    assert!(!got.created);
+    // Retrying the first request returns its saved receipt, `created` included.
+    let replay = store
+        .create_thread(&ctx_req("human", "open-weekly"), &input)
+        .unwrap();
+    assert_eq!(replay, created);
+    let conflict = store
+        .create_thread(
+            &ctx_req("human", "open-weekly"),
+            &keyed("Weekly maintenance", "maint/w50"),
+        )
+        .unwrap_err();
+    assert_eq!(conflict.code(), ErrorCode::RequestConflict);
+    assert_eq!(events(&store, "thread.opened").len(), 4);
+
+    // Receipts saved before external keys hold a bare thread, which always meant "created".
+    let legacy: slateyard_core::CreateThreadResult =
+        serde_json::from_value(serde_json::to_value(&created.thread).unwrap()).unwrap();
+    assert_eq!(legacy, created);
+}
+
+#[test]
+fn invalid_external_keys_are_rejected_as_invalid_input() {
+    let (_clock, mut store) = setup();
+    let too_long = "k".repeat(257);
+    for key in ["", "  padded", "padded ", "tab\tinside", too_long.as_str()] {
+        let error = store
+            .create_thread(&ctx("human"), &keyed("Weekly", key))
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidInput, "{key:?}: {error}");
+    }
+    let longest = "k".repeat(256);
+    assert!(
+        store
+            .create_thread(&ctx("human"), &keyed("Weekly", &longest))
+            .unwrap()
+            .created
+    );
+    assert_eq!(events(&store, "thread.opened").len(), 4);
+}
+
+#[test]
+fn a_done_or_cancelled_thread_frees_its_key_for_the_next_cycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.db");
+    let clock = SimClock::new();
+    let ids = SimIds::new();
+    let mut store = BoardStore::open(&path, clock, ids).unwrap();
+    store
+        .init_board(
+            &ctx("human"),
+            &InitBoard {
+                name: BOARD.into(),
+                repo_root: None,
+                git_common_dir: None,
+                default_channel: None,
+            },
+        )
+        .unwrap();
+    let week = keyed("Weekly maintenance", "maint/weekly");
+    let first = store.create_thread(&ctx("human"), &week).unwrap().thread;
+
+    // Cycle 1 finishes: the thread is released as done.
+    let claimed = store
+        .claim_thread(
+            &ctx("codex-1"),
+            &ClaimThread {
+                worktree: false,
+                runner: RunnerKind::None,
+                ..claim_input(first.number.get(), RunnerKind::None)
+            },
+        )
+        .unwrap();
+    store
+        .release_lease(
+            &ctx("codex-1"),
+            &ReleaseLease {
+                board: BOARD.into(),
+                thread: first.number,
+                proof: claimed.proof,
+                done: true,
+                keep_session: false,
+            },
+        )
+        .unwrap();
+    let second = store.create_thread(&ctx("human"), &week).unwrap();
+    assert!(second.created, "a done thread no longer holds the key");
+    assert_ne!(second.thread.number, first.number);
+    assert!(!store.create_thread(&ctx("human"), &week).unwrap().created);
+
+    // Cycle 2 is cancelled (no API cancels yet, so flip the state directly).
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute(
+        "UPDATE threads SET state = 'cancelled' WHERE number = ?1",
+        [i64::try_from(second.thread.number.get()).unwrap()],
+    )
+    .unwrap();
+    let third = store.create_thread(&ctx("human"), &week).unwrap();
+    assert!(third.created, "a cancelled thread no longer holds the key");
+
+    let states: Vec<_> = by_key(&store, "maint/weekly")
+        .iter()
+        .map(|t| t.state)
+        .collect();
+    assert_eq!(
+        states,
+        [ThreadState::Done, ThreadState::Cancelled, ThreadState::Open]
+    );
+    let open = store
+        .list_threads(
+            BOARD,
+            &ThreadFilter {
+                state: Some(ThreadState::Open),
+                external_key: Some("maint/weekly".into()),
+                ..ThreadFilter::default()
+            },
+        )
+        .unwrap()
+        .threads;
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].number, third.thread.number);
+
+    // The partial unique index backs the transaction check: a second open thread with the
+    // same key cannot be written even by hand.
+    let duplicate = raw.execute(
+        "UPDATE threads SET state = 'open' WHERE number = ?1",
+        [i64::try_from(second.thread.number.get()).unwrap()],
+    );
+    assert!(duplicate.is_err(), "two open threads shared a key");
+}
+
+#[test]
+fn concurrent_keyed_creates_open_exactly_one_thread() {
+    const RACERS: usize = 8;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.db");
+    let clock = Arc::new(SystemClock::new());
+    let open = || BoardStore::open(&path, clock.clone(), Arc::new(SystemIdSource)).unwrap();
+    open()
+        .init_board(
+            &ctx("human"),
+            &InitBoard {
+                name: BOARD.into(),
+                repo_root: None,
+                git_common_dir: None,
+                default_channel: None,
+            },
+        )
+        .unwrap();
+    // Each racer waits at the barrier, so every connection is open before any write starts.
+    let barrier = Arc::new(std::sync::Barrier::new(RACERS));
+    #[expect(
+        clippy::needless_collect,
+        reason = "every racer must be spawned before any is joined, or the barrier deadlocks"
+    )]
+    let handles: Vec<_> = (0..RACERS)
+        .map(|_| open())
+        .enumerate()
+        .map(|(index, mut store)| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                store.create_thread(
+                    &ctx(&format!("agent-{index}")),
+                    &keyed(&format!("Weekly from agent {index}"), "maint/weekly"),
+                )
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap().unwrap())
+        .collect();
+
+    assert_eq!(results.iter().filter(|r| r.created).count(), 1);
+    let id = &results[0].thread.id;
+    assert!(
+        results.iter().all(|r| &r.thread.id == id),
+        "every racer got the same thread"
+    );
+    let store = open();
+    assert_eq!(by_key(&store, "maint/weekly").len(), 1);
+    assert_eq!(events(&store, "thread.opened").len(), 1);
 }

@@ -136,6 +136,43 @@ pub struct CreateThread {
     pub title: String,
     /// Initial labels.
     pub labels: Vec<String>,
+    /// Optional key that makes creation create-or-get: while an open thread on the board
+    /// carries the same key, that thread is returned instead of a new one.
+    ///
+    /// Skipped when absent so idempotency fingerprints of keyless requests stay stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_key: Option<String>,
+}
+
+/// Result of [`BoardStore::create_thread`](crate::BoardStore::create_thread).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "CreateThreadReceipt")]
+pub struct CreateThreadResult {
+    /// The new thread, or the open thread that already carried the external key.
+    pub thread: Thread,
+    /// Whether this call created the thread (`false` when an open thread was returned).
+    pub created: bool,
+}
+
+/// Saved `create_thread` receipts: the current shape, or the bare thread saved by builds
+/// before external keys, which always created a thread.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CreateThreadReceipt {
+    Current { thread: Thread, created: bool },
+    Legacy(Thread),
+}
+
+impl From<CreateThreadReceipt> for CreateThreadResult {
+    fn from(receipt: CreateThreadReceipt) -> Self {
+        match receipt {
+            CreateThreadReceipt::Current { thread, created } => Self { thread, created },
+            CreateThreadReceipt::Legacy(thread) => Self {
+                thread,
+                created: true,
+            },
+        }
+    }
 }
 
 /// Filters for listing threads.
@@ -147,6 +184,9 @@ pub struct ThreadFilter {
     pub state: Option<ThreadState>,
     /// Optional label.
     pub label: Option<String>,
+    /// Optional external key (matches threads in any state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_key: Option<String>,
 }
 
 /// Threads plus the event cursor from the same read snapshot.

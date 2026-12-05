@@ -39,6 +39,31 @@ pub struct BoardInit {
     pub default_channel: Channel,
 }
 
+/// Parameters for `create_thread_with`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateThreadParams {
+    /// Board name.
+    pub board: String,
+    /// Channel name.
+    pub channel: String,
+    /// Thread title.
+    pub title: String,
+    /// Initial labels.
+    pub labels: Vec<String>,
+    /// Optional board-scoped key; an open thread with the same key is returned instead of a
+    /// new one.
+    pub external_key: Option<String>,
+}
+
+/// A new thread, or the open thread that already carried the requested external key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadCreated {
+    /// Thread metadata.
+    pub thread: Thread,
+    /// Whether this call opened the thread.
+    pub created: bool,
+}
+
 /// Optional filters for `list_threads`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ThreadFilter {
@@ -48,6 +73,8 @@ pub struct ThreadFilter {
     pub state: Option<ThreadState>,
     /// Label.
     pub label: Option<String>,
+    /// External key.
+    pub external_key: Option<String>,
 }
 
 /// Threads together with the snapshot event cursor.

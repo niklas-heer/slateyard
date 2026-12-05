@@ -20,9 +20,10 @@ use thiserror::Error;
 
 use crate::types::{
     AddHookParams, AddLatchrunAliasParams, AttachInfo, BoardInit, CardPosted, ClaimParams, Claimed,
-    ExecLatchrunParams, HookList, InitBoardParams, LatchrunExec, Pong, PostCardParams, Released,
-    Renewed, RunScriptParams, ScriptDetail, ScriptRun, SessionMessageSent, StatusSnapshot,
-    ThreadDetail, ThreadFilter, ThreadList, WaitParams,
+    CreateThreadParams, ExecLatchrunParams, HookList, InitBoardParams, LatchrunExec, Pong,
+    PostCardParams, Released, Renewed, RunScriptParams, ScriptDetail, ScriptRun,
+    SessionMessageSent, StatusSnapshot, ThreadCreated, ThreadDetail, ThreadFilter, ThreadList,
+    WaitParams,
 };
 
 /// Largest response line the client accepts, excluding the terminating newline.
@@ -465,14 +466,38 @@ impl SlateyardClient {
         title: &str,
         labels: Vec<String>,
     ) -> Result<Thread, ClientError> {
-        let request = Request::CreateThread {
+        self.create_thread_with(CreateThreadParams {
             board: board.to_owned(),
             channel: channel.to_owned(),
             title: title.to_owned(),
             labels,
+            external_key: None,
+        })
+        .map(|created| created.thread)
+    }
+
+    /// Open a new thread, or with an external key, return the open thread that already
+    /// carries it.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn create_thread_with(
+        &self,
+        params: CreateThreadParams,
+    ) -> Result<ThreadCreated, ClientError> {
+        let request = Request::CreateThread {
+            board: params.board,
+            channel: params.channel,
+            title: params.title,
+            labels: params.labels,
+            external_key: params.external_key,
         };
         match self.call(request)? {
-            Response::Thread { thread } => Ok(thread),
+            Response::Thread { thread, created } => Ok(ThreadCreated {
+                thread,
+                // A daemon that predates external keys always opened a new thread.
+                created: created.unwrap_or(true),
+            }),
             other => Err(unexpected("thread", &other)),
         }
     }
@@ -491,6 +516,7 @@ impl SlateyardClient {
             channel: filter.channel,
             state: filter.state,
             label: filter.label,
+            external_key: filter.external_key,
         };
         match self.call(request)? {
             Response::Threads { threads, cursor } => Ok(ThreadList { threads, cursor }),
@@ -798,7 +824,7 @@ impl SlateyardClient {
             add,
         };
         match self.call(request)? {
-            Response::Thread { thread } => Ok(thread),
+            Response::Thread { thread, .. } => Ok(thread),
             other => Err(unexpected("thread", &other)),
         }
     }
