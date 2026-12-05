@@ -5,7 +5,8 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::error::{CoreError, CoreResult};
 
 /// Ordered migration scripts. Index `n` upgrades `user_version` from `n` to `n + 1`.
-const MIGRATIONS: &[&str] = &[r"
+const MIGRATIONS: &[&str] = &[
+    r"
 CREATE TABLE meta (
     key TEXT PRIMARY KEY NOT NULL,
     value TEXT NOT NULL
@@ -163,7 +164,67 @@ CREATE TABLE effect_intents (
 CREATE INDEX effect_intents_open
     ON effect_intents(status) WHERE status IN ('pending', 'admitted', 'unresolved');
 CREATE INDEX effect_intents_attempt ON effect_intents(attempt_id);
-"];
+",
+    r"
+CREATE TABLE script_packages (
+    id TEXT PRIMARY KEY NOT NULL,
+    board_id TEXT NOT NULL REFERENCES boards(id),
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('runnable', 'library')),
+    latest_revision INTEGER NOT NULL DEFAULT 0 CHECK (latest_revision >= 0),
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE (board_id, name)
+) STRICT;
+
+CREATE TABLE script_revisions (
+    id TEXT PRIMARY KEY NOT NULL,
+    script_id TEXT NOT NULL REFERENCES script_packages(id),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    kind TEXT NOT NULL CHECK (kind IN ('runnable', 'library')),
+    digest TEXT NOT NULL,
+    source TEXT NOT NULL,
+    dependencies_json TEXT NOT NULL,
+    author TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE (script_id, revision)
+) STRICT;
+
+CREATE TABLE hooks (
+    id TEXT PRIMARY KEY NOT NULL,
+    board_id TEXT NOT NULL REFERENCES boards(id),
+    name TEXT NOT NULL,
+    script_name TEXT NOT NULL,
+    script_revision INTEGER NOT NULL CHECK (script_revision > 0),
+    script_digest TEXT NOT NULL,
+    event_kind TEXT NOT NULL,
+    channel_filter TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    approved_by TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    removed_at_ms INTEGER
+) STRICT;
+CREATE UNIQUE INDEX hooks_live_name ON hooks(board_id, name) WHERE removed_at_ms IS NULL;
+CREATE INDEX hooks_trigger ON hooks(board_id, event_kind) WHERE removed_at_ms IS NULL;
+
+CREATE TABLE hook_runs (
+    id TEXT PRIMARY KEY NOT NULL,
+    hook_id TEXT NOT NULL REFERENCES hooks(id),
+    event_seq INTEGER NOT NULL REFERENCES events(seq),
+    status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed', 'skipped')),
+    error TEXT,
+    mutations_applied INTEGER NOT NULL DEFAULT 0 CHECK (mutations_applied >= 0),
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE (hook_id, event_seq)
+) STRICT;
+CREATE INDEX hook_runs_failed ON hook_runs(status) WHERE status = 'failed';
+
+ALTER TABLE events ADD COLUMN causal_depth INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE events ADD COLUMN causal_hooks TEXT;
+
+INSERT INTO meta (key, value)
+SELECT 'hook_cursor', CAST(ifnull(max(seq), 0) AS TEXT) FROM events;
+",
+];
 
 /// Number of migrations shipped with this build.
 pub const SCHEMA_VERSION: usize = MIGRATIONS.len();
@@ -193,5 +254,48 @@ pub fn migrate(conn: &mut Connection) -> CoreResult<()> {
             i64::try_from(next).unwrap_or(i64::MAX),
         )?;
         tx.commit()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_one_databases_upgrade_and_keep_their_events() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute_batch(
+            "INSERT INTO boards (id, name, created_at_ms) VALUES ('b', 'app', 1);
+             INSERT INTO events (event_version, kind, board_id, actor, entity_id, payload_json,
+                                 created_at_ms)
+             VALUES (1, 'board.created', 'b', 'ada', 'b', '{}', 1),
+                    (1, 'thread.opened', 'b', 'ada', 't', '{}', 2);",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, i64::try_from(SCHEMA_VERSION).unwrap());
+        // Hooks only ever see events written after the upgrade.
+        let cursor: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'hook_cursor'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cursor, "2");
+        let depth: i64 = conn
+            .query_row("SELECT causal_depth FROM events WHERE seq = 2", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(depth, 0);
+        // Migrating again is a no-op.
+        migrate(&mut conn).unwrap();
     }
 }

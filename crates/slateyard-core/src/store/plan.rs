@@ -1,0 +1,285 @@
+//! Atomic commit of Lua script plans.
+
+use rusqlite::Transaction;
+use slateyard_model::{
+    Board, Card, EffectIntent, HookRunId, LeaseAttempt, LeaseProof, PROGRESS_CARD_TYPES,
+    ProposedMutation, ScriptPlan, ThreadNumber,
+};
+
+use super::BoardStore;
+use super::boards::{validate_label, validate_name};
+use super::hooks::{NewHookRun, extend_ancestry, insert_hook_run, live_hook, stamp_events};
+use super::leases::{release_in_tx, renew_in_tx, ttl_ms, verify_live_proof};
+use super::rows::{TxEnv, board_by_name, current_cursor, resolve_schema, thread_row};
+use super::threads::{label_in_tx, post_in_tx};
+use crate::error::{CoreError, CoreResult};
+use crate::schemas::validate_payload;
+use crate::types::{
+    ApplyScriptPlan, CausalAncestry, LabelThread, PlanApplied, PostCard, ReleaseLease, WriteContext,
+};
+
+/// Most mutations one plan may propose.
+pub const MAX_PLAN_MUTATIONS: usize = 256;
+
+/// Mutable outcome collected while applying a plan.
+#[derive(Default)]
+struct Applied {
+    cards: Vec<Card>,
+    released: Vec<LeaseAttempt>,
+    effects: Vec<EffectIntent>,
+}
+
+/// The caller's proof, if it guards `thread`. Hooks never carry one.
+fn proof_for(input: &ApplyScriptPlan, thread: ThreadNumber) -> Option<&LeaseProof> {
+    if input.is_hook() {
+        return None;
+    }
+    input
+        .proof
+        .as_ref()
+        .filter(|proof| proof.thread_number == thread)
+}
+
+fn needs_proof(input: &ApplyScriptPlan, thread: ThreadNumber, what: &str) -> CoreError {
+    if input.is_hook() {
+        CoreError::invalid(format!(
+            "hooks run as a non-holder identity and cannot {what} on thread {thread}"
+        ))
+    } else {
+        CoreError::invalid(format!(
+            "the script needs the caller's lease proof for thread {thread} to {what}"
+        ))
+    }
+}
+
+fn apply_mutation(
+    tx: &Transaction<'_>,
+    env: &TxEnv<'_>,
+    board: &Board,
+    input: &ApplyScriptPlan,
+    mutation: &ProposedMutation,
+    applied: &mut Applied,
+) -> CoreResult<()> {
+    match mutation {
+        ProposedMutation::PostCard {
+            thread,
+            card_type,
+            data,
+        } => {
+            validate_name("card type", card_type)?;
+            let schema = resolve_schema(tx, &board.id, card_type)?;
+            if input
+                .pinned_schemas
+                .get(card_type)
+                .is_some_and(|pinned| pinned != &schema.id)
+            {
+                return Err(CoreError::Busy(format!(
+                    "schema for card type `{card_type}` changed while the script ran; retry"
+                )));
+            }
+            validate_payload(card_type, &schema.schema, data)?;
+            let proof = proof_for(input, *thread);
+            if PROGRESS_CARD_TYPES.contains(&card_type.as_str()) && proof.is_none() {
+                return Err(needs_proof(
+                    input,
+                    *thread,
+                    &format!("post a `{card_type}` progress card"),
+                ));
+            }
+            let post = PostCard {
+                board: board.name.clone(),
+                thread: *thread,
+                card_type: card_type.clone(),
+                data: data.clone(),
+                proof: proof.cloned(),
+            };
+            applied
+                .cards
+                .push(post_in_tx(tx, env, &post, &schema.id)?.card);
+        }
+        ProposedMutation::AddLabel { thread, label }
+        | ProposedMutation::RemoveLabel { thread, label } => {
+            validate_label(label)?;
+            let add = matches!(mutation, ProposedMutation::AddLabel { .. });
+            label_in_tx(
+                tx,
+                env,
+                &LabelThread {
+                    board: board.name.clone(),
+                    thread: *thread,
+                    label: label.clone(),
+                    add,
+                },
+            )?;
+        }
+        ProposedMutation::RenewLease { thread, ttl_secs } => {
+            let proof = proof_for(input, *thread)
+                .ok_or_else(|| needs_proof(input, *thread, "renew the lease"))?;
+            let requested = ttl_secs.map(|secs| ttl_ms(Some(secs))).transpose()?;
+            let row = thread_row(tx, &board.id, *thread)?;
+            if proof.actor != env.actor {
+                return Err(CoreError::stale(
+                    row.number,
+                    "proof actor does not match the script's actor",
+                ));
+            }
+            let attempt = verify_live_proof(tx, &row, proof, &env.now)?;
+            let ttl = requested.unwrap_or(attempt.ttl_ms);
+            renew_in_tx(tx, env, &row, &attempt, ttl, "script")?;
+        }
+        ProposedMutation::ReleaseLease {
+            thread,
+            done,
+            keep_session,
+        } => {
+            let proof = proof_for(input, *thread)
+                .ok_or_else(|| needs_proof(input, *thread, "release the lease"))?;
+            let released = release_in_tx(
+                tx,
+                env,
+                &ReleaseLease {
+                    board: board.name.clone(),
+                    thread: *thread,
+                    proof: proof.clone(),
+                    done: *done,
+                    keep_session: *keep_session,
+                },
+            )?;
+            applied.released.push(released.attempt);
+            applied.effects.extend(released.effects);
+        }
+    }
+    Ok(())
+}
+
+fn apply_in_tx(
+    tx: &Transaction<'_>,
+    env: &TxEnv<'_>,
+    input: &ApplyScriptPlan,
+) -> CoreResult<PlanApplied> {
+    let board = board_by_name(tx, &input.board)?;
+    let start = current_cursor(tx)?;
+    let run_id = HookRunId::new(env.ids.next_ulid())?;
+    let ancestry = match &input.hook {
+        Some(trigger) => extend_ancestry(&trigger.ancestry, &trigger.hook_id)?,
+        None => CausalAncestry::default(),
+    };
+    let mut applied = Applied::default();
+    for (index, mutation) in input.mutations.iter().enumerate() {
+        apply_mutation(tx, env, &board, input, mutation, &mut applied).map_err(
+            |error| match error {
+                CoreError::InvalidInput(message) => CoreError::InvalidInput(format!(
+                    "mutation {} of {}: {message}",
+                    index.saturating_add(1),
+                    input.mutations.len()
+                )),
+                other => other,
+            },
+        )?;
+    }
+    let mutations_applied = u32::try_from(input.mutations.len())
+        .map_err(|_| CoreError::internal("plan mutation count out of range"))?;
+    let hook_run = match &input.hook {
+        Some(trigger) => {
+            let hook = live_hook(tx, &trigger.hook_id)?
+                .ok_or_else(|| CoreError::not_found("hook", trigger.hook_id.as_str()))?;
+            let pinned = (
+                &hook.board_id,
+                &hook.script_name,
+                hook.script_revision,
+                &hook.script_digest,
+            );
+            let ran = (
+                &board.id,
+                &input.script_name,
+                input.script_revision,
+                &input.script_digest,
+            );
+            if pinned != ran {
+                return Err(CoreError::invalid(format!(
+                    "hook `{}` is pinned to {}@{}, not {}@{}",
+                    hook.name,
+                    hook.script_name,
+                    hook.script_revision,
+                    input.script_name,
+                    input.script_revision
+                )));
+            }
+            Some(insert_hook_run(
+                tx,
+                env,
+                &NewHookRun {
+                    id: &run_id,
+                    hook: &hook,
+                    event_seq: trigger.event_seq,
+                    status: "succeeded",
+                    error: None,
+                    mutations_applied,
+                },
+            )?)
+        }
+        None => None,
+    };
+    stamp_events(tx, start, run_id.as_str(), &ancestry)?;
+    Ok(PlanApplied {
+        script_name: input.script_name.clone(),
+        script_revision: input.script_revision,
+        plan: ScriptPlan {
+            result: input.result.clone(),
+            mutations: input.mutations.clone(),
+        },
+        cards: applied.cards,
+        released: applied.released,
+        effects: applied.effects,
+        causal_id: run_id.as_str().to_owned(),
+        hook_run,
+    })
+}
+
+impl BoardStore {
+    /// Validate and commit every mutation of a script plan in one `BEGIN IMMEDIATE`
+    /// transaction.
+    ///
+    /// Cards are validated against their current schema (and the pinned revision, when
+    /// given). Mutations on the thread named by the caller's lease proof use that proof:
+    /// progress cards and explicit renewals renew the lease, and `ReleaseLease` closes it.
+    /// A hook (`input.hook`) runs as a non-holder identity: its posts never renew a lease
+    /// and it can neither post progress cards nor renew or release a lease. If any mutation
+    /// fails, nothing is committed. Every event the plan emits carries the run's causal ID
+    /// and ancestry; a hook's successful run is recorded in the same transaction.
+    ///
+    /// # Errors
+    /// Returns the first failing mutation's error (schema, lease, not-found, or invalid
+    /// input), [`CoreError::AlreadyExists`] if the hook already ran for the event, and
+    /// [`CoreError::Busy`] if a pinned schema changed.
+    pub fn apply_script_plan(
+        &mut self,
+        ctx: &WriteContext,
+        input: &ApplyScriptPlan,
+    ) -> CoreResult<PlanApplied> {
+        if input.mutations.len() > MAX_PLAN_MUTATIONS {
+            return Err(CoreError::invalid(format!(
+                "a plan may propose at most {MAX_PLAN_MUTATIONS} mutations"
+            )));
+        }
+        if let Some(mutation) = input.mutations.iter().find(|mutation| {
+            matches!(
+                mutation,
+                ProposedMutation::RenewLease { .. } | ProposedMutation::ReleaseLease { .. }
+            )
+        }) && input.is_hook()
+        {
+            let thread = match mutation {
+                ProposedMutation::RenewLease { thread, .. }
+                | ProposedMutation::ReleaseLease { thread, .. }
+                | ProposedMutation::PostCard { thread, .. }
+                | ProposedMutation::AddLabel { thread, .. }
+                | ProposedMutation::RemoveLabel { thread, .. } => *thread,
+            };
+            return Err(needs_proof(input, thread, "renew or release a lease"));
+        }
+        self.write(ctx, "apply_script_plan", input, |tx, env| {
+            apply_in_tx(tx, env, input)
+        })
+    }
+}

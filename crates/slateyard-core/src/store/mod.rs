@@ -2,9 +2,13 @@
 
 mod boards;
 mod effects;
+mod hooks;
 mod leases;
 mod migrations;
+mod plan;
 mod rows;
+mod scripts;
+mod snapshot;
 mod status;
 mod threads;
 
@@ -22,7 +26,9 @@ use crate::schemas::builtin_schemas;
 use crate::types::{SYSTEM_ACTOR, WriteContext};
 use rows::TxEnv;
 
+pub use hooks::MAX_HOOK_RUN_PAGE;
 pub use migrations::SCHEMA_VERSION;
+pub use snapshot::ReadSnapshot;
 
 /// Busy timeout applied to every connection.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);

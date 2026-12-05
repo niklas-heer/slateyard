@@ -31,7 +31,7 @@ const OPEN_EFFECTS_WHERE: &str = "status IN ('pending', 'admitted', 'unresolved'
 pub const NEEDS_RESTORE_ROTATION: &str = "needs_restore_rotation";
 
 /// Validate an optional TTL in seconds and return it in milliseconds.
-fn ttl_ms(ttl_secs: Option<u64>) -> CoreResult<u64> {
+pub fn ttl_ms(ttl_secs: Option<u64>) -> CoreResult<u64> {
     let secs = ttl_secs.unwrap_or(DEFAULT_LEASE_TTL_SECS);
     if !(MIN_LEASE_TTL_SECS..=MAX_LEASE_TTL_SECS).contains(&secs) {
         return Err(CoreError::invalid(format!(
@@ -629,6 +629,85 @@ fn enqueue_claim_effects(
     Ok(effects)
 }
 
+/// Body of [`BoardStore::release_lease`] inside the write transaction.
+pub fn release_in_tx(
+    tx: &Connection,
+    env: &TxEnv<'_>,
+    input: &ReleaseLease,
+) -> CoreResult<Released> {
+    let board = board_by_name(tx, &input.board)?;
+    let thread = thread_row(tx, &board.id, input.thread)?;
+    if input.proof.actor != env.actor {
+        return Err(CoreError::stale(
+            thread.number,
+            "proof actor does not match the releasing actor",
+        ));
+    }
+    let attempt = verify_live_proof(tx, &thread, &input.proof, &env.now)?;
+    let disposition = if input.done {
+        AttemptDisposition::Completed
+    } else {
+        AttemptDisposition::Released
+    };
+    let (closed, effects) = close_attempt(
+        tx,
+        env,
+        &thread,
+        &attempt,
+        disposition,
+        !input.keep_session,
+        disposition.as_str(),
+    )?;
+    let state = if input.done {
+        tx.execute(
+            "UPDATE threads SET state = 'done', updated_at_ms = ?2 WHERE id = ?1",
+            params![thread.id.as_str(), env.now.utc_ms],
+        )?;
+        ThreadState::Done
+    } else {
+        thread.state
+    };
+    insert_event(
+        tx,
+        &env.now,
+        &NewEvent::thread(
+            if input.done {
+                "lease.completed"
+            } else {
+                "lease.released"
+            },
+            &thread,
+            env.actor,
+            closed.attempt_id.as_str(),
+            json!({
+                "attempt_id": closed.attempt_id,
+                "epoch": closed.epoch,
+                "keep_session": input.keep_session,
+                "effects": effects.iter().map(|e| &e.id).collect::<Vec<_>>(),
+            }),
+        ),
+    )?;
+    if input.done {
+        insert_event(
+            tx,
+            &env.now,
+            &NewEvent::thread(
+                "thread.done",
+                &thread,
+                env.actor,
+                thread.id.as_str(),
+                json!({ "attempt_id": closed.attempt_id }),
+            ),
+        )?;
+    }
+    Ok(Released {
+        thread: thread.number,
+        state,
+        attempt: closed,
+        effects,
+    })
+}
+
 impl BoardStore {
     /// Claim a specific thread, or the oldest open unclaimed thread matching the filters.
     ///
@@ -701,77 +780,7 @@ impl BoardStore {
         input: &ReleaseLease,
     ) -> CoreResult<Released> {
         self.write(ctx, "release_lease", input, |tx, env| {
-            let board = board_by_name(tx, &input.board)?;
-            let thread = thread_row(tx, &board.id, input.thread)?;
-            if input.proof.actor != env.actor {
-                return Err(CoreError::stale(
-                    thread.number,
-                    "proof actor does not match the releasing actor",
-                ));
-            }
-            let attempt = verify_live_proof(tx, &thread, &input.proof, &env.now)?;
-            let disposition = if input.done {
-                AttemptDisposition::Completed
-            } else {
-                AttemptDisposition::Released
-            };
-            let (closed, effects) = close_attempt(
-                tx,
-                env,
-                &thread,
-                &attempt,
-                disposition,
-                !input.keep_session,
-                disposition.as_str(),
-            )?;
-            let state = if input.done {
-                tx.execute(
-                    "UPDATE threads SET state = 'done', updated_at_ms = ?2 WHERE id = ?1",
-                    params![thread.id.as_str(), env.now.utc_ms],
-                )?;
-                ThreadState::Done
-            } else {
-                thread.state
-            };
-            insert_event(
-                tx,
-                &env.now,
-                &NewEvent::thread(
-                    if input.done {
-                        "lease.completed"
-                    } else {
-                        "lease.released"
-                    },
-                    &thread,
-                    env.actor,
-                    closed.attempt_id.as_str(),
-                    json!({
-                        "attempt_id": closed.attempt_id,
-                        "epoch": closed.epoch,
-                        "keep_session": input.keep_session,
-                        "effects": effects.iter().map(|e| &e.id).collect::<Vec<_>>(),
-                    }),
-                ),
-            )?;
-            if input.done {
-                insert_event(
-                    tx,
-                    &env.now,
-                    &NewEvent::thread(
-                        "thread.done",
-                        &thread,
-                        env.actor,
-                        thread.id.as_str(),
-                        json!({ "attempt_id": closed.attempt_id }),
-                    ),
-                )?;
-            }
-            Ok(Released {
-                thread: thread.number,
-                state,
-                attempt: closed,
-                effects,
-            })
+            release_in_tx(tx, env, input)
         })
     }
 

@@ -9,6 +9,7 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -18,9 +19,9 @@ use slateyard_api::{
     RequestEnvelope, Response,
 };
 use slateyard_core::{
-    AddSchema, Admission, BoardStore, ClaimThread, Claimed, CreateChannel, CreateThread,
+    AddHook, AddSchema, Admission, BoardStore, ClaimThread, Claimed, CreateChannel, CreateThread,
     EventQuery, InitBoard, LabelThread, PostCard, ReleaseLease, RenewLease, SYSTEM_ACTOR,
-    ThreadFilter, WriteContext,
+    SystemClock, ThreadFilter, WriteContext,
 };
 use slateyard_model::{
     AttemptDisposition, AttemptId, Board, EffectIntent, EffectKind, EffectStatus, ErrorCode,
@@ -37,6 +38,10 @@ use tokio::time::Instant;
 use crate::error::{core_error, internal, invalid, unavailable, workbench_error};
 use crate::store::StoreHandle;
 
+mod scripts;
+
+use scripts::RunRequest;
+
 /// Everything a request handler needs. Shared by all connections.
 #[derive(Debug)]
 pub struct Service {
@@ -48,6 +53,9 @@ pub struct Service {
     proofs_dir: PathBuf,
     socket_path: PathBuf,
     default_actor: String,
+    db_path: PathBuf,
+    clock: Arc<SystemClock>,
+    lua_worker: PathBuf,
 }
 
 /// Construction parameters for [`Service`].
@@ -69,6 +77,12 @@ pub struct ServiceParts {
     pub socket_path: PathBuf,
     /// Actor for requests that do not name one.
     pub default_actor: String,
+    /// Board database, opened read-only for script snapshots.
+    pub db_path: PathBuf,
+    /// Clock shared with the store, so snapshots judge leases by the same time.
+    pub clock: Arc<SystemClock>,
+    /// Confined Lua worker executable.
+    pub lua_worker: PathBuf,
 }
 
 /// How long a claim retry waits for worktree or runner effects that an earlier request for
@@ -140,6 +154,9 @@ impl Service {
             proofs_dir: parts.proofs_dir,
             socket_path: parts.socket_path,
             default_actor: parts.default_actor,
+            db_path: parts.db_path,
+            clock: parts.clock,
+            lua_worker: parts.lua_worker,
         }
     }
 
@@ -440,6 +457,90 @@ impl Service {
                 Ok(Response::BackupComplete { destination })
             }
             Request::Shutdown => Ok(Response::ShuttingDown),
+            Request::PublishScript {
+                board,
+                name,
+                kind,
+                source,
+            } => {
+                let ctx = self.context(actor, request_id, None)?;
+                self.publish_script(ctx, board, name, kind, source).await
+            }
+            Request::ListScripts { board } => {
+                let scripts = self
+                    .store
+                    .run(move |store| store.list_scripts(&board))
+                    .await?;
+                Ok(Response::Scripts { scripts })
+            }
+            Request::GetScript {
+                board,
+                name,
+                revision,
+            } => {
+                let detail = self
+                    .store
+                    .run(move |store| store.get_script_revision(&board, &name, revision))
+                    .await?;
+                Ok(Response::ScriptDetail {
+                    package: detail.package,
+                    revision: detail.revision,
+                })
+            }
+            Request::RunScript {
+                board,
+                name,
+                revision,
+                args,
+                proof,
+            } => {
+                let ctx = self.context(actor, request_id, proof.as_ref())?;
+                let request = RunRequest {
+                    board,
+                    name,
+                    revision,
+                    args,
+                    proof,
+                };
+                self.run_script(ctx, request).await
+            }
+            Request::AddHook {
+                board,
+                name,
+                script_name,
+                script_revision,
+                event_kind,
+                channel_filter,
+            } => {
+                let ctx = self.context(actor, request_id, None)?;
+                let input = AddHook {
+                    board,
+                    name,
+                    script_name,
+                    script_revision,
+                    event_kind,
+                    channel_filter,
+                };
+                self.add_hook(ctx, input).await
+            }
+            Request::ListHooks { board } => {
+                let list = self
+                    .store
+                    .run(move |store| store.list_hooks(&board))
+                    .await?;
+                Ok(Response::Hooks {
+                    hooks: list.hooks,
+                    recent_runs: list.recent_runs,
+                })
+            }
+            Request::RemoveHook { board, name } => {
+                let ctx = self.context(actor, request_id, None)?;
+                let hook = self
+                    .store
+                    .run(move |store| store.remove_hook(&ctx, &board, &name))
+                    .await?;
+                Ok(Response::HookRemoved { name: hook.name })
+            }
         }
     }
 
@@ -1379,7 +1480,14 @@ impl Service {
             Err(error) => Err(error.message),
         };
         checks.push(check("tmux", tmux_check));
+        checks.push(self.lua_worker_check().await);
         checks
+    }
+
+    /// Feed of the latest event cursor, for background tasks that react to new events.
+    #[must_use]
+    pub fn cursor_feed(&self) -> watch::Receiver<EventSeq> {
+        self.cursor.clone()
     }
 }
 

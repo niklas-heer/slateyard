@@ -2,8 +2,9 @@
 
 use slateyard_api::{ActiveThreadStatus, AttentionItem};
 use slateyard_model::{
-    AttachSpec, AttemptId, Board, Card, Channel, EventSeq, InstanceId, LeaseAttempt, LeaseProof,
-    RunnerKind, SessionHandle, Thread, ThreadNumber, ThreadState, WorktreeBinding,
+    AttachSpec, AttemptId, Board, Card, Channel, EventSeq, Hook, HookRun, InstanceId, LeaseAttempt,
+    LeaseProof, RunnerKind, ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle, Thread,
+    ThreadNumber, ThreadState, WorktreeBinding,
 };
 
 /// Daemon liveness information.
@@ -197,4 +198,67 @@ pub struct WaitParams {
     pub since: Option<EventSeq>,
     /// Maximum wait in milliseconds.
     pub timeout_ms: u64,
+}
+
+/// One package revision with its package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptDetail {
+    /// Package metadata.
+    pub package: ScriptPackage,
+    /// Requested revision, including its source.
+    pub revision: ScriptRevision,
+}
+
+/// Parameters for `run_script`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunScriptParams {
+    /// Board name.
+    pub board: String,
+    /// Runnable package name.
+    pub name: String,
+    /// Revision to run, or `None` for the latest.
+    pub revision: Option<u32>,
+    /// Argument passed to the script's entry function.
+    pub args: serde_json::Value,
+    /// Lease proof for lease-guarded mutations on the proof's thread.
+    pub proof: Option<LeaseProof>,
+}
+
+/// Result of a committed script run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptRun {
+    /// Package that ran.
+    pub name: String,
+    /// Revision that ran.
+    pub revision: u32,
+    /// The script's result and the mutations that were committed.
+    pub plan: ScriptPlan,
+    /// Cards the plan posted.
+    pub cards_posted: Vec<Card>,
+}
+
+/// Parameters for `add_hook`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddHookParams {
+    /// Board name.
+    pub board: String,
+    /// Unique hook name on the board.
+    pub name: String,
+    /// Runnable package to run.
+    pub script_name: String,
+    /// Revision to pin, or `None` for the latest.
+    pub script_revision: Option<u32>,
+    /// Triggering event kind.
+    pub event_kind: String,
+    /// Channel the triggering event must belong to.
+    pub channel_filter: Option<String>,
+}
+
+/// Hooks on a board and their most recent runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookList {
+    /// Live hooks, ordered by name.
+    pub hooks: Vec<Hook>,
+    /// Most recent runs, newest first.
+    pub recent_runs: Vec<HookRun>,
 }

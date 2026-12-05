@@ -5,8 +5,9 @@ use std::fmt::Write as _;
 use serde::Serialize;
 use slateyard_api::{ActiveThreadStatus, ApiError, AttentionItem, DoctorCheck, Response};
 use slateyard_model::{
-    Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, LeaseAttempt, LeaseProof,
-    SessionHandle, SessionState, Thread, ThreadNumber, WorktreeBinding,
+    Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, Hook, HookRun, LeaseAttempt,
+    LeaseProof, ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle, SessionState, Thread,
+    ThreadNumber, WorktreeBinding,
 };
 
 use crate::duration::format_millis;
@@ -203,7 +204,145 @@ pub fn response_text(response: &Response) -> String {
             format!("backup written to {}", clean(destination))
         }
         Response::ShuttingDown => "daemon shutting down".to_owned(),
+        Response::ScriptPublished { revision } => published_text(revision),
+        Response::Scripts { scripts } => scripts_text(scripts),
+        Response::ScriptDetail { package, revision } => script_detail_text(package, revision),
+        Response::ScriptRan {
+            name,
+            revision,
+            plan,
+            cards_posted,
+        } => ran_text(name, *revision, plan, cards_posted),
+        Response::Hook { hook } => hook_text(hook),
+        Response::Hooks { hooks, recent_runs } => hooks_text(hooks, recent_runs),
+        Response::HookRemoved { name } => format!("removed hook {}", clean(name)),
     }
+}
+
+fn dependencies_text(revision: &ScriptRevision) -> String {
+    if revision.dependencies.is_empty() {
+        return "-".to_owned();
+    }
+    revision
+        .dependencies
+        .iter()
+        .map(|dependency| format!("{}@{}", clean(&dependency.name), dependency.revision))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn published_text(revision: &ScriptRevision) -> String {
+    format!(
+        "published {} revision {} ({})\ndigest: {}\nrequires: {}",
+        clean(&revision.name),
+        revision.revision,
+        revision.kind.as_str(),
+        clean(&revision.digest),
+        dependencies_text(revision)
+    )
+}
+
+fn scripts_text(scripts: &[ScriptPackage]) -> String {
+    let rows: Vec<_> = scripts
+        .iter()
+        .map(|package| {
+            vec![
+                clean(&package.name),
+                package.kind.as_str().to_owned(),
+                package.latest_revision.to_string(),
+            ]
+        })
+        .collect();
+    table_or("no scripts", &["NAME", "KIND", "LATEST"], &rows)
+}
+
+fn script_detail_text(package: &ScriptPackage, revision: &ScriptRevision) -> String {
+    format!(
+        "{} revision {} of {} ({}) by {}\ndigest: {}\nrequires: {}\n\n{}",
+        clean(&package.name),
+        revision.revision,
+        package.latest_revision,
+        package.kind.as_str(),
+        clean(&revision.author),
+        clean(&revision.digest),
+        dependencies_text(revision),
+        clean_block(&revision.source.replace('\t', "    "), "")
+    )
+}
+
+fn ran_text(name: &str, revision: u32, plan: &ScriptPlan, cards: &[Card]) -> String {
+    let mut text = format!(
+        "ran {}@{revision}: {} change(s) committed, {} card(s) posted",
+        clean(name),
+        plan.mutations.len(),
+        cards.len()
+    );
+    for card in cards {
+        let _ = write!(
+            text,
+            "\n  [{}] on thread {}  {}",
+            clean(&card.card_type),
+            card.thread_number,
+            card_body(&card.data)
+        );
+    }
+    let _ = write!(text, "\nresult: {}", compact(&plan.result));
+    text
+}
+
+fn hook_text(hook: &Hook) -> String {
+    let channel = hook
+        .channel_filter
+        .as_deref()
+        .map(|channel| format!(" in channel {}", clean(channel)))
+        .unwrap_or_default();
+    format!(
+        "hook {} runs {}@{} on {}{channel} (approved by {})",
+        clean(&hook.name),
+        clean(&hook.script_name),
+        hook.script_revision,
+        clean(&hook.event_kind),
+        clean(&hook.approved_by)
+    )
+}
+
+fn hooks_text(hooks: &[Hook], runs: &[HookRun]) -> String {
+    let rows: Vec<_> = hooks
+        .iter()
+        .map(|hook| {
+            vec![
+                clean(&hook.name),
+                clean(&hook.event_kind),
+                dash(hook.channel_filter.as_deref().map(clean)),
+                format!("{}@{}", clean(&hook.script_name), hook.script_revision),
+            ]
+        })
+        .collect();
+    let mut text = table_or("no hooks", &["NAME", "EVENT", "CHANNEL", "SCRIPT"], &rows);
+    if !runs.is_empty() {
+        let rows: Vec<_> = runs
+            .iter()
+            .map(|run| {
+                let hook = hooks
+                    .iter()
+                    .find(|hook| hook.id == run.hook_id)
+                    .map_or_else(|| clean(run.hook_id.as_str()), |hook| clean(&hook.name));
+                vec![
+                    hook,
+                    run.event_seq.to_string(),
+                    clean(&run.status),
+                    run.mutations_applied.to_string(),
+                    dash(run.error.as_deref().map(clean)),
+                ]
+            })
+            .collect();
+        let _ = write!(
+            text,
+            "\n\nrecent runs:\n{}",
+            table(&["HOOK", "EVENT", "STATUS", "CHANGES", "ERROR"], &rows)
+        );
+    }
+    text
 }
 
 /// Confirmation after adding or removing a label.
@@ -456,7 +595,7 @@ fn status_text(active: &[ActiveThreadStatus], attention: &[AttentionItem]) -> St
             .map(|item| {
                 vec![
                     clean(&item.board),
-                    item.thread.to_string(),
+                    dash(item.thread.map(|thread| thread.to_string())),
                     clean(&item.kind),
                     clean(&item.summary),
                 ]

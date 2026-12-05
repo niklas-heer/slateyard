@@ -1,6 +1,6 @@
 //! Status snapshots and event log queries.
 
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use serde_json::Value;
 use slateyard_model::{BoardEvent, BoardId, EventSeq};
 
@@ -29,7 +29,8 @@ impl BoardStore {
     /// Live leases, attention items, and the event cursor from one read snapshot.
     ///
     /// Attention items are `question` cards with no later card from a different actor in
-    /// the same thread, and `unresolved` effect intents.
+    /// the same thread, `unresolved` effect intents, and failed runs of live hooks that have
+    /// not succeeded since.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] for an unknown board filter.
@@ -90,7 +91,7 @@ impl BoardStore {
                 let text = data.get("text").and_then(Value::as_str).unwrap_or_default();
                 attention.push(AttentionItem {
                     board: board_name,
-                    thread: thread_number(number)?,
+                    thread: Some(thread_number(number)?),
                     kind: AttentionKind::Question,
                     summary: truncate(&format!("question from {actor}: {text}")),
                     created_at_ms,
@@ -120,7 +121,7 @@ impl BoardStore {
             for (board_name, number, kind, id, attempt_id, updated_at_ms) in unresolved_effects {
                 attention.push(AttentionItem {
                     board: board_name,
-                    thread: thread_number(number)?,
+                    thread: Some(thread_number(number)?),
                     kind: AttentionKind::UnresolvedEffect,
                     summary: format!(
                         "{kind} intent {id} for attempt {attempt_id} needs manual reconciliation"
@@ -128,6 +129,8 @@ impl BoardStore {
                     created_at_ms: updated_at_ms,
                 });
             }
+
+            attention.extend(failed_hook_runs(conn, board_param)?);
 
             Ok(StatusSnapshot {
                 cursor: current_cursor(conn)?,
@@ -225,4 +228,50 @@ impl BoardStore {
                 .collect()
         })
     }
+}
+
+/// Failed runs of live hooks with no later successful run of the same hook.
+fn failed_hook_runs(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<AttentionItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT b.name, e.thread_number, h.name, r.event_seq, e.kind, r.error, r.created_at_ms
+         FROM hook_runs r
+         JOIN hooks h ON h.id = r.hook_id
+         JOIN boards b ON b.id = h.board_id
+         JOIN events e ON e.seq = r.event_seq
+         WHERE r.status = 'failed' AND h.removed_at_ms IS NULL
+           AND (?1 IS NULL OR h.board_id = ?1)
+           AND NOT EXISTS (
+               SELECT 1 FROM hook_runs s
+               WHERE s.hook_id = r.hook_id AND s.status = 'succeeded' AND s.rowid > r.rowid)
+         ORDER BY r.rowid",
+    )?;
+    let rows = stmt
+        .query_map([board], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(
+            |(board_name, number, hook, seq, kind, error, created_at_ms)| {
+                Ok(AttentionItem {
+                    board: board_name,
+                    thread: number.map(thread_number).transpose()?,
+                    kind: AttentionKind::HookFailed,
+                    summary: truncate(&format!(
+                        "hook {hook} failed on {kind} (event {seq}): {}",
+                        error.as_deref().unwrap_or("unknown error")
+                    )),
+                    created_at_ms,
+                })
+            },
+        )
+        .collect()
 }

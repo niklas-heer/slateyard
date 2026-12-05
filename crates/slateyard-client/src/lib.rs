@@ -14,6 +14,7 @@ pub use paths::{
     parse_lease_proof, read_lease_proof,
 };
 pub use types::{
-    AttachInfo, BoardInit, CardPosted, ClaimParams, Claimed, InitBoardParams, Pong, PostCardParams,
-    Released, Renewed, StatusSnapshot, ThreadDetail, ThreadFilter, ThreadList, WaitParams,
+    AddHookParams, AttachInfo, BoardInit, CardPosted, ClaimParams, Claimed, HookList,
+    InitBoardParams, Pong, PostCardParams, Released, Renewed, RunScriptParams, ScriptDetail,
+    ScriptRun, StatusSnapshot, ThreadDetail, ThreadFilter, ThreadList, WaitParams,
 };

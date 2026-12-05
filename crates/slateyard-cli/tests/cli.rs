@@ -1002,3 +1002,155 @@ fn board_falls_back_to_the_git_repository() {
         Request::ListThreads { board, .. } if board == "from-git"
     ));
 }
+
+fn ran() -> Result<Response, ApiError> {
+    Ok(Response::ScriptRan {
+        name: "review.handoff".to_owned(),
+        revision: 2,
+        plan: slateyard_model::ScriptPlan {
+            result: json!({"ok": true}),
+            mutations: Vec::new(),
+        },
+        cards_posted: Vec::new(),
+    })
+}
+
+#[test]
+fn run_types_its_arguments_and_uses_the_worktree_proof() {
+    let sandbox = Sandbox::configured(vec![ran(), ran(), ran()]);
+    let worktree = sandbox.worktree_with_proof(&proof(42));
+    let printed = sandbox
+        .run_in(
+            &worktree,
+            &[
+                "run",
+                "review.handoff",
+                "--data",
+                r#"{"reviewer":"bob","thread":7}"#,
+                "--arg",
+                "thread=42",
+                "--arg",
+                "ok=true",
+                "--arg",
+                "summary=all done",
+            ],
+        )
+        .ok();
+    assert!(
+        printed.stdout.contains("ran review.handoff@2"),
+        "{printed:?}"
+    );
+    sandbox
+        .run_in(
+            &worktree,
+            &["run", "review.handoff", "--revision", "1", "--no-proof"],
+        )
+        .ok();
+    sandbox
+        .run_in(&worktree, &["run", "review.handoff", "--agent", "niklas"])
+        .ok();
+    sandbox.run(&["run", "x", "--arg", "novalue"]).exits(2);
+    sandbox
+        .run(&["run", "x", "--data", "[1]", "--arg", "a=1"])
+        .exits(2);
+
+    let requests = sandbox.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[0].request,
+        Request::RunScript {
+            board: "app".to_owned(),
+            name: "review.handoff".to_owned(),
+            revision: None,
+            args: json!({"reviewer": "bob", "thread": 42, "ok": true, "summary": "all done"}),
+            proof: Some(proof(42)),
+        }
+    );
+    assert_eq!(requests[0].actor.as_deref(), Some("claude-1"));
+    let Request::RunScript {
+        revision,
+        args,
+        proof: second,
+        ..
+    } = &requests[1].request
+    else {
+        panic!("expected run_script, got {:?}", requests[1]);
+    };
+    assert_eq!((*revision, args, second), (Some(1), &json!({}), &None));
+    // Another actor never borrows the worktree's proof.
+    let Request::RunScript { proof: third, .. } = &requests[2].request else {
+        panic!("expected run_script, got {:?}", requests[2]);
+    };
+    assert_eq!(third, &None);
+    assert_eq!(requests[2].actor.as_deref(), Some("niklas"));
+}
+
+#[test]
+fn script_publish_reads_the_file_and_hook_add_names_the_hook() {
+    let lint = ApiError::new(ErrorCode::LintFailed, "package failed checks").with_details(
+        json!({"kind": "lint_failed", "diagnostics": [{"line": 1, "col": 5, "rule": "stylua"}]}),
+    );
+    let sandbox = Sandbox::configured(vec![
+        Err(lint),
+        Ok(Response::Hook {
+            hook: slateyard_model::Hook {
+                id: slateyard_model::HookId::new("01J00000000000000000000HK1").expect("hook id"),
+                board_id: BoardId::new("b1").expect("board id"),
+                name: "notify-card.posted".to_owned(),
+                script_name: "notify".to_owned(),
+                script_revision: 1,
+                script_digest: "0".repeat(64),
+                event_kind: "card.posted".to_owned(),
+                channel_filter: Some("ops".to_owned()),
+                enabled: true,
+                approved_by: "niklas".to_owned(),
+                created_at_ms: 0,
+            },
+        }),
+    ]);
+    sandbox.write("handoff.lua", "return 1\n");
+    let failed = sandbox
+        .run(&[
+            "--json",
+            "script",
+            "publish",
+            "handoff.lua",
+            "--name",
+            "review.handoff",
+            "--library",
+        ])
+        .exits(2);
+    assert!(failed.stderr.contains(r#""line":1"#), "{failed:?}");
+    sandbox
+        .run(&[
+            "hook",
+            "add",
+            "notify",
+            "--on",
+            "card.posted",
+            "--channel",
+            "ops",
+        ])
+        .ok();
+    let requests = sandbox.requests();
+    assert_eq!(
+        requests[0].request,
+        Request::PublishScript {
+            board: "app".to_owned(),
+            name: "review.handoff".to_owned(),
+            kind: slateyard_model::ScriptKind::Library,
+            source: "return 1\n".to_owned(),
+        }
+    );
+    assert_eq!(
+        requests[1].request,
+        Request::AddHook {
+            board: "app".to_owned(),
+            name: "notify-card.posted".to_owned(),
+            script_name: "notify".to_owned(),
+            script_revision: None,
+            event_kind: "card.posted".to_owned(),
+            channel_filter: Some("ops".to_owned()),
+        }
+    );
+}

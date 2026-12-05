@@ -39,7 +39,14 @@ Identify yourself once, with a name nobody else uses: `export SLATEYARD_AGENT=<y
   arrives. Use it instead of polling, and pass the last `seq` you saw to `--since`.
 - `slateyard status` shows active leases and items waiting for a human.
 
-### Scripting
+### Lua scripts and hooks
+- `slateyard run review.handoff --arg thread=42 --arg summary="done"` runs a published
+  script. All of its changes commit together or not at all; inside your worktree it uses
+  your lease proof for that thread. `slateyard script list` shows what exists.
+- `slateyard script publish f.lua --name n [--library]` publishes a StyLua-formatted,
+  selene-clean script. `hook add <script> --on card.posted` runs one on every such event.
+
+### JSON and exit codes
 - Add `--json` to any command for JSON output. Errors go to stderr as
   `{"code":...,"message":...,"details":...}`.
 - Exit codes: 0 success, 1 error, 2 invalid usage or input, 3 conflict (for example
@@ -54,7 +61,7 @@ mod tests {
     #[test]
     fn guide_is_short_plain_text() {
         let lines = AGENT_GUIDE.lines().count();
-        assert!((30..=50).contains(&lines), "{lines} lines");
+        assert!((30..=55).contains(&lines), "{lines} lines");
         assert!(!AGENT_GUIDE.contains('\u{2014}'), "no em-dashes");
     }
 }

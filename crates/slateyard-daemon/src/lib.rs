@@ -2,7 +2,9 @@
 //!
 //! The daemon owns the board database through a single-writer actor thread, serves the
 //! newline-delimited JSON protocol from `slateyard-api` on a private Unix socket, and runs
-//! Git worktree and tmux effects outside every `SQLite` transaction.
+//! Git worktree and tmux effects outside every `SQLite` transaction. Lua scripts run in the
+//! confined `slateyard-lua-worker` against a read-only snapshot; their plans commit in one
+//! transaction, and a background dispatcher runs approved hooks on new events.
 
 mod config;
 mod error;
@@ -14,7 +16,7 @@ use std::future::Future;
 
 pub use config::{
     DATABASE_FILE, DEFAULT_SWEEP_INTERVAL_MS, DaemonArgs, DaemonConfig, FALLBACK_ACTOR,
-    WORKTREES_DIR, default_actor,
+    LUA_WORKER_BINARY, WORKTREES_DIR, default_actor, default_lua_worker,
 };
 pub use error::DaemonError;
 pub use server::{Daemon, MAX_REQUEST_BYTES};

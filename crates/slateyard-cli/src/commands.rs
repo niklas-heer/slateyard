@@ -9,18 +9,21 @@ use slateyard_api::{Request, Response};
 use slateyard_client::SlateyardClient;
 use slateyard_client::paths::REPO_CONFIG_FILE;
 use slateyard_model::{
-    AttachSpec, ErrorCode, EventSeq, LeaseProof, PROGRESS_CARD_TYPES, ThreadNumber,
+    AttachSpec, ErrorCode, EventSeq, LeaseProof, PROGRESS_CARD_TYPES, ScriptKind, ThreadNumber,
 };
 
 use crate::cli::{
-    BoardCommand, ChannelCommand, ClaimArgs, Cli, Command, DaemonCommand, PostArgs, ReleaseArgs,
-    RenewArgs, RunnerArg, SchemaCommand, ThreadCommand, WaitArgs, parse_thread,
+    BoardCommand, ChannelCommand, ClaimArgs, Cli, Command, DaemonCommand, HookCommand, PostArgs,
+    ReleaseArgs, RenewArgs, RunArgs, RunnerArg, SchemaCommand, ScriptCommand, ThreadCommand,
+    WaitArgs, parse_thread,
 };
 use crate::context::{Context, THREAD_ENV, env_text};
 use crate::error::CliError;
 use crate::{git, guide, output};
 
 const MAX_SCHEMA_FILE_BYTES: u64 = 1024 * 1024;
+/// Matches the daemon's limit on stored script sources.
+const MAX_SCRIPT_FILE_BYTES: u64 = 256 * 1024;
 /// Card types whose positional text becomes `{"text": ...}`.
 const TEXT_CARD_TYPES: &[&str] = &["note", "question"];
 
@@ -69,6 +72,9 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Command::Channel(command) => channel(&context, command),
         Command::Thread(command) => thread(&context, command),
         Command::Schema(command) => schema(&context, command),
+        Command::Run(args) => run_script(&context, args),
+        Command::Script(command) => script(&context, command),
+        Command::Hook(command) => hook(&context, command),
         Command::Daemon(command) => daemon(&context, &command),
     }
 }
@@ -562,10 +568,18 @@ fn schema(context: &Context, command: SchemaCommand) -> Result<Outcome, CliError
 }
 
 fn read_schema(path: &Path) -> Result<serde_json::Value, CliError> {
+    let bytes = read_capped(path, MAX_SCHEMA_FILE_BYTES)?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        CliError::invalid(format!("{} is not valid JSON: {error}", path.display()))
+    })
+}
+
+/// Read a file of at most `limit` bytes.
+fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, CliError> {
     let read = || -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         fs::File::open(path)?
-            .take(MAX_SCHEMA_FILE_BYTES.saturating_add(1))
+            .take(limit.saturating_add(1))
             .read_to_end(&mut bytes)?;
         Ok(bytes)
     };
@@ -575,14 +589,138 @@ fn read_schema(path: &Path) -> Result<serde_json::Value, CliError> {
             format!("cannot read {}: {error}", path.display()),
         )
     })?;
-    if u64::try_from(bytes.len()).map_or(true, |length| length > MAX_SCHEMA_FILE_BYTES) {
+    if u64::try_from(bytes.len()).map_or(true, |length| length > limit) {
         return Err(CliError::invalid(format!(
-            "{} is larger than {MAX_SCHEMA_FILE_BYTES} bytes",
+            "{} is larger than {limit} bytes",
             path.display()
         )));
     }
-    serde_json::from_slice(&bytes).map_err(|error| {
-        CliError::invalid(format!("{} is not valid JSON: {error}", path.display()))
+    Ok(bytes)
+}
+
+fn script(context: &Context, command: ScriptCommand) -> Result<Outcome, CliError> {
+    match command {
+        ScriptCommand::Publish {
+            file,
+            name,
+            library,
+        } => {
+            let path = context.cwd.join(file);
+            let source = String::from_utf8(read_capped(&path, MAX_SCRIPT_FILE_BYTES)?)
+                .map_err(|_| CliError::invalid(format!("{} is not UTF-8", path.display())))?;
+            let kind = if library {
+                ScriptKind::Library
+            } else {
+                ScriptKind::Runnable
+            };
+            on_board(context, |board| {
+                Ok(Request::PublishScript {
+                    board,
+                    name,
+                    kind,
+                    source,
+                })
+            })
+        }
+        ScriptCommand::List => on_board(context, |board| Ok(Request::ListScripts { board })),
+        ScriptCommand::Show { name, revision } => on_board(context, |board| {
+            Ok(Request::GetScript {
+                board,
+                name,
+                revision,
+            })
+        }),
+    }
+}
+
+/// The script argument: `--data` as the base object, then every `--arg` on top.
+fn script_args(args: &RunArgs) -> Result<serde_json::Value, CliError> {
+    let mut object = match &args.data {
+        Some(data) => match serde_json::from_str(data) {
+            Ok(serde_json::Value::Object(object)) => object,
+            Ok(other) if args.args.is_empty() => return Ok(other),
+            Ok(_) => {
+                return Err(CliError::invalid(
+                    "--arg needs --data to be a JSON object it can add keys to",
+                ));
+            }
+            Err(error) => {
+                return Err(CliError::invalid(format!(
+                    "--data is not valid JSON: {error}"
+                )));
+            }
+        },
+        None => serde_json::Map::new(),
+    };
+    for (key, value) in &args.args {
+        object.insert(key.clone(), value.clone());
+    }
+    Ok(serde_json::Value::Object(object))
+}
+
+/// Like `post`: a proof picked up from the worktree is attached only for the same actor and
+/// board. The daemon applies it only to mutations on the proof's own thread.
+fn run_proof(
+    context: &Context,
+    client: &SlateyardClient,
+    args: &RunArgs,
+    agent: Option<&str>,
+) -> Result<Option<LeaseProof>, CliError> {
+    if args.no_proof {
+        return Ok(None);
+    }
+    let Some(found) = context.find_proof(args.proof.as_deref())? else {
+        return Ok(None);
+    };
+    if !found.discovered {
+        return Ok(Some(found.proof));
+    }
+    let same_actor = agent.is_none_or(|agent| agent == found.proof.actor);
+    let applies = same_actor && context.proof_fits_board_flag(client, &found.proof)?;
+    Ok(applies.then_some(found.proof))
+}
+
+fn run_script(context: &Context, args: RunArgs) -> Result<Outcome, CliError> {
+    let input = script_args(&args)?;
+    let agent = context.explicit_agent()?;
+    let lookup = context.client(agent.clone());
+    let proof = run_proof(context, &lookup, &args, agent.as_deref())?;
+    let actor = agent.or_else(|| proof.as_ref().map(|proof| proof.actor.clone()));
+    let client = context.client(actor);
+    let board = context.board(&client, proof.as_ref())?;
+    send(
+        context,
+        &client,
+        Request::RunScript {
+            board,
+            name: args.name,
+            revision: args.revision,
+            args: input,
+            proof,
+        },
+    )
+}
+
+fn hook(context: &Context, command: HookCommand) -> Result<Outcome, CliError> {
+    on_board(context, |board| {
+        Ok(match command {
+            HookCommand::Add {
+                script_name,
+                event_kind,
+                name,
+                revision,
+                channel,
+            } => Request::AddHook {
+                board,
+                name: name.unwrap_or_else(|| format!("{script_name}-{event_kind}")),
+                script_name,
+                script_revision: revision,
+                event_kind,
+                channel_filter: channel,
+            },
+            HookCommand::List => Request::ListHooks { board },
+            HookCommand::Remove { name } => Request::RemoveHook { board, name },
+        })
     })
 }
 

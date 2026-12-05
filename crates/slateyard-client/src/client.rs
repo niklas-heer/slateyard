@@ -12,14 +12,15 @@ use slateyard_api::{
     ApiError, DoctorCheck, PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope,
 };
 use slateyard_model::{
-    Board, BoardEvent, CardSchema, Channel, ErrorCode, LeaseProof, RequestId, SchemaId, Thread,
-    ThreadNumber,
+    Board, BoardEvent, CardSchema, Channel, ErrorCode, Hook, LeaseProof, RequestId, SchemaId,
+    ScriptKind, ScriptPackage, ScriptRevision, Thread, ThreadNumber,
 };
 use thiserror::Error;
 
 use crate::types::{
-    AttachInfo, BoardInit, CardPosted, ClaimParams, Claimed, InitBoardParams, Pong, PostCardParams,
-    Released, Renewed, StatusSnapshot, ThreadDetail, ThreadFilter, ThreadList, WaitParams,
+    AddHookParams, AttachInfo, BoardInit, CardPosted, ClaimParams, Claimed, HookList,
+    InitBoardParams, Pong, PostCardParams, Released, Renewed, RunScriptParams, ScriptDetail,
+    ScriptRun, StatusSnapshot, ThreadDetail, ThreadFilter, ThreadList, WaitParams,
 };
 
 /// Largest response line the client accepts, excluding the terminating newline.
@@ -519,6 +520,140 @@ impl SlateyardClient {
         }
     }
 
+    /// Validate and publish the next revision of a Lua package.
+    ///
+    /// # Errors
+    /// See [`Self::call`]; format and lint failures carry `lint_failed` diagnostics.
+    pub fn publish_script(
+        &self,
+        board: &str,
+        name: &str,
+        kind: ScriptKind,
+        source: &str,
+    ) -> Result<ScriptRevision, ClientError> {
+        let request = Request::PublishScript {
+            board: board.to_owned(),
+            name: name.to_owned(),
+            kind,
+            source: source.to_owned(),
+        };
+        match self.call(request)? {
+            Response::ScriptPublished { revision } => Ok(revision),
+            other => Err(unexpected("script_published", &other)),
+        }
+    }
+
+    /// List the packages published on a board.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn list_scripts(&self, board: &str) -> Result<Vec<ScriptPackage>, ClientError> {
+        let request = Request::ListScripts {
+            board: board.to_owned(),
+        };
+        match self.call(request)? {
+            Response::Scripts { scripts } => Ok(scripts),
+            other => Err(unexpected("scripts", &other)),
+        }
+    }
+
+    /// Fetch one package revision (the latest when `revision` is `None`).
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn get_script(
+        &self,
+        board: &str,
+        name: &str,
+        revision: Option<u32>,
+    ) -> Result<ScriptDetail, ClientError> {
+        let request = Request::GetScript {
+            board: board.to_owned(),
+            name: name.to_owned(),
+            revision,
+        };
+        match self.call(request)? {
+            Response::ScriptDetail { package, revision } => Ok(ScriptDetail { package, revision }),
+            other => Err(unexpected("script_detail", &other)),
+        }
+    }
+
+    /// Run a runnable package and commit its plan atomically.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn run_script(&self, params: RunScriptParams) -> Result<ScriptRun, ClientError> {
+        let request = Request::RunScript {
+            board: params.board,
+            name: params.name,
+            revision: params.revision,
+            args: params.args,
+            proof: params.proof,
+        };
+        match self.call(request)? {
+            Response::ScriptRan {
+                name,
+                revision,
+                plan,
+                cards_posted,
+            } => Ok(ScriptRun {
+                name,
+                revision,
+                plan,
+                cards_posted,
+            }),
+            other => Err(unexpected("script_ran", &other)),
+        }
+    }
+
+    /// Register a hook pinned to a runnable revision.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn add_hook(&self, params: AddHookParams) -> Result<Hook, ClientError> {
+        let request = Request::AddHook {
+            board: params.board,
+            name: params.name,
+            script_name: params.script_name,
+            script_revision: params.script_revision,
+            event_kind: params.event_kind,
+            channel_filter: params.channel_filter,
+        };
+        match self.call(request)? {
+            Response::Hook { hook } => Ok(hook),
+            other => Err(unexpected("hook", &other)),
+        }
+    }
+
+    /// List the hooks on a board with their most recent runs.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn list_hooks(&self, board: &str) -> Result<HookList, ClientError> {
+        let request = Request::ListHooks {
+            board: board.to_owned(),
+        };
+        match self.call(request)? {
+            Response::Hooks { hooks, recent_runs } => Ok(HookList { hooks, recent_runs }),
+            other => Err(unexpected("hooks", &other)),
+        }
+    }
+
+    /// Remove a hook so it no longer runs; returns its name.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn remove_hook(&self, board: &str, name: &str) -> Result<String, ClientError> {
+        let request = Request::RemoveHook {
+            board: board.to_owned(),
+            name: name.to_owned(),
+        };
+        match self.call(request)? {
+            Response::HookRemoved { name } => Ok(name),
+            other => Err(unexpected("hook_removed", &other)),
+        }
+    }
+
     /// Post a typed card.
     ///
     /// # Errors
@@ -877,6 +1012,10 @@ const fn is_mutation(request: &Request) -> bool {
         | Request::RenewLease { .. }
         | Request::ReleaseLease { .. }
         | Request::Backup { .. }
+        | Request::PublishScript { .. }
+        | Request::RunScript { .. }
+        | Request::AddHook { .. }
+        | Request::RemoveHook { .. }
         | Request::Shutdown => true,
         Request::Ping
         | Request::ListBoards
@@ -887,6 +1026,9 @@ const fn is_mutation(request: &Request) -> bool {
         | Request::Status { .. }
         | Request::AttachInfo { .. }
         | Request::WaitEvent { .. }
+        | Request::ListScripts { .. }
+        | Request::GetScript { .. }
+        | Request::ListHooks { .. }
         | Request::Doctor => false,
     }
 }
@@ -913,6 +1055,13 @@ const fn expected_kind(request: &Request) -> &'static str {
         Request::Doctor => "doctor",
         Request::Backup { .. } => "backup_complete",
         Request::Shutdown => "shutting_down",
+        Request::PublishScript { .. } => "script_published",
+        Request::ListScripts { .. } => "scripts",
+        Request::GetScript { .. } => "script_detail",
+        Request::RunScript { .. } => "script_ran",
+        Request::AddHook { .. } => "hook",
+        Request::ListHooks { .. } => "hooks",
+        Request::RemoveHook { .. } => "hook_removed",
     }
 }
 
@@ -938,6 +1087,13 @@ const fn response_kind(response: &Response) -> &'static str {
         Response::Doctor { .. } => "doctor",
         Response::BackupComplete { .. } => "backup_complete",
         Response::ShuttingDown => "shutting_down",
+        Response::ScriptPublished { .. } => "script_published",
+        Response::Scripts { .. } => "scripts",
+        Response::ScriptDetail { .. } => "script_detail",
+        Response::ScriptRan { .. } => "script_ran",
+        Response::Hook { .. } => "hook",
+        Response::Hooks { .. } => "hooks",
+        Response::HookRemoved { .. } => "hook_removed",
     }
 }
 

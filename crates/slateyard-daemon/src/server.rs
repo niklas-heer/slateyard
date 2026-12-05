@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use slateyard_api::{ApiError, PROTOCOL_VERSION, Request, RequestEnvelope, ResponseEnvelope};
 use slateyard_core::{BoardStore, SystemClock};
-use slateyard_model::SystemIdSource;
+use slateyard_model::{Clock, SystemIdSource};
 use slateyard_workbench::{TmuxBackend, WorktreeManager};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -60,12 +60,10 @@ impl Daemon {
         prepare_socket(&config.socket_path)?;
 
         let db_path = config.db_path.clone();
+        let clock = Arc::new(SystemClock::new());
+        let store_clock: Arc<dyn Clock> = Arc::<SystemClock>::clone(&clock);
         let store = tokio::task::spawn_blocking(move || {
-            BoardStore::open(
-                &db_path,
-                Arc::new(SystemClock::new()),
-                Arc::new(SystemIdSource),
-            )
+            BoardStore::open(&db_path, store_clock, Arc::new(SystemIdSource))
         })
         .await
         .map_err(|error| DaemonError::Internal(format!("database open task failed: {error}")))?
@@ -88,6 +86,9 @@ impl Daemon {
             proofs_dir: config.proofs_dir.clone(),
             socket_path: config.socket_path.clone(),
             default_actor: config.default_actor.clone(),
+            db_path: config.db_path.clone(),
+            clock,
+            lua_worker: config.lua_worker.clone(),
         }));
         service
             .recover()
@@ -108,6 +109,7 @@ impl Daemon {
             socket = %config.socket_path.display(),
             db = %config.db_path.display(),
             tmux_socket = %config.tmux_socket,
+            lua_worker = %config.lua_worker.display(),
             "slateyard daemon listening"
         );
         Ok(Self {
@@ -148,6 +150,7 @@ impl Daemon {
             sweep_interval,
             shutdown.subscribe(),
         ));
+        let mut hooks = tokio::spawn(hook_loop(Arc::clone(&service), shutdown.subscribe()));
         let mut connections = JoinSet::new();
         tokio::pin!(stop);
         loop {
@@ -192,6 +195,15 @@ impl Daemon {
         if let Err(error) = sweeper.await {
             tracing::warn!(%error, "sweeper task failed");
         }
+        // A hook run in flight finishes within its worker timeout; give up after the grace.
+        match tokio::time::timeout(SHUTDOWN_GRACE, &mut hooks).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "hook dispatcher task failed"),
+            Err(_) => {
+                hooks.abort();
+                let _ = hooks.await;
+            }
+        }
         // Dropping the last handle ends the store thread, which closes the database.
         drop(service);
         tokio::task::spawn_blocking(move || store_thread.join())
@@ -220,6 +232,28 @@ async fn sweep_loop(
         }
         if *stopping.borrow() {
             return;
+        }
+    }
+}
+
+/// Run hooks for new events whenever the event cursor moves, until shutdown.
+async fn hook_loop(service: Arc<Service>, mut stopping: watch::Receiver<bool>) {
+    let mut cursor = service.cursor_feed();
+    loop {
+        if *stopping.borrow() {
+            return;
+        }
+        cursor.borrow_and_update();
+        if let Err(error) = service.dispatch_hooks().await {
+            tracing::warn!(error = %error.message, "hook dispatch failed");
+        }
+        tokio::select! {
+            changed = cursor.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            _ = stopping.changed() => return,
         }
     }
 }

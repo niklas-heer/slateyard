@@ -22,6 +22,9 @@ pub const WORKTREES_DIR: &str = "worktrees";
 /// Actor used for human requests when neither the request nor `USER` names one.
 pub const FALLBACK_ACTOR: &str = "human";
 
+/// File name of the confined Lua worker executable.
+pub const LUA_WORKER_BINARY: &str = "slateyard-lua-worker";
+
 /// Flags accepted by `slateyard-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
@@ -54,6 +57,10 @@ pub struct DaemonArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub sweep_interval_ms: u64,
+    /// Confined Lua worker executable [default: `slateyard-lua-worker` next to this daemon,
+    /// then on `PATH`]
+    #[arg(long, value_name = "PATH")]
+    pub lua_worker: Option<PathBuf>,
 }
 
 /// Fully resolved daemon configuration with absolute paths.
@@ -75,6 +82,8 @@ pub struct DaemonConfig {
     pub sweep_interval: Duration,
     /// Actor used for requests that do not name one.
     pub default_actor: String,
+    /// Confined Lua worker executable.
+    pub lua_worker: PathBuf,
 }
 
 impl DaemonArgs {
@@ -101,6 +110,10 @@ impl DaemonArgs {
                 .unwrap_or_else(|| default_data_dir().join(WORKTREES_DIR)),
         )?;
         let tmux_config = self.tmux_config.as_deref().map(absolute).transpose()?;
+        let lua_worker = match self.lua_worker {
+            Some(path) => absolute(&path)?,
+            None => default_lua_worker(),
+        };
         Ok(DaemonConfig {
             proofs_dir: proofs_dir_for(&db_path),
             socket_path,
@@ -110,6 +123,7 @@ impl DaemonArgs {
             tmux_config,
             sweep_interval: Duration::from_millis(self.sweep_interval_ms),
             default_actor: default_actor(std::env::var_os("USER")),
+            lua_worker,
         })
     }
 }
@@ -122,6 +136,28 @@ fn proofs_dir_for(db_path: &Path) -> PathBuf {
     let mut name = stem;
     name.push("-proofs");
     db_path.with_file_name(name)
+}
+
+/// The Lua worker next to the running daemon, else the first one on `PATH`, else the bare
+/// name (which `doctor` then reports as missing).
+///
+/// The worker runs with a cleared environment, so the path is resolved here rather than by
+/// the child's own `PATH` lookup.
+#[must_use]
+pub fn default_lua_worker() -> PathBuf {
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(LUA_WORKER_BINARY)))
+        .filter(|candidate| candidate.is_file());
+    sibling
+        .or_else(|| {
+            std::env::var_os("PATH").and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|dir| dir.join(LUA_WORKER_BINARY))
+                    .find(|candidate| candidate.is_absolute() && candidate.is_file())
+            })
+        })
+        .unwrap_or_else(|| PathBuf::from(LUA_WORKER_BINARY))
 }
 
 /// The login name from `USER` when it is a non-blank string, else [`FALLBACK_ACTOR`].
@@ -168,6 +204,8 @@ mod tests {
             "/dev/null",
             "--sweep-interval-ms",
             "50",
+            "--lua-worker",
+            "/opt/sy/worker",
         ])
         .expect("parse");
         let config = args.resolve().expect("resolve");
@@ -178,6 +216,7 @@ mod tests {
         assert_eq!(config.tmux_socket, "test");
         assert_eq!(config.tmux_config, Some(PathBuf::from("/dev/null")));
         assert_eq!(config.sweep_interval, Duration::from_millis(50));
+        assert_eq!(config.lua_worker, PathBuf::from("/opt/sy/worker"));
     }
 
     #[test]

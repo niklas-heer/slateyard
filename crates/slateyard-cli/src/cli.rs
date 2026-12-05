@@ -98,6 +98,14 @@ pub enum Command {
     /// Manage card schemas
     #[command(subcommand)]
     Schema(SchemaCommand),
+    /// Run a published Lua script and commit its changes atomically
+    Run(RunArgs),
+    /// Publish and inspect Lua scripts
+    #[command(subcommand)]
+    Script(ScriptCommand),
+    /// Run approved scripts automatically on board events
+    #[command(subcommand)]
+    Hook(HookCommand),
     /// Manage the background daemon
     #[command(subcommand)]
     Daemon(DaemonCommand),
@@ -220,6 +228,84 @@ pub struct WaitArgs {
     /// Give up after this long
     #[arg(long, value_name = "DURATION", default_value = "60s", value_parser = parse_duration)]
     pub timeout: Duration,
+}
+
+/// Arguments of `run`.
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Runnable script name, for example review.handoff
+    pub name: String,
+    /// Revision to run (defaults to the latest)
+    #[arg(long, value_name = "N")]
+    pub revision: Option<u32>,
+    /// Script argument; integers and true/false are typed, anything else is a string
+    /// (repeatable)
+    #[arg(long = "arg", value_name = "KEY=VALUE", value_parser = parse_script_arg)]
+    pub args: Vec<(String, serde_json::Value)>,
+    /// Base argument object as JSON; --arg values override its keys
+    #[arg(long, value_name = "JSON")]
+    pub data: Option<String>,
+    /// Lease proof: a file path or inline JSON
+    #[arg(long, value_name = "PATH|JSON", conflicts_with = "no_proof")]
+    pub proof: Option<String>,
+    /// Do not pick up a lease proof from the worktree
+    #[arg(long)]
+    pub no_proof: bool,
+}
+
+/// `script` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum ScriptCommand {
+    /// Check and publish a Lua file as the next revision of a script
+    Publish {
+        /// Lua 5.4 source file (must be StyLua-formatted and pass selene)
+        file: PathBuf,
+        /// Script name, for example review.handoff
+        #[arg(long, value_name = "NAME")]
+        name: String,
+        /// Publish a library other scripts `require` instead of a runnable script
+        #[arg(long)]
+        library: bool,
+    },
+    /// List published scripts
+    List,
+    /// Show a script revision and its source
+    Show {
+        /// Script name
+        name: String,
+        /// Revision (defaults to the latest)
+        #[arg(long, value_name = "N")]
+        revision: Option<u32>,
+    },
+}
+
+/// `hook` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum HookCommand {
+    /// Run a script whenever a board event of one kind happens
+    Add {
+        /// Runnable script to run
+        script_name: String,
+        /// Triggering event kind, for example card.posted or lease.expired
+        #[arg(long = "on", value_name = "EVENT_KIND")]
+        event_kind: String,
+        /// Hook name (defaults to <script>-<event>)
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Script revision to pin (defaults to the latest)
+        #[arg(long, value_name = "N")]
+        revision: Option<u32>,
+        /// Only events in this channel
+        #[arg(long, value_name = "NAME")]
+        channel: Option<String>,
+    },
+    /// List hooks and their recent runs
+    List,
+    /// Stop a hook from running
+    Remove {
+        /// Hook name
+        name: String,
+    },
 }
 
 /// `board` subcommands.
@@ -360,6 +446,23 @@ pub fn parse_thread(text: &str) -> Result<ThreadNumber, String> {
         .ok_or_else(|| format!("`{text}` is not a thread number (a positive integer such as 42)"))
 }
 
+/// Parse `key=value`, typing integers and booleans.
+pub fn parse_script_arg(text: &str) -> Result<(String, serde_json::Value), String> {
+    let (key, value) = text
+        .split_once('=')
+        .filter(|(key, _)| !key.is_empty())
+        .ok_or_else(|| format!("`{text}` is not KEY=VALUE"))?;
+    let typed = match value {
+        "true" => serde_json::Value::Bool(true),
+        "false" => serde_json::Value::Bool(false),
+        _ => value.parse::<i64>().map_or_else(
+            |_| serde_json::Value::String(value.to_owned()),
+            serde_json::Value::from,
+        ),
+    };
+    Ok((key.to_owned(), typed))
+}
+
 fn parse_request_id(text: &str) -> Result<RequestId, String> {
     RequestId::new(text).map_err(|error| error.to_string())
 }
@@ -377,5 +480,26 @@ mod tests {
     #[test]
     fn grammar_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn script_args_are_typed() {
+        let parsed = |text: &str| parse_script_arg(text).map(|(_, value)| value);
+        assert_eq!(parsed("thread=1"), Ok(serde_json::json!(1)));
+        assert_eq!(parsed("n=-3"), Ok(serde_json::json!(-3)));
+        assert_eq!(parsed("ok=true"), Ok(serde_json::json!(true)));
+        assert_eq!(parsed("ok=false"), Ok(serde_json::json!(false)));
+        assert_eq!(
+            parsed("summary=all done"),
+            Ok(serde_json::json!("all done"))
+        );
+        assert_eq!(parsed("expr=a=b"), Ok(serde_json::json!("a=b")));
+        assert_eq!(parsed("empty="), Ok(serde_json::json!("")));
+        assert_eq!(
+            parse_script_arg("thread=1").map(|(key, _)| key),
+            Ok("thread".to_owned())
+        );
+        assert!(parse_script_arg("novalue").is_err());
+        assert!(parse_script_arg("=1").is_err());
     }
 }

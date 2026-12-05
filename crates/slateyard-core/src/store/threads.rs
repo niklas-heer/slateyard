@@ -1,9 +1,10 @@
 //! Threads, labels, and cards.
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 use slateyard_model::{
-    AttemptId, Card, CardId, PROGRESS_CARD_TYPES, SchemaId, ThreadId, ThreadNumber, ThreadState,
+    AttemptId, BoardId, Card, CardId, ClockReading, PROGRESS_CARD_TYPES, SchemaId, Thread,
+    ThreadId, ThreadNumber, ThreadState,
 };
 
 use super::BoardStore;
@@ -42,7 +43,7 @@ fn add_label(
 }
 
 /// Body of [`BoardStore::post_card`] inside the write transaction.
-fn post_in_tx(
+pub(super) fn post_in_tx(
     tx: &Transaction<'_>,
     env: &TxEnv<'_>,
     input: &PostCard,
@@ -134,6 +135,79 @@ fn post_in_tx(
     })
 }
 
+/// Threads on a board matching `filter`, ordered by number.
+pub(super) fn query_threads(
+    conn: &Connection,
+    board_id: &BoardId,
+    filter: &ThreadFilter,
+    now: &ClockReading,
+) -> CoreResult<Vec<Thread>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {THREAD_COLUMNS} FROM {THREAD_FROM}
+         WHERE t.board_id = ?1
+           AND (?2 IS NULL OR c.name = ?2)
+           AND (?3 IS NULL OR t.state = ?3)
+           AND (?4 IS NULL OR EXISTS (
+                SELECT 1 FROM thread_labels l WHERE l.thread_id = t.id AND l.label = ?4))
+         ORDER BY t.number"
+    ))?;
+    let raws = stmt
+        .query_map(
+            params![
+                board_id.as_str(),
+                filter.channel,
+                filter.state.map(ThreadState::as_str),
+                filter.label,
+            ],
+            thread_from_row,
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    raws.into_iter()
+        .map(|raw| build_thread(conn, &thread_from_raw(raw)?, now))
+        .collect()
+}
+
+/// Body of [`BoardStore::label_thread`] inside the write transaction.
+pub(super) fn label_in_tx(
+    tx: &Transaction<'_>,
+    env: &TxEnv<'_>,
+    input: &LabelThread,
+) -> CoreResult<Thread> {
+    let board = board_by_name(tx, &input.board)?;
+    let row = thread_row(tx, &board.id, input.thread)?;
+    let changed = if input.add {
+        add_label(tx, env, &row.id, board.id.as_str(), &input.label)?
+    } else {
+        tx.execute(
+            "DELETE FROM thread_labels WHERE thread_id = ?1 AND label = ?2",
+            params![row.id.as_str(), input.label],
+        )? > 0
+    };
+    if changed {
+        tx.execute(
+            "UPDATE threads SET updated_at_ms = ?2 WHERE id = ?1",
+            params![row.id.as_str(), env.now.utc_ms],
+        )?;
+        insert_event(
+            tx,
+            &env.now,
+            &NewEvent::thread(
+                if input.add {
+                    "thread.labeled"
+                } else {
+                    "thread.unlabeled"
+                },
+                &row,
+                env.actor,
+                row.id.as_str(),
+                json!({ "label": input.label }),
+            ),
+        )?;
+    }
+    let row = thread_row(tx, &board.id, input.thread)?;
+    build_thread(tx, &row, &env.now)
+}
+
 impl BoardStore {
     /// Open a new thread in a channel with the next board-local number.
     ///
@@ -144,7 +218,7 @@ impl BoardStore {
         &mut self,
         ctx: &WriteContext,
         input: &CreateThread,
-    ) -> CoreResult<slateyard_model::Thread> {
+    ) -> CoreResult<Thread> {
         let title = input.title.trim();
         if title.is_empty() || title.len() > MAX_TITLE_BYTES || title.chars().any(char::is_control)
         {
@@ -212,32 +286,8 @@ impl BoardStore {
     pub fn list_threads(&self, board: &str, filter: &ThreadFilter) -> CoreResult<ThreadList> {
         self.read(|conn, now| {
             let board = board_by_name(conn, board)?;
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {THREAD_COLUMNS} FROM {THREAD_FROM}
-                 WHERE t.board_id = ?1
-                   AND (?2 IS NULL OR c.name = ?2)
-                   AND (?3 IS NULL OR t.state = ?3)
-                   AND (?4 IS NULL OR EXISTS (
-                        SELECT 1 FROM thread_labels l WHERE l.thread_id = t.id AND l.label = ?4))
-                 ORDER BY t.number"
-            ))?;
-            let raws = stmt
-                .query_map(
-                    params![
-                        board.id.as_str(),
-                        filter.channel,
-                        filter.state.map(ThreadState::as_str),
-                        filter.label,
-                    ],
-                    thread_from_row,
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            let threads = raws
-                .into_iter()
-                .map(|raw| build_thread(conn, &thread_from_raw(raw)?, now))
-                .collect::<CoreResult<Vec<_>>>()?;
             Ok(ThreadList {
-                threads,
+                threads: query_threads(conn, &board.id, filter, now)?,
                 cursor: current_cursor(conn)?,
             })
         })
@@ -270,46 +320,10 @@ impl BoardStore {
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] for an unknown board or thread.
-    pub fn label_thread(
-        &mut self,
-        ctx: &WriteContext,
-        input: &LabelThread,
-    ) -> CoreResult<slateyard_model::Thread> {
+    pub fn label_thread(&mut self, ctx: &WriteContext, input: &LabelThread) -> CoreResult<Thread> {
         validate_label(&input.label)?;
         self.write(ctx, "label_thread", input, |tx, env| {
-            let board = board_by_name(tx, &input.board)?;
-            let row = thread_row(tx, &board.id, input.thread)?;
-            let changed = if input.add {
-                add_label(tx, env, &row.id, board.id.as_str(), &input.label)?
-            } else {
-                tx.execute(
-                    "DELETE FROM thread_labels WHERE thread_id = ?1 AND label = ?2",
-                    params![row.id.as_str(), input.label],
-                )? > 0
-            };
-            if changed {
-                tx.execute(
-                    "UPDATE threads SET updated_at_ms = ?2 WHERE id = ?1",
-                    params![row.id.as_str(), env.now.utc_ms],
-                )?;
-                insert_event(
-                    tx,
-                    &env.now,
-                    &NewEvent::thread(
-                        if input.add {
-                            "thread.labeled"
-                        } else {
-                            "thread.unlabeled"
-                        },
-                        &row,
-                        env.actor,
-                        row.id.as_str(),
-                        json!({ "label": input.label }),
-                    ),
-                )?;
-            }
-            let row = thread_row(tx, &board.id, input.thread)?;
-            build_thread(tx, &row, &env.now)
+            label_in_tx(tx, env, input)
         })
     }
 

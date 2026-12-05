@@ -4,9 +4,13 @@
 //! serializable so an identical retry can return the saved response unchanged.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
 use slateyard_model::{
-    AttemptId, Board, Card, Channel, EffectIntent, Epoch, EventSeq, InstanceId, LeaseAttempt,
-    LeaseProof, RequestId, RunnerKind, SchemaId, Thread, ThreadNumber, ThreadState,
+    AttemptId, Board, BoardEvent, Card, Channel, EffectIntent, Epoch, EventSeq, Hook, HookId,
+    HookRun, InstanceId, LeaseAttempt, LeaseProof, LockedDependency, ProposedMutation, RequestId,
+    RunnerKind, SchemaId, ScriptKind, ScriptPackage, ScriptPlan, ScriptRevision, Thread,
+    ThreadNumber, ThreadState,
 };
 
 use crate::error::{CoreError, CoreResult};
@@ -408,6 +412,8 @@ pub enum AttentionKind {
     Question,
     /// An external effect whose outcome could not be verified.
     UnresolvedEffect,
+    /// A hook run failed or its plan was rejected.
+    HookFailed,
 }
 
 impl AttentionKind {
@@ -417,6 +423,7 @@ impl AttentionKind {
         match self {
             Self::Question => "question",
             Self::UnresolvedEffect => "unresolved_effect",
+            Self::HookFailed => "hook_failed",
         }
     }
 }
@@ -426,8 +433,8 @@ impl AttentionKind {
 pub struct AttentionItem {
     /// Board name.
     pub board: String,
-    /// Thread number.
-    pub thread: ThreadNumber,
+    /// Thread number, when the item belongs to a thread.
+    pub thread: Option<ThreadNumber>,
     /// Category.
     pub kind: AttentionKind,
     /// Human-readable summary.
@@ -472,4 +479,171 @@ impl Default for EventQuery {
             limit: 100,
         }
     }
+}
+
+/// Publish a checked Lua package revision.
+///
+/// The caller (the daemon) runs the formatting, lint, and dependency checks from
+/// `slateyard-lua` first; the store re-verifies the digest and every locked dependency
+/// before allocating the next revision number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishScript {
+    /// Board name.
+    pub board: String,
+    /// Package name.
+    pub name: String,
+    /// Runnable entry point or importable library.
+    pub kind: ScriptKind,
+    /// Exact Lua source.
+    pub source: String,
+    /// SHA-256 hex digest of `source`.
+    pub digest: String,
+    /// Digest-locked transitive dependencies, sorted by name.
+    pub dependencies: Vec<LockedDependency>,
+}
+
+/// A package and one of its revisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptDetail {
+    /// Package metadata.
+    pub package: ScriptPackage,
+    /// Requested revision.
+    pub revision: ScriptRevision,
+}
+
+/// A runnable revision with the exact library revisions it was locked against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptBundle {
+    /// Package metadata.
+    pub package: ScriptPackage,
+    /// Entry revision.
+    pub revision: ScriptRevision,
+    /// Locked library revisions, in the order of `revision.dependencies`.
+    pub libraries: Vec<ScriptRevision>,
+}
+
+/// Approve a hook pinned to an exact runnable revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddHook {
+    /// Board name.
+    pub board: String,
+    /// Unique hook name on the board.
+    pub name: String,
+    /// Runnable package to run.
+    pub script_name: String,
+    /// Revision to pin, or `None` for the latest.
+    pub script_revision: Option<u32>,
+    /// Event kind that triggers the hook.
+    pub event_kind: String,
+    /// Optional channel the triggering event must belong to.
+    pub channel_filter: Option<String>,
+}
+
+/// Hooks on a board and their most recent runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookList {
+    /// Active hooks ordered by name.
+    pub hooks: Vec<Hook>,
+    /// Most recent runs, newest first.
+    pub recent_runs: Vec<HookRun>,
+}
+
+/// Which hooks caused an event, through how many hook runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CausalAncestry {
+    /// Number of hook runs in the causal chain (`0` for events caused directly by a caller).
+    pub depth: u32,
+    /// Hooks along the causal chain, oldest first.
+    pub hooks: Vec<HookId>,
+}
+
+/// An event together with its causal ancestry, as seen by the hook dispatcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookEvent {
+    /// The event.
+    pub event: BoardEvent,
+    /// Hooks that led to it.
+    pub ancestry: CausalAncestry,
+}
+
+/// The hook run a plan belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookTrigger {
+    /// Hook being run.
+    pub hook_id: HookId,
+    /// Triggering event.
+    pub event_seq: EventSeq,
+    /// Ancestry of the triggering event; the plan's events extend it with this hook.
+    pub ancestry: CausalAncestry,
+}
+
+/// Commit a script plan atomically.
+///
+/// The serialized fields identify the caller's request and form the idempotency fingerprint,
+/// so a retry with the same request ID returns the first outcome even though a re-run of the
+/// script may produce a different plan. The skipped fields carry the plan itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyScriptPlan {
+    /// Board name.
+    pub board: String,
+    /// Package name.
+    pub script_name: String,
+    /// Revision the caller asked for (`None` meant the latest).
+    pub requested_revision: Option<u32>,
+    /// Arguments the script ran with.
+    pub args: serde_json::Value,
+    /// Caller lease proof, used only for mutations on the proof's thread.
+    pub proof: Option<LeaseProof>,
+    /// Revision that actually ran.
+    #[serde(skip)]
+    pub script_revision: u32,
+    /// Digest of the revision that ran.
+    #[serde(skip)]
+    pub script_digest: String,
+    /// JSON value the script returned.
+    #[serde(skip)]
+    pub result: serde_json::Value,
+    /// Proposed mutations, committed in order.
+    #[serde(skip)]
+    pub mutations: Vec<ProposedMutation>,
+    /// Schema revision each card type was validated against before the write lock; a
+    /// mismatch inside the transaction rejects the plan so the caller can retry.
+    #[serde(skip)]
+    pub pinned_schemas: BTreeMap<String, SchemaId>,
+    /// Set when a hook runs the plan: it then acts as a non-holder identity that can never
+    /// renew or release a lease.
+    #[serde(skip)]
+    pub hook: Option<HookTrigger>,
+    /// Event cursor of the snapshot the script read.
+    #[serde(skip)]
+    pub snapshot_cursor: Option<EventSeq>,
+}
+
+impl ApplyScriptPlan {
+    /// Whether the plan runs as a hook.
+    #[must_use]
+    pub const fn is_hook(&self) -> bool {
+        self.hook.is_some()
+    }
+}
+
+/// Outcome of a committed plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanApplied {
+    /// Package name.
+    pub script_name: String,
+    /// Revision that ran.
+    pub script_revision: u32,
+    /// The committed plan.
+    pub plan: ScriptPlan,
+    /// Cards created by the plan, in order.
+    pub cards: Vec<Card>,
+    /// Attempts closed by `ReleaseLease` mutations.
+    pub released: Vec<LeaseAttempt>,
+    /// Effect intents enqueued by those releases (runner stops) for the caller to dispatch.
+    pub effects: Vec<EffectIntent>,
+    /// Causal ID stamped on every event the plan emitted.
+    pub causal_id: String,
+    /// The recorded hook run, when the plan ran as a hook.
+    pub hook_run: Option<HookRun>,
 }

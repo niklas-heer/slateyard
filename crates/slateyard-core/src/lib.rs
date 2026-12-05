@@ -14,11 +14,12 @@ pub mod types;
 
 pub use clock::SystemClock;
 pub use error::{CoreError, CoreResult};
-pub use store::{BoardStore, SCHEMA_VERSION};
+pub use store::{BoardStore, MAX_HOOK_RUN_PAGE, ReadSnapshot, SCHEMA_VERSION};
 pub use types::{
-    ActiveLease, AddSchema, Admission, AttemptRecord, AttentionItem, AttentionKind, BoardInit,
-    CardPosted, ClaimThread, Claimed, CreateChannel, CreateThread, EventQuery, InitBoard,
-    LabelThread, PostCard, ReconcileReport, ReleaseLease, Released, RenewLease, Renewed,
-    RestoreReport, SYSTEM_ACTOR, StatusSnapshot, SweepReport, ThreadDetail, ThreadFilter,
-    ThreadList, WriteContext,
+    ActiveLease, AddHook, AddSchema, Admission, ApplyScriptPlan, AttemptRecord, AttentionItem,
+    AttentionKind, BoardInit, CardPosted, CausalAncestry, ClaimThread, Claimed, CreateChannel,
+    CreateThread, EventQuery, HookEvent, HookList, HookTrigger, InitBoard, LabelThread,
+    PlanApplied, PostCard, PublishScript, ReconcileReport, ReleaseLease, Released, RenewLease,
+    Renewed, RestoreReport, SYSTEM_ACTOR, ScriptBundle, ScriptDetail, StatusSnapshot, SweepReport,
+    ThreadDetail, ThreadFilter, ThreadList, WriteContext,
 };

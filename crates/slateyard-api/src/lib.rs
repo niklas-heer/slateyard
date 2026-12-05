@@ -2,9 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 use slateyard_model::{
-    AttachSpec, AttemptId, Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, EventSeq,
-    InstanceId, LeaseAttempt, LeaseProof, RequestId, RunnerKind, SchemaId, SessionHandle,
-    SessionState, Thread, ThreadNumber, ThreadState, WorktreeBinding,
+    AttachSpec, AttemptId, Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, EventSeq, Hook,
+    HookRun, InstanceId, LeaseAttempt, LeaseProof, RequestId, RunnerKind, SchemaId, ScriptKind,
+    ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle, SessionState, Thread, ThreadNumber,
+    ThreadState, WorktreeBinding,
 };
 
 /// Wire protocol version.
@@ -102,7 +103,7 @@ impl ApiError {
     }
 }
 
-/// Wire RPC request variants for Release 0.1.
+/// Wire RPC request variants for Releases 0.1 and 0.2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -293,6 +294,77 @@ pub enum Request {
     },
     /// Gracefully stop the daemon (leaving running tmux sessions intact).
     Shutdown,
+    /// Check and publish a new immutable Lua package revision.
+    PublishScript {
+        /// Board name.
+        board: String,
+        /// Package name (for example, `review.handoff`).
+        name: String,
+        /// Runnable entry point or importable library.
+        kind: ScriptKind,
+        /// Lua 5.4 source, exactly as it should be stored.
+        source: String,
+    },
+    /// List the Lua packages published on a board.
+    ListScripts {
+        /// Board name.
+        board: String,
+    },
+    /// Fetch one package revision (the latest when `revision` is `None`).
+    GetScript {
+        /// Board name.
+        board: String,
+        /// Package name.
+        name: String,
+        /// Revision number, or `None` for the latest.
+        #[serde(default)]
+        revision: Option<u32>,
+    },
+    /// Run a runnable package and commit its proposed mutations atomically.
+    RunScript {
+        /// Board name.
+        board: String,
+        /// Package name.
+        name: String,
+        /// Revision number, or `None` for the latest.
+        #[serde(default)]
+        revision: Option<u32>,
+        /// Argument passed to the script's entry function.
+        #[serde(default)]
+        args: serde_json::Value,
+        /// Optional lease proof for lease-guarded mutations on the proof's thread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<LeaseProof>,
+    },
+    /// Approve a hook that runs a pinned runnable revision on matching board events.
+    AddHook {
+        /// Board name.
+        board: String,
+        /// Unique hook name on the board.
+        name: String,
+        /// Runnable package to run.
+        script_name: String,
+        /// Revision to pin, or `None` for the latest.
+        #[serde(default)]
+        script_revision: Option<u32>,
+        /// Event kind that triggers the hook (for example, `lease.expired`).
+        event_kind: String,
+        /// Optional channel the triggering event must belong to.
+        #[serde(default)]
+        channel_filter: Option<String>,
+    },
+    /// List a board's hooks and their recent runs.
+    ListHooks {
+        /// Board name.
+        board: String,
+    },
+    /// Remove a hook so it no longer runs.
+    RemoveHook {
+        /// Board name.
+        board: String,
+        /// Hook name.
+        name: String,
+    },
 }
 
 /// Summary of an item requiring human attention.
@@ -300,9 +372,9 @@ pub enum Request {
 pub struct AttentionItem {
     /// Board name.
     pub board: String,
-    /// Board-local thread number.
-    pub thread: ThreadNumber,
-    /// Category (`question`, `expired_dirty`, `unresolved_effect`).
+    /// Board-local thread number, when the item belongs to a thread.
+    pub thread: Option<ThreadNumber>,
+    /// Category (`question`, `unresolved_effect`, `hook_failed`).
     pub kind: String,
     /// Human-readable summary.
     pub summary: String,
@@ -321,7 +393,7 @@ pub struct DoctorCheck {
     pub detail: String,
 }
 
-/// Wire RPC response variants for Release 0.1.
+/// Wire RPC response variants for Releases 0.1 and 0.2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Response {
@@ -462,6 +534,51 @@ pub enum Response {
     },
     /// Shutdown acknowledgement.
     ShuttingDown,
+    /// Newly published package revision.
+    ScriptPublished {
+        /// The immutable revision, including its locked dependency graph.
+        revision: ScriptRevision,
+    },
+    /// Packages on a board.
+    Scripts {
+        /// Packages ordered by name.
+        scripts: Vec<ScriptPackage>,
+    },
+    /// One package revision.
+    ScriptDetail {
+        /// Package metadata.
+        package: ScriptPackage,
+        /// Requested revision.
+        revision: ScriptRevision,
+    },
+    /// Outcome of a committed script run.
+    ScriptRan {
+        /// Package name.
+        name: String,
+        /// Revision that ran.
+        revision: u32,
+        /// Script result and the mutations that were committed.
+        plan: ScriptPlan,
+        /// Cards created by the plan, in order.
+        cards_posted: Vec<Card>,
+    },
+    /// Created hook.
+    Hook {
+        /// Hook metadata, pinned to an exact revision and digest.
+        hook: Hook,
+    },
+    /// Hooks on a board.
+    Hooks {
+        /// Active hooks ordered by name.
+        hooks: Vec<Hook>,
+        /// Most recent hook runs, newest first.
+        recent_runs: Vec<HookRun>,
+    },
+    /// Removal acknowledgement.
+    HookRemoved {
+        /// Removed hook name.
+        name: String,
+    },
 }
 
 /// Active thread and observed runner state returned in [`Response::Status`].
