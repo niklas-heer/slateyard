@@ -22,7 +22,7 @@ use slateyard_api::{
 use slateyard_client::SlateyardClient;
 use slateyard_model::{
     APPROVAL_APPROVED, APPROVAL_PENDING, AttemptId, Board, BoardEvent, BoardId, Card, CardId,
-    ChannelId, Epoch, ErrorCode, EventSeq, Hook, HookId, HookRun, HookRunId, InstanceId,
+    Channel, ChannelId, Epoch, ErrorCode, EventSeq, Hook, HookId, HookRun, HookRunId, InstanceId,
     LatchrunSessionInfo, LeaseSummary, RunnerKind, Schedule, ScheduleId, ScheduleMode, ScheduleRun,
     ScheduleRunId, ScheduleSpec, SchemaId, ScriptId, ScriptKind, ScriptPackage, ScriptRevisionId,
     SessionHandle, SessionState, Thread, ThreadId, ThreadNumber, ThreadState, WorktreeBinding,
@@ -35,7 +35,9 @@ use slateyard_ui::automations::StarterStatus;
 use slateyard_ui::cards::{self, CardView};
 use slateyard_ui::lease::Urgency;
 use slateyard_ui::state::{
-    Connection, SnapshotRequest, StateFilter, Tab, ThreadRef, UiState, load_snapshot,
+    ActivityFilter, ClaimFilter, Connection, GroupBy, KpiSummary, NewThreadDraft, NewThreadRequest,
+    ProjectIndicator, SnapshotRequest, StateFilter, Tab, ThreadRef, UiState, default_channel,
+    load_snapshot, open_new_thread, parse_labels,
 };
 
 const PING_CURSOR: u64 = 40;
@@ -436,6 +438,44 @@ fn append_events(log: &Mutex<Vec<FleetEvent>>, count: u64) {
     }
 }
 
+/// Channels of a fixture project: alpha has `general`, beta does not, unknown projects have
+/// none.
+fn channels(board: &str) -> Vec<Channel> {
+    let channel = |name: &str, created_at_ms: i64| Channel {
+        id: ChannelId::new(format!("C-{board}-{name}")).unwrap(),
+        board_id: BoardId::new(format!("B-{board}")).unwrap(),
+        name: name.to_owned(),
+        default_schema_id: None,
+        created_at_ms,
+    };
+    match board {
+        "alpha" => vec![channel("docs", 1), channel("general", 2)],
+        "beta" => vec![channel("frontend", 3), channel("backend", 1)],
+        _ => Vec::new(),
+    }
+}
+
+/// The `create_thread` reply: thread 11 of `board`, as the daemon would open it.
+fn created_thread(board: &str, channel: &str, title: &str, labels: &[String]) -> Response {
+    let mut thread = thread(&ThreadSpec {
+        board: "new",
+        number: 11,
+        channel: "new",
+        title: "new",
+        state: ThreadState::Open,
+        lease: None,
+        labels: &[],
+    });
+    thread.board_id = BoardId::new(format!("B-{board}")).unwrap();
+    channel.clone_into(&mut thread.channel_name);
+    title.clone_into(&mut thread.title);
+    labels.clone_into(&mut thread.labels);
+    Response::Thread {
+        thread,
+        created: Some(true),
+    }
+}
+
 /// Mock daemon state shared with the tests.
 #[derive(Default)]
 struct Mock {
@@ -510,6 +550,40 @@ fn list_fleet_threads(
     }
 }
 
+/// Every active lease, the attention items, and one Latchrun session.
+fn status_response(cursor: EventSeq) -> Response {
+    let active = fleet_threads()
+        .into_iter()
+        .filter(|item| item.thread.active_lease.is_some())
+        .map(|item| {
+            let has_session = item
+                .thread
+                .active_lease
+                .as_ref()
+                .is_some_and(|lease| lease.session.is_some());
+            ActiveThreadStatus {
+                board: item.board,
+                session_state: has_session.then_some(SessionState::Exited { code: Some(1) }),
+                session_preview: has_session.then(|| "$ cargo test\nok".to_owned()),
+                thread: item.thread,
+            }
+        })
+        .collect();
+    Response::Status {
+        cursor,
+        active,
+        attention: attention(),
+        latchrun_sessions: vec![LatchrunSessionInfo {
+            name: "work".to_owned(),
+            state: "active".to_owned(),
+            unattended: true,
+            command_scope: "exact".to_owned(),
+            cache_expires_at: None,
+            sandbox_state: None,
+        }],
+    }
+}
+
 /// Answer one request the way the daemon would for the two fixture projects.
 fn respond(mock: &Mock, request: &Request) -> Result<Response, ApiError> {
     let cursor = EventSeq::new(READ_CURSOR);
@@ -526,39 +600,7 @@ fn respond(mock: &Mock, request: &Request) -> Result<Response, ApiError> {
             boards,
             limit,
         } => Ok(list_fleet_threads(*state, boards, *limit, cursor)),
-        Request::Status { .. } => {
-            let active = fleet_threads()
-                .into_iter()
-                .filter(|item| item.thread.active_lease.is_some())
-                .map(|item| {
-                    let has_session = item
-                        .thread
-                        .active_lease
-                        .as_ref()
-                        .is_some_and(|lease| lease.session.is_some());
-                    ActiveThreadStatus {
-                        board: item.board,
-                        session_state: has_session
-                            .then_some(SessionState::Exited { code: Some(1) }),
-                        session_preview: has_session.then(|| "$ cargo test\nok".to_owned()),
-                        thread: item.thread,
-                    }
-                })
-                .collect();
-            Ok(Response::Status {
-                cursor,
-                active,
-                attention: attention(),
-                latchrun_sessions: vec![LatchrunSessionInfo {
-                    name: "work".to_owned(),
-                    state: "active".to_owned(),
-                    unattended: true,
-                    command_scope: "exact".to_owned(),
-                    cache_expires_at: None,
-                    sandbox_state: None,
-                }],
-            })
-        }
+        Request::Status { .. } => Ok(status_response(cursor)),
         Request::GetThread { board, thread, .. } => fleet_threads()
             .into_iter()
             .find(|item| &item.board == board && item.thread.number == *thread)
@@ -583,6 +625,16 @@ fn respond(mock: &Mock, request: &Request) -> Result<Response, ApiError> {
                 package("S-std1", None, "std.finish"),
             ],
         }),
+        Request::ListChannels { board } => Ok(Response::Channels {
+            channels: channels(board),
+        }),
+        Request::CreateThread {
+            board,
+            channel,
+            title,
+            labels,
+            ..
+        } => Ok(created_thread(board, channel, title, labels)),
         Request::ListHooks { .. } => Ok(hooks_response()),
         Request::ListSchedules { .. } => Ok(schedules_response()),
         Request::ListEvents {
@@ -1476,4 +1528,428 @@ fn typed_cards_render_specialized_summaries() {
     };
     assert!(pretty.contains("\"ns\": 12"));
     assert_eq!(cards::summary(&custom), r#"{ "name": "claim", "ns": 12 }"#);
+}
+
+fn group_shape(state: &UiState, now: Instant) -> Vec<(String, Vec<String>)> {
+    state
+        .thread_groups(now)
+        .into_iter()
+        .map(|group| {
+            (
+                group.label,
+                group
+                    .rows
+                    .iter()
+                    .map(|row| format!("{}#{}", row.board, row.number))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn touch(state: &mut UiState, board: &str, value: u64, updated_at_ms: i64) {
+    let item = state
+        .snapshot
+        .threads
+        .iter_mut()
+        .find(|item| item.board == board && item.thread.number == number(value))
+        .unwrap();
+    item.thread.updated_at_ms = updated_at_ms;
+}
+
+#[test]
+fn claim_filter_narrows_rows_locally() {
+    let mut loaded = loaded(None);
+    let now = loaded.started_at;
+    let request = loaded.state.snapshot_request();
+    assert_eq!(loaded.state.claim_filter, ClaimFilter::All);
+    assert_eq!(
+        ClaimFilter::ALL.map(ClaimFilter::label),
+        ["any", "claimed", "unclaimed"]
+    );
+
+    loaded.state.set_claim_filter(ClaimFilter::Claimed);
+    assert_eq!(
+        thread_refs(&loaded.state, now),
+        ["beta#7", "beta#8", "alpha#2"]
+    );
+    loaded.state.set_claim_filter(ClaimFilter::Unclaimed);
+    assert_eq!(thread_refs(&loaded.state, now), ["alpha#3"]);
+    assert_eq!(
+        loaded.state.snapshot_request(),
+        request,
+        "the claim filter never reloads"
+    );
+
+    // Done and cancelled threads hold no lease, so `claimed` empties them.
+    loaded.state.set_state_filter(StateFilter::All);
+    loaded.refresh();
+    assert_eq!(
+        thread_refs(&loaded.state, now),
+        ["alpha#3", "beta#9", "beta#10"]
+    );
+    loaded.state.set_claim_filter(ClaimFilter::Claimed);
+    assert_eq!(thread_refs(&loaded.state, now).len(), 3);
+    loaded.state.set_claim_filter(ClaimFilter::All);
+    assert_eq!(thread_refs(&loaded.state, now).len(), 6);
+}
+
+#[test]
+fn grouping_orders_groups_by_recency_then_name() {
+    let mut loaded = loaded(None);
+    let now = loaded.started_at;
+    assert_eq!(loaded.state.group_by, GroupBy::Recent);
+    assert_eq!(
+        GroupBy::ALL.map(GroupBy::label),
+        ["recent", "by project", "by channel"]
+    );
+    let recent = loaded.state.thread_groups(now);
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent.first().unwrap().key, None);
+    assert_eq!(recent.first().unwrap().rows.len(), 4);
+
+    // Every fixture thread was updated at the same instant, so names break the tie.
+    loaded.state.set_group_by(GroupBy::Project);
+    assert_eq!(
+        group_shape(&loaded.state, now),
+        [
+            (
+                "alpha".to_owned(),
+                vec!["alpha#2".to_owned(), "alpha#3".to_owned()]
+            ),
+            (
+                "beta".to_owned(),
+                vec!["beta#7".to_owned(), "beta#8".to_owned()]
+            ),
+        ]
+    );
+    loaded.state.set_group_by(GroupBy::Channel);
+    let labels: Vec<String> = group_shape(&loaded.state, now)
+        .into_iter()
+        .map(|(label, _)| label)
+        .collect();
+    assert_eq!(labels, ["#backend", "#docs", "#frontend"]);
+    let keys: Vec<Option<String>> = loaded
+        .state
+        .thread_groups(now)
+        .into_iter()
+        .map(|group| group.key)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            Some("backend".to_owned()),
+            Some("docs".to_owned()),
+            Some("frontend".to_owned())
+        ]
+    );
+
+    // The most recently updated group comes first.
+    touch(&mut loaded.state, "beta", 8, 50);
+    let labels: Vec<String> = group_shape(&loaded.state, now)
+        .into_iter()
+        .map(|(label, _)| label)
+        .collect();
+    assert_eq!(labels, ["#frontend", "#backend", "#docs"]);
+    loaded.state.set_group_by(GroupBy::Project);
+    let shape = group_shape(&loaded.state, now);
+    assert_eq!(shape.first().unwrap().0, "beta");
+
+    // Grouping composes with the claim filter and drops empty groups.
+    loaded.state.set_claim_filter(ClaimFilter::Unclaimed);
+    assert_eq!(
+        group_shape(&loaded.state, now),
+        [("alpha".to_owned(), vec!["alpha#3".to_owned()])]
+    );
+}
+
+#[test]
+fn kpi_summary_counts_the_workspace_within_the_project_chips() {
+    let mut loaded = loaded(None);
+    assert_eq!(
+        loaded.state.kpi_summary(),
+        KpiSummary {
+            active_leases: 3,
+            open_threads: 4,
+            unclaimed_threads: 1,
+            attention: 4,
+            automations_active: 2,
+            pending_approvals: 2,
+            active_projects: 2,
+            total_projects: 2,
+            projects_count_open_threads: true,
+        }
+    );
+
+    // The search narrows rows, never the pulse.
+    loaded.state.search_query = "nothing matches this".to_owned();
+    assert_eq!(loaded.state.kpi_summary().active_leases, 3);
+    loaded.state.search_query.clear();
+
+    // Done threads cannot tell which projects have open work, so only leases count.
+    loaded.state.set_state_filter(StateFilter::Done);
+    loaded.refresh();
+    let done = loaded.state.kpi_summary();
+    assert_eq!(
+        done.open_threads, 4,
+        "the daemon counts open threads anyway"
+    );
+    assert!(!done.projects_count_open_threads);
+    assert_eq!((done.active_projects, done.total_projects), (2, 2));
+
+    // One chip: leases, threads, attention, and automations narrow to it, while workspace
+    // items still count.
+    loaded.state.set_state_filter(StateFilter::Open);
+    loaded.state.toggle_project("alpha");
+    loaded.refresh();
+    assert_eq!(
+        loaded.state.kpi_summary(),
+        KpiSummary {
+            active_leases: 1,
+            open_threads: 2,
+            unclaimed_threads: 1,
+            attention: 2,
+            automations_active: 1,
+            pending_approvals: 2,
+            active_projects: 1,
+            total_projects: 1,
+            projects_count_open_threads: true,
+        }
+    );
+}
+
+fn indicator(state: &UiState, name: &str) -> ProjectIndicator {
+    state
+        .project_indicators()
+        .into_iter()
+        .find(|indicator| indicator.name == name)
+        .unwrap()
+}
+
+#[test]
+fn project_chips_show_live_dots_and_only_honest_open_counts() {
+    let mut loaded = loaded(None);
+    let alpha = indicator(&loaded.state, "alpha");
+    assert_eq!(
+        alpha,
+        ProjectIndicator {
+            name: "alpha".to_owned(),
+            selected: false,
+            leases: 1,
+            open_threads: Some(2),
+        }
+    );
+    assert!(alpha.live());
+    assert_eq!(alpha.open_badge(), Some(2));
+    let beta = indicator(&loaded.state, "beta");
+    assert_eq!((beta.leases, beta.open_threads), (2, Some(2)));
+
+    // `all` still lists every open thread, so the counts hold.
+    loaded.state.set_state_filter(StateFilter::All);
+    loaded.refresh();
+    assert_eq!(indicator(&loaded.state, "beta").open_threads, Some(2));
+
+    // Done or cancelled lists cannot count open threads: no pill, never a false zero. The
+    // live dot comes from the status read and stays.
+    for filter in [StateFilter::Done, StateFilter::Cancelled] {
+        loaded.state.set_state_filter(filter);
+        loaded.refresh();
+        for name in ["alpha", "beta"] {
+            let chip = indicator(&loaded.state, name);
+            assert_eq!(chip.open_threads, None, "{name} under {filter:?}");
+            assert_eq!(chip.open_badge(), None);
+            assert!(chip.live());
+        }
+    }
+
+    // A project outside the loaded selection has no count either.
+    loaded.state.set_state_filter(StateFilter::Open);
+    loaded.state.toggle_project("alpha");
+    loaded.refresh();
+    let alpha = indicator(&loaded.state, "alpha");
+    assert!(alpha.selected);
+    assert_eq!(alpha.open_threads, Some(2));
+    let beta = indicator(&loaded.state, "beta");
+    assert!(!beta.selected);
+    assert_eq!(beta.open_threads, None);
+    assert_eq!(beta.leases, 2);
+
+    // A list cut by the daemon's limit cannot count either.
+    loaded.state.snapshot.thread_total = 5_000;
+    assert_eq!(indicator(&loaded.state, "alpha").open_threads, None);
+
+    // A known zero shows no pill and an idle project shows no dot.
+    let idle = ProjectIndicator {
+        name: "idle".to_owned(),
+        selected: false,
+        leases: 0,
+        open_threads: Some(0),
+    };
+    assert!(!idle.live());
+    assert_eq!(idle.open_badge(), None);
+}
+
+#[test]
+fn activity_filter_keeps_one_category_of_events() {
+    let mut loaded = loaded(None);
+    loaded.mock.events.lock().unwrap().extend([
+        fleet_event(1, Some("alpha"), "card.posted", Some(2)),
+        fleet_event(2, Some("alpha"), "lease.claimed", Some(2)),
+        fleet_event(3, Some("beta"), "thread.created", Some(7)),
+        fleet_event(4, Some("beta"), "hook.failed", None),
+        fleet_event(5, None, "schedule.tick", None),
+        fleet_event(6, None, "script.published", None),
+        fleet_event(7, Some("beta"), "label.added", Some(7)),
+    ]);
+    loaded.sync_activity();
+    let kinds = |state: &UiState| -> Vec<String> {
+        state
+            .visible_activity()
+            .iter()
+            .map(|event| event.event.kind.clone())
+            .collect()
+    };
+    assert_eq!(loaded.state.activity_filter, ActivityFilter::All);
+    assert_eq!(kinds(&loaded.state).len(), 7);
+    assert_eq!(
+        ActivityFilter::ALL.map(ActivityFilter::label),
+        ["all", "cards", "leases", "automations"]
+    );
+    for (filter, expected) in [
+        (ActivityFilter::Cards, vec!["card.posted"]),
+        (
+            ActivityFilter::Leases,
+            vec!["thread.created", "lease.claimed"],
+        ),
+        (
+            ActivityFilter::Automations,
+            vec!["script.published", "schedule.tick", "hook.failed"],
+        ),
+    ] {
+        loaded.state.set_activity_filter(filter);
+        assert_eq!(kinds(&loaded.state), expected, "{filter:?}");
+    }
+
+    // The category composes with the project chips (which restart the feed) and the search.
+    loaded.state.toggle_project("alpha");
+    loaded.sync_activity();
+    loaded.state.set_activity_filter(ActivityFilter::Leases);
+    assert_eq!(kinds(&loaded.state), ["lease.claimed"]);
+    loaded.state.search_query = "nothing".to_owned();
+    assert!(kinds(&loaded.state).is_empty());
+
+    assert!(!ActivityFilter::Cards.matches("cards.weird"));
+    assert!(!ActivityFilter::Leases.matches("leases"));
+    assert!(ActivityFilter::All.matches("anything"));
+}
+
+#[test]
+fn new_thread_drafts_validate_and_pick_the_default_project() {
+    let mut state = loaded(None).state;
+    assert_eq!(state.default_new_thread_project().as_deref(), Some("alpha"));
+    state.toggle_project("beta");
+    assert_eq!(state.default_new_thread_project().as_deref(), Some("beta"));
+    state.toggle_project("alpha");
+    assert_eq!(
+        state.default_new_thread_project().as_deref(),
+        Some("alpha"),
+        "several chips fall back to the first project"
+    );
+    assert!(!state.composer_open);
+    assert_eq!(
+        UiState::new(None, Instant::now()).default_new_thread_project(),
+        None
+    );
+
+    let draft = NewThreadDraft {
+        project: " beta ".to_owned(),
+        title: "  Fix the chips ".to_owned(),
+        channel: " #frontend ".to_owned(),
+        labels: "ui, bug,,ui , ".to_owned(),
+    };
+    assert_eq!(
+        draft.request(),
+        Ok(NewThreadRequest {
+            board: "beta".to_owned(),
+            channel: Some("frontend".to_owned()),
+            title: "Fix the chips".to_owned(),
+            labels: vec!["ui".to_owned(), "bug".to_owned()],
+        })
+    );
+    let blank_channel = NewThreadDraft {
+        channel: "  ".to_owned(),
+        ..draft.clone()
+    };
+    assert_eq!(blank_channel.request().unwrap().channel, None);
+    let untitled = NewThreadDraft {
+        title: "   ".to_owned(),
+        ..draft.clone()
+    };
+    assert_eq!(untitled.request(), Err("A title is required.".to_owned()));
+    let homeless = NewThreadDraft {
+        project: String::new(),
+        ..draft
+    };
+    assert_eq!(homeless.request(), Err("Pick a project.".to_owned()));
+    assert!(parse_labels("").is_empty());
+    assert_eq!(parse_labels(" a ,b,a"), ["a", "b"]);
+}
+
+#[test]
+fn opening_a_new_thread_resolves_a_blank_channel() {
+    let loaded = loaded(None);
+    let client = &loaded.client;
+    let request = |board: &str, channel: Option<&str>| NewThreadRequest {
+        board: board.to_owned(),
+        channel: channel.map(str::to_owned),
+        title: "Fix the chips".to_owned(),
+        labels: vec!["ui".to_owned()],
+    };
+    assert_eq!(
+        default_channel(&channels("alpha")).as_deref(),
+        Some("general")
+    );
+    assert_eq!(
+        default_channel(&channels("beta")).as_deref(),
+        Some("backend")
+    );
+    assert_eq!(default_channel(&[]), None);
+
+    let thread = open_new_thread(client, &request("alpha", None)).unwrap();
+    assert_eq!(thread.channel_name, "general");
+    assert_eq!(thread.title, "Fix the chips");
+    assert_eq!(thread.labels, ["ui"]);
+    let thread = open_new_thread(client, &request("beta", None)).unwrap();
+    assert_eq!(thread.channel_name, "backend");
+    let thread = open_new_thread(client, &request("beta", Some("frontend"))).unwrap();
+    assert_eq!(thread.channel_name, "frontend");
+    let error = open_new_thread(client, &request("ghost", None)).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::NotFound);
+
+    let calls: Vec<String> = loaded
+        .mock
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|request| match request {
+            Request::ListChannels { board } => Some(format!("channels {board}")),
+            Request::CreateThread { board, channel, .. } => {
+                Some(format!("create {board}/{channel}"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "channels alpha",
+            "create alpha/general",
+            "channels beta",
+            "create beta/backend",
+            "create beta/frontend",
+            "channels ghost",
+        ],
+        "a named channel skips the lookup, and no project means no thread"
+    );
 }

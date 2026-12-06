@@ -1270,6 +1270,18 @@ pub const STARTER_AUTOMATIONS: &[StarterAutomation] = &[
         cron: Some("0 8 * * 1"),
         schedule_mode: Some(ScheduleMode::WorkspaceDigest),
     },
+    StarterAutomation {
+        name: "std.automation_audit",
+        title: "Weekly automation audit",
+        description: "Every week, read every project and report recurring labels and channels, \
+                      flagged threads, and done threads with unresolved flags, as concrete \
+                      opportunities for a hook, schedule, or workspace script.",
+        kind: StarterKind::Schedule,
+        event_kind: None,
+        card_type_filter: None,
+        cron: Some("0 10 * * 0"),
+        schedule_mode: Some(ScheduleMode::WorkspaceDigest),
+    },
 ];
 
 /// Board mutation proposed by a Lua script, validated and committed by the daemon.

@@ -212,11 +212,11 @@ fn scripts_publish_lint_and_commit_plans_atomically() {
     let Response::Scripts { scripts: listed } = listed else {
         panic!("expected scripts, got {listed:?}");
     };
-    // The six starter `std.*` scripts are seeded next to the two published here.
+    // The seven starter `std.*` scripts are seeded next to the two published here.
     let mut names: Vec<_> = listed.iter().map(|package| package.name.as_str()).collect();
     names.retain(|name| !name.starts_with("std."));
     assert_eq!(names, vec!["lib.cards", "review.handoff"]);
-    assert_eq!(listed.len(), 8);
+    assert_eq!(listed.len(), 9);
 
     // (2) Unformatted and lint-failing sources are refused with positioned diagnostics.
     for (file, source, rule) in [
@@ -776,6 +776,7 @@ fn starter_scripts_are_seeded_checked_previewed_and_finish_a_thread() {
         "std.lease_expired_triage",
         "std.stale_sweep",
         "std.maintenance_digest",
+        "std.automation_audit",
     ] {
         assert!(seeded.iter().any(|name| name == script), "{seeded:?}");
     }
@@ -890,4 +891,59 @@ fn starter_scripts_are_seeded_checked_previewed_and_finish_a_thread() {
     let detail = client.get_thread("fin", one).expect("thread");
     assert!(detail.thread.active_lease.is_none());
     assert_eq!(detail.thread.state, slateyard_model::ThreadState::Done);
+
+    // The automation audit reads every project and reports recurring work, changing nothing.
+    for (title, labels) in [
+        ("Bump serde", vec!["deps", "needs-review"]),
+        ("Bump tokio", vec!["deps"]),
+        ("Bump clap", vec!["deps"]),
+    ] {
+        client
+            .create_thread(
+                "fin",
+                "general",
+                title,
+                labels.into_iter().map(str::to_owned).collect(),
+            )
+            .expect("create thread");
+    }
+    let cursor = client.ping().expect("ping").cursor;
+    let audit = harness.cli(
+        &cli,
+        &root,
+        &["--board", "fin", "script", "run", "std.automation_audit"],
+    );
+    let Response::ScriptRan {
+        plan,
+        mutations_applied,
+        ..
+    } = audit
+    else {
+        panic!("expected script_ran, got {audit:?}");
+    };
+    assert_eq!(mutations_applied, 0);
+    assert!(plan.mutations.is_empty(), "{plan:?}");
+    assert_eq!(
+        client.ping().expect("ping").cursor,
+        cursor,
+        "a report writes nothing"
+    );
+    let report = plan.result;
+    assert_eq!(report["project_count"], json!(1));
+    assert_eq!(
+        report["projects"]["fin"],
+        json!({ "open": 3, "done": 1, "leased": 0, "unclaimed": 3 })
+    );
+    assert_eq!(
+        report["top_labels"][0],
+        json!({ "name": "deps", "count": 3 })
+    );
+    assert_eq!(report["flagged"]["needs-review"], json!(["fin#2"]));
+    let kinds: Vec<_> = report["opportunities"]
+        .as_array()
+        .expect("opportunities")
+        .iter()
+        .map(|item| item["kind"].as_str().expect("kind"))
+        .collect();
+    assert_eq!(kinds, ["channel_triage", "label_hook", "review_digest"]);
 }

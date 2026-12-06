@@ -9,21 +9,24 @@
 //! snapshot's `remaining_ms` and the instant it loaded, so a single shared tick animates
 //! every bar without asking the daemon again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use slateyard_api::{ActiveThreadStatus, AttentionItem, FleetEvent, FleetThread};
+use slateyard_api::{ActiveThreadStatus, ApiError, AttentionItem, FleetEvent, FleetThread};
 use slateyard_client::{ClientError, ScriptDetail, SlateyardClient, ThreadDetail};
 use slateyard_model::{
-    APPROVAL_PENDING, AttachSpec, Board, ErrorCode, EventSeq, Hook, HookId, HookRun,
+    APPROVAL_PENDING, AttachSpec, Board, Channel, ErrorCode, EventSeq, Hook, HookId, HookRun,
     LatchrunSessionInfo, LeaseSummary, RunnerKind, STD_SCRIPT_PREFIX, Schedule, ScheduleId,
-    ScheduleRun, ScriptPackage, SessionState, ThreadNumber, ThreadState,
+    ScheduleRun, ScriptPackage, SessionState, Thread, ThreadNumber, ThreadState,
 };
 
 use crate::activity::ActivityFeed;
 use crate::automations::{self, AutomationPreview, StarterCard};
 use crate::format;
 use crate::lease;
+
+/// Channel a new thread goes to when the composer names none and the project has it.
+pub const DEFAULT_CHANNEL: &str = "general";
 
 /// Maximum threads the Overview reads across the selected projects.
 pub const FLEET_THREAD_LIMIT: u32 = 1_000;
@@ -120,6 +123,112 @@ impl StateFilter {
     }
 }
 
+/// Lease filter on the Overview thread list, applied locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClaimFilter {
+    /// Claimed and unclaimed threads.
+    #[default]
+    All,
+    /// Only threads with an active lease.
+    Claimed,
+    /// Only threads without an active lease.
+    Unclaimed,
+}
+
+impl ClaimFilter {
+    /// Filters in display order.
+    pub const ALL: [Self; 3] = [Self::All, Self::Claimed, Self::Unclaimed];
+
+    /// Filter label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "any",
+            Self::Claimed => "claimed",
+            Self::Unclaimed => "unclaimed",
+        }
+    }
+
+    /// Whether a thread with (`true`) or without (`false`) an active lease passes.
+    #[must_use]
+    pub const fn matches(self, claimed: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Claimed => claimed,
+            Self::Unclaimed => !claimed,
+        }
+    }
+}
+
+/// How the Overview groups its thread rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GroupBy {
+    /// One list, most recently updated first.
+    #[default]
+    Recent,
+    /// One group per project.
+    Project,
+    /// One group per channel name.
+    Channel,
+}
+
+impl GroupBy {
+    /// Groupings in display order.
+    pub const ALL: [Self; 3] = [Self::Recent, Self::Project, Self::Channel];
+
+    /// Toggle label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "recent",
+            Self::Project => "by project",
+            Self::Channel => "by channel",
+        }
+    }
+}
+
+/// Category filter on the Overview's live activity feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActivityFilter {
+    /// Every event the feed keeps.
+    #[default]
+    All,
+    /// `card.*` events.
+    Cards,
+    /// `lease.*` and `thread.*` events.
+    Leases,
+    /// `hook.*`, `schedule.*`, and `script.*` events.
+    Automations,
+}
+
+impl ActivityFilter {
+    /// Filters in display order.
+    pub const ALL: [Self; 4] = [Self::All, Self::Cards, Self::Leases, Self::Automations];
+
+    /// Pill label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Cards => "cards",
+            Self::Leases => "leases",
+            Self::Automations => "automations",
+        }
+    }
+
+    /// Whether an event of `kind` passes this filter.
+    #[must_use]
+    pub fn matches(self, kind: &str) -> bool {
+        let prefixes: &[&str] = match self {
+            Self::All => return true,
+            Self::Cards => &["card."],
+            Self::Leases => &["lease.", "thread."],
+            Self::Automations => &["hook.", "schedule.", "script."],
+        };
+        prefixes.iter().any(|prefix| kind.starts_with(prefix))
+    }
+}
+
 /// Connection state shown in the header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Connection {
@@ -199,6 +308,10 @@ pub struct UiSnapshot {
     pub thread_total: u64,
     /// Open threads of the requested projects (the Overview badge).
     pub open_total: u64,
+    /// Thread state `threads` was read for, or `None` for every state.
+    pub listed_state: Option<ThreadState>,
+    /// Projects `threads` was read for; empty means every project.
+    pub listed_boards: Vec<String>,
     /// Every active lease and its observed runner state.
     pub active: Vec<ActiveThreadStatus>,
     /// Items waiting on a human, across every project and the workspace.
@@ -230,6 +343,8 @@ impl Default for UiSnapshot {
             threads: Vec::new(),
             thread_total: 0,
             open_total: 0,
+            listed_state: None,
+            listed_boards: Vec::new(),
             active: Vec::new(),
             attention: Vec::new(),
             latchrun_sessions: Vec::new(),
@@ -307,6 +422,8 @@ pub fn load_snapshot(
         boards,
         thread_total: threads.total,
         open_total,
+        listed_state: request.state,
+        listed_boards: request.boards.clone(),
         threads: threads.threads,
         active: status.active,
         attention: status.attention,
@@ -383,6 +500,166 @@ pub struct ThreadRow {
     pub updated_at_ms: i64,
 }
 
+/// A run of Overview thread rows under one subheader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadGroup {
+    /// Project or channel name; `None` for the single ungrouped list.
+    pub key: Option<String>,
+    /// Subheader text (`alpha` or `#backend`); empty for the ungrouped list.
+    pub label: String,
+    /// Rows in daemon order (most recently updated first).
+    pub rows: Vec<ThreadRow>,
+}
+
+/// Workspace pulse shown at the top of the Overview, scoped to the project chips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KpiSummary {
+    /// Active leases.
+    pub active_leases: usize,
+    /// Open threads, counted by the daemon.
+    pub open_threads: usize,
+    /// Open threads without an active lease.
+    pub unclaimed_threads: usize,
+    /// Items waiting on a human.
+    pub attention: usize,
+    /// Enabled, approved hooks plus schedules.
+    pub automations_active: usize,
+    /// Hooks plus schedules waiting for operator approval.
+    pub pending_approvals: usize,
+    /// Projects with an active lease (or, when known, an open thread).
+    pub active_projects: usize,
+    /// Registered projects within the chips.
+    pub total_projects: usize,
+    /// Whether `active_projects` also counts open threads, not only leases.
+    pub projects_count_open_threads: bool,
+}
+
+/// Live indicators of one project chip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectIndicator {
+    /// Project name.
+    pub name: String,
+    /// Whether the chip is selected.
+    pub selected: bool,
+    /// Active leases in the project (read for every project, whatever the chips).
+    pub leases: usize,
+    /// Open threads in the project, or `None` when the loaded thread list cannot tell
+    /// (another state filter, another project selection, or a truncated list).
+    pub open_threads: Option<usize>,
+}
+
+impl ProjectIndicator {
+    /// Whether the chip shows its live dot.
+    #[must_use]
+    pub const fn live(&self) -> bool {
+        self.leases > 0
+    }
+
+    /// Open-thread pill count, shown only when known and above zero.
+    #[must_use]
+    pub fn open_badge(&self) -> Option<usize> {
+        self.open_threads.filter(|count| *count > 0)
+    }
+}
+
+/// Fields of the Overview's inline new-thread composer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewThreadDraft {
+    /// Target project.
+    pub project: String,
+    /// Thread title (required).
+    pub title: String,
+    /// Channel name; blank picks the project's default channel.
+    pub channel: String,
+    /// Comma-separated labels.
+    pub labels: String,
+}
+
+/// A validated new-thread request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewThreadRequest {
+    /// Target project.
+    pub board: String,
+    /// Channel name, or `None` for the project's default channel.
+    pub channel: Option<String>,
+    /// Thread title.
+    pub title: String,
+    /// Labels, trimmed and deduplicated in input order.
+    pub labels: Vec<String>,
+}
+
+impl NewThreadDraft {
+    /// Validate the draft.
+    ///
+    /// # Errors
+    /// Returns a short message when the project or title is blank.
+    pub fn request(&self) -> Result<NewThreadRequest, String> {
+        let board = self.project.trim();
+        if board.is_empty() {
+            return Err("Pick a project.".to_owned());
+        }
+        let title = self.title.trim();
+        if title.is_empty() {
+            return Err("A title is required.".to_owned());
+        }
+        let channel = self.channel.trim().trim_start_matches('#').trim();
+        Ok(NewThreadRequest {
+            board: board.to_owned(),
+            channel: (!channel.is_empty()).then(|| channel.to_owned()),
+            title: title.to_owned(),
+            labels: parse_labels(&self.labels),
+        })
+    }
+}
+
+/// Split comma-separated labels: trimmed, blanks dropped, duplicates removed in input order.
+#[must_use]
+pub fn parse_labels(input: &str) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::new();
+    for label in input.split(',').map(str::trim) {
+        if !label.is_empty() && !labels.iter().any(|known| known == label) {
+            labels.push(label.to_owned());
+        }
+    }
+    labels
+}
+
+/// Channel a new thread goes to when none is named: `general` when the project has it,
+/// otherwise its oldest channel.
+#[must_use]
+pub fn default_channel(channels: &[Channel]) -> Option<String> {
+    channels
+        .iter()
+        .find(|channel| channel.name == DEFAULT_CHANNEL)
+        .or_else(|| channels.iter().min_by_key(|channel| channel.created_at_ms))
+        .map(|channel| channel.name.clone())
+}
+
+/// Open a thread from the composer, resolving a blank channel to the project's default.
+///
+/// # Errors
+/// Returns the first client error, or `NotFound` when the project has no channel.
+pub fn open_new_thread(
+    client: &SlateyardClient,
+    request: &NewThreadRequest,
+) -> Result<Thread, ClientError> {
+    let channel = match &request.channel {
+        Some(channel) => channel.clone(),
+        None => default_channel(&client.list_channels(&request.board)?).ok_or_else(|| {
+            ClientError::Api(ApiError::new(
+                ErrorCode::NotFound,
+                format!("project {} has no channel", request.board),
+            ))
+        })?,
+    };
+    client.create_thread(
+        &request.board,
+        &channel,
+        &request.title,
+        request.labels.clone(),
+    )
+}
+
 /// One Sessions view row (also a card of the Overview live lease strip).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRow {
@@ -448,6 +725,14 @@ pub struct UiState {
     pub selected_thread: Option<ThreadRef>,
     /// Lifecycle filter on the Overview.
     pub state_filter: StateFilter,
+    /// Lease filter on the Overview thread list.
+    pub claim_filter: ClaimFilter,
+    /// Grouping of the Overview thread list.
+    pub group_by: GroupBy,
+    /// Category filter on the Overview activity feed.
+    pub activity_filter: ActivityFilter,
+    /// Whether the Overview's inline new-thread composer is open.
+    pub composer_open: bool,
     /// Live activity feed with its own event cursor.
     pub activity: ActivityFeed,
     /// Package inspected in the Automations view.
@@ -480,6 +765,10 @@ impl UiState {
             search_query: String::new(),
             selected_thread: None,
             state_filter: StateFilter::Open,
+            claim_filter: ClaimFilter::All,
+            group_by: GroupBy::Recent,
+            activity_filter: ActivityFilter::All,
+            composer_open: false,
             selected_script: None,
             script_detail: None,
             preview_result: None,
@@ -639,7 +928,7 @@ impl UiState {
         self.snapshot.detail.as_ref()
     }
 
-    /// Threads passing the project, state, and search filters, in daemon order.
+    /// Threads passing the project, state, claim, and search filters, in daemon order.
     #[must_use]
     pub fn visible_threads(&self) -> Vec<&FleetThread> {
         self.snapshot
@@ -647,6 +936,10 @@ impl UiState {
             .iter()
             .filter(|item| self.project_visible(&item.board))
             .filter(|item| self.state_filter.matches(item.thread.state))
+            .filter(|item| {
+                self.claim_filter
+                    .matches(item.thread.active_lease.is_some())
+            })
             .filter(|item| self.thread_matches_search(item))
             .collect()
     }
@@ -706,6 +999,213 @@ impl UiState {
             .collect()
     }
 
+    /// Overview rows at `now`, grouped by [`Self::group_by`].
+    ///
+    /// Groups come most recently updated first, ties broken by name, so the order is
+    /// deterministic. Rows keep daemon order inside each group.
+    #[must_use]
+    pub fn thread_groups(&self, now: Instant) -> Vec<ThreadGroup> {
+        let rows = self.thread_rows(now);
+        let key_of: fn(&ThreadRow) -> &str = match self.group_by {
+            GroupBy::Recent => {
+                return vec![ThreadGroup {
+                    key: None,
+                    label: String::new(),
+                    rows,
+                }];
+            }
+            GroupBy::Project => |row| row.board.as_str(),
+            GroupBy::Channel => |row| row.channel.as_str(),
+        };
+        let mut grouped: BTreeMap<String, Vec<ThreadRow>> = BTreeMap::new();
+        for row in rows {
+            grouped
+                .entry(key_of(&row).to_owned())
+                .or_default()
+                .push(row);
+        }
+        let mut groups: Vec<(i64, ThreadGroup)> = grouped
+            .into_iter()
+            .map(|(key, rows)| {
+                let newest = rows
+                    .iter()
+                    .map(|row| row.updated_at_ms)
+                    .max()
+                    .unwrap_or(i64::MIN);
+                let label = match self.group_by {
+                    GroupBy::Channel => format!("#{key}"),
+                    GroupBy::Recent | GroupBy::Project => key.clone(),
+                };
+                (
+                    newest,
+                    ThreadGroup {
+                        key: Some(key),
+                        label,
+                        rows,
+                    },
+                )
+            })
+            .collect();
+        groups.sort_by(|(left_newest, left), (right_newest, right)| {
+            right_newest
+                .cmp(left_newest)
+                .then_with(|| left.key.cmp(&right.key))
+        });
+        groups.into_iter().map(|(_, group)| group).collect()
+    }
+
+    /// Whether the loaded thread list covers `board`.
+    fn board_listed(&self, board: &str) -> bool {
+        self.snapshot.listed_boards.is_empty()
+            || self.snapshot.listed_boards.iter().any(|name| name == board)
+    }
+
+    /// Open threads per project, counted from the loaded thread list, or `None` when that
+    /// list cannot tell: it was read for done or cancelled threads only, or the daemon's
+    /// limit cut it. Projects outside the loaded selection are absent, not zero.
+    #[must_use]
+    pub fn project_open_counts(&self) -> Option<BTreeMap<String, usize>> {
+        if self
+            .snapshot
+            .listed_state
+            .is_some_and(|state| state != ThreadState::Open)
+        {
+            return None;
+        }
+        let loaded = u64::try_from(self.snapshot.threads.len()).unwrap_or(u64::MAX);
+        if loaded < self.snapshot.thread_total {
+            return None;
+        }
+        let mut counts: BTreeMap<String, usize> = self
+            .snapshot
+            .boards
+            .iter()
+            .filter(|board| self.board_listed(&board.name))
+            .map(|board| (board.name.clone(), 0))
+            .collect();
+        for item in &self.snapshot.threads {
+            if item.thread.state == ThreadState::Open {
+                let count = counts.entry(item.board.clone()).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+        }
+        Some(counts)
+    }
+
+    /// Active leases per project, read for every project whatever the chips.
+    fn project_lease_counts(&self) -> BTreeMap<&str, usize> {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for active in &self.snapshot.active {
+            let count = counts.entry(active.board.as_str()).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        counts
+    }
+
+    /// Project chips with their live lease dot and open-thread count.
+    #[must_use]
+    pub fn project_indicators(&self) -> Vec<ProjectIndicator> {
+        let leases = self.project_lease_counts();
+        let open = self.project_open_counts();
+        self.snapshot
+            .boards
+            .iter()
+            .map(|board| ProjectIndicator {
+                name: board.name.clone(),
+                selected: self.project_filter.contains(&board.name),
+                leases: leases.get(board.name.as_str()).copied().unwrap_or(0),
+                open_threads: open
+                    .as_ref()
+                    .and_then(|counts| counts.get(&board.name).copied()),
+            })
+            .collect()
+    }
+
+    /// Workspace pulse for the Overview, scoped to the project chips (not the search).
+    #[must_use]
+    pub fn kpi_summary(&self) -> KpiSummary {
+        let active_leases = self
+            .snapshot
+            .active
+            .iter()
+            .filter(|active| self.project_visible(&active.board))
+            .count();
+        let open_leases = self
+            .snapshot
+            .active
+            .iter()
+            .filter(|active| self.project_visible(&active.board))
+            .filter(|active| active.thread.state == ThreadState::Open)
+            .count();
+        let open_threads = self.open_thread_count();
+        let attention = self
+            .snapshot
+            .attention
+            .iter()
+            .filter(|item| self.scope_visible(item.board.as_deref()))
+            .count();
+        let live_hooks = self
+            .snapshot
+            .hooks
+            .iter()
+            .filter(|hook| self.scope_visible(hook.board.as_deref()))
+            .filter(|hook| hook.enabled && hook.approval_status != APPROVAL_PENDING)
+            .count();
+        let live_schedules = self
+            .snapshot
+            .schedules
+            .iter()
+            .filter(|schedule| self.scope_visible(schedule.board.as_deref()))
+            .filter(|schedule| schedule.enabled && schedule.approval_status != APPROVAL_PENDING)
+            .count();
+        let open = self.project_open_counts();
+        let indicators = self.project_indicators();
+        let in_scope = || {
+            indicators
+                .iter()
+                .filter(|indicator| self.project_visible(&indicator.name))
+        };
+        let active_projects = in_scope()
+            .filter(|indicator| indicator.live() || indicator.open_badge().is_some())
+            .count();
+        KpiSummary {
+            active_leases,
+            open_threads,
+            unclaimed_threads: open_threads.saturating_sub(open_leases),
+            attention,
+            automations_active: live_hooks.saturating_add(live_schedules),
+            pending_approvals: self.pending_approval_count(),
+            active_projects,
+            total_projects: in_scope().count(),
+            projects_count_open_threads: open.is_some(),
+        }
+    }
+
+    /// Project the new-thread composer starts on: the one selected chip, else the first
+    /// registered project.
+    #[must_use]
+    pub fn default_new_thread_project(&self) -> Option<String> {
+        match self.project_filter.len() {
+            1 => self.project_filter.iter().next().cloned(),
+            _ => self.snapshot.boards.first().map(|board| board.name.clone()),
+        }
+    }
+
+    /// Change the Overview's claim filter (local; no reload needed).
+    pub const fn set_claim_filter(&mut self, filter: ClaimFilter) {
+        self.claim_filter = filter;
+    }
+
+    /// Change the Overview's grouping (local; no reload needed).
+    pub const fn set_group_by(&mut self, group_by: GroupBy) {
+        self.group_by = group_by;
+    }
+
+    /// Change the activity feed's category filter (local; no reload needed).
+    pub const fn set_activity_filter(&mut self, filter: ActivityFilter) {
+        self.activity_filter = filter;
+    }
+
     /// Active leases passing the project and search filters.
     fn visible_active(&self) -> impl Iterator<Item = &ActiveThreadStatus> {
         self.snapshot.active.iter().filter(|active| {
@@ -761,14 +1261,15 @@ impl UiState {
         &self.snapshot.latchrun_sessions
     }
 
-    /// Activity events passing the project and search filters, newest first. Workspace
-    /// events (no project) always pass the project filter.
+    /// Activity events passing the project, category, and search filters, newest first.
+    /// Workspace events (no project) always pass the project filter.
     #[must_use]
     pub fn visible_activity(&self) -> Vec<&FleetEvent> {
         self.activity
             .events
             .iter()
             .filter(|event| self.scope_visible(event.board.as_deref()))
+            .filter(|event| self.activity_filter.matches(&event.event.kind))
             .filter(|event| {
                 let summary = format::event_summary(event);
                 let number = event

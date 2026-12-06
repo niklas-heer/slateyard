@@ -40,6 +40,10 @@ pub const BUILTIN_SCRIPTS: &[BuiltinScript] = &[
         name: "std.maintenance_digest",
         source: include_str!("../catalog/maintenance_digest.lua"),
     },
+    BuiltinScript {
+        name: "std.automation_audit",
+        source: include_str!("../catalog/automation_audit.lua"),
+    },
 ];
 
 #[cfg(test)]
@@ -52,8 +56,9 @@ mod tests {
         SnapshotReader, SnapshotReply, format_lua, run_script, validate_package,
     };
     use slateyard_model::{
-        AttemptId, BoardId, Card, CardId, ChannelId, Epoch, LeaseSummary, ProposedMutation,
-        STARTER_AUTOMATIONS, SchemaId, ScriptPlan, Thread, ThreadId, ThreadNumber, ThreadState,
+        AttemptId, Board, BoardId, Card, CardId, ChannelId, Epoch, FleetThread, LeaseSummary,
+        ProposedMutation, STARTER_AUTOMATIONS, ScheduleMode, SchemaId, ScriptPlan, StarterKind,
+        Thread, ThreadId, ThreadNumber, ThreadState,
     };
 
     use super::*;
@@ -167,7 +172,7 @@ mod tests {
         }
     }
 
-    fn run(name: &str, input: Value, fixture: &Fixture) -> ScriptPlan {
+    fn run(name: &str, input: Value, fixture: &dyn SnapshotReader) -> ScriptPlan {
         let script = BUILTIN_SCRIPTS
             .iter()
             .find(|script| script.name == name)
@@ -276,6 +281,187 @@ mod tests {
         assert_eq!(plan.result["project_count"], json!(0));
         assert_eq!(plan.result["truncated"], json!(false));
         assert!(plan.result.get("projects").is_none());
+        assert!(plan.mutations.is_empty());
+    }
+
+    /// Every project and every thread across them, for the workspace digests.
+    struct Fleet {
+        projects: Vec<&'static str>,
+        threads: Vec<FleetThread>,
+    }
+
+    impl SnapshotReader for Fleet {
+        fn query(&self, query: SnapshotQuery) -> Result<SnapshotReply, LuaRuntimeError> {
+            Ok(match query {
+                SnapshotQuery::Projects => SnapshotReply::Projects(
+                    self.projects
+                        .iter()
+                        .map(|name| Board {
+                            id: BoardId::new(format!("B-{name}")).unwrap(),
+                            name: (*name).to_owned(),
+                            repo_root: None,
+                            git_common_dir: None,
+                            created_at_ms: 1,
+                        })
+                        .collect(),
+                ),
+                SnapshotQuery::FleetThreads { state, limit } => SnapshotReply::FleetThreads(
+                    self.threads
+                        .iter()
+                        .filter(|item| state.is_none_or(|state| item.thread.state == state))
+                        .take(limit.map_or(usize::MAX, |limit| usize::try_from(limit).unwrap()))
+                        .cloned()
+                        .collect(),
+                ),
+                SnapshotQuery::Thread { .. } => SnapshotReply::Thread(None),
+                SnapshotQuery::Threads { .. } => SnapshotReply::Threads(Vec::new()),
+                SnapshotQuery::Cards { .. } => SnapshotReply::Cards(Vec::new()),
+            })
+        }
+    }
+
+    fn fleet_thread(
+        project: &str,
+        number: u64,
+        channel: &str,
+        state: ThreadState,
+        leased_by: Option<&str>,
+        labels: &[&str],
+    ) -> FleetThread {
+        let mut thread = thread(number, NOW_MS, leased_by);
+        thread.channel_name = channel.to_owned();
+        thread.state = state;
+        thread.labels = labels.iter().map(|label| (*label).to_owned()).collect();
+        FleetThread {
+            board: project.to_owned(),
+            thread,
+        }
+    }
+
+    #[test]
+    fn automation_audit_is_a_sunday_workspace_digest() {
+        let starter = STARTER_AUTOMATIONS
+            .iter()
+            .find(|starter| starter.name == "std.automation_audit")
+            .unwrap();
+        assert_eq!(starter.kind, StarterKind::Schedule);
+        assert_eq!(starter.cron, Some("0 10 * * 0"));
+        assert_eq!(starter.schedule_mode, Some(ScheduleMode::WorkspaceDigest));
+    }
+
+    #[test]
+    fn automation_audit_turns_recurring_patterns_into_opportunities() {
+        use ThreadState::{Done, Open};
+        let fleet = Fleet {
+            projects: vec!["app", "docs", "idle"],
+            threads: vec![
+                fleet_thread("app", 1, "backend", Open, Some("claude-1"), &["deps"]),
+                fleet_thread("app", 2, "backend", Open, None, &["deps", "needs-pickup"]),
+                fleet_thread("app", 3, "backend", Open, None, &["deps"]),
+                fleet_thread("app", 4, "backend", Open, None, &["needs-review"]),
+                fleet_thread("docs", 1, "general", Open, None, &["stale"]),
+                fleet_thread("app", 5, "backend", Done, None, &["deps", "missing-result"]),
+                fleet_thread("docs", 2, "general", Done, None, &["needs-pickup"]),
+                fleet_thread("docs", 3, "general", Done, None, &[]),
+            ],
+        };
+        let plan = run("std.automation_audit", json!({}), &fleet);
+        assert!(plan.mutations.is_empty(), "the audit only reports");
+        let result = &plan.result;
+        assert_eq!(result["project_count"], json!(3));
+        assert_eq!(result["open_threads"], json!(5));
+        assert_eq!(result["done_threads"], json!(3));
+        assert_eq!(result["truncated"], json!(false));
+        assert_eq!(
+            result["projects"]["app"],
+            json!({ "open": 4, "done": 1, "leased": 1, "unclaimed": 3 })
+        );
+        assert_eq!(
+            result["projects"]["docs"],
+            json!({ "open": 1, "done": 2, "leased": 0, "unclaimed": 1 })
+        );
+        assert_eq!(
+            result["projects"]["idle"],
+            json!({ "open": 0, "done": 0, "leased": 0, "unclaimed": 0 })
+        );
+        assert_eq!(
+            result["top_labels"][0],
+            json!({ "name": "deps", "count": 4 })
+        );
+        assert_eq!(
+            result["top_labels"][1],
+            json!({ "name": "needs-pickup", "count": 2 })
+        );
+        assert_eq!(
+            result["top_channels"],
+            json!([{ "name": "backend", "count": 5 }, { "name": "general", "count": 3 }])
+        );
+        assert_eq!(
+            result["flagged_counts"],
+            json!({ "needs-pickup": 1, "needs-review": 1, "stale": 1 })
+        );
+        assert_eq!(result["flagged"]["needs-pickup"], json!(["app#2"]));
+        assert_eq!(result["flagged"]["stale"], json!(["docs#1"]));
+        assert_eq!(result["unresolved_done_count"], json!(2));
+        assert_eq!(result["unresolved_done"], json!(["app#5", "docs#2"]));
+
+        let opportunities = result["opportunities"].as_array().unwrap();
+        let kinds: Vec<_> = opportunities
+            .iter()
+            .map(|item| item["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "label_hook",
+                "channel_triage",
+                "label_cleanup",
+                "pickup_routing",
+                "review_digest",
+                "stale_followup",
+            ],
+            "heaviest first, then by kind"
+        );
+        assert_eq!(result["opportunity_count"], json!(6));
+        assert_eq!(opportunities[0]["count"], json!(4));
+        assert!(
+            opportunities[0]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("Label deps recurs on 4 threads"))
+        );
+        assert!(
+            opportunities[1]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("#backend holds 3 unclaimed"))
+        );
+        for item in opportunities {
+            let fields: Vec<_> = item.as_object().unwrap().keys().cloned().collect();
+            assert_eq!(fields, ["count", "detail", "kind"]);
+        }
+    }
+
+    #[test]
+    fn automation_audit_of_an_empty_workspace_has_no_empty_tables() {
+        let fleet = Fleet {
+            projects: Vec::new(),
+            threads: Vec::new(),
+        };
+        let plan = run("std.automation_audit", json!({}), &fleet);
+        let result = plan.result.as_object().unwrap();
+        assert_eq!(result["project_count"], json!(0));
+        assert_eq!(result["opportunity_count"], json!(0));
+        assert_eq!(result["unresolved_done_count"], json!(0));
+        for absent in [
+            "projects",
+            "top_labels",
+            "top_channels",
+            "flagged",
+            "flagged_counts",
+            "unresolved_done",
+            "opportunities",
+        ] {
+            assert!(!result.contains_key(absent), "{absent} should be absent");
+        }
         assert!(plan.mutations.is_empty());
     }
 }

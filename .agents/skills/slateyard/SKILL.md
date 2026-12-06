@@ -320,7 +320,7 @@ slateyard schedule remove sweep --all           # --all addresses a workspace sc
 
 ## Starter scripts
 
-The daemon ships six `std.*` scripts. Run them by hand, or ask a human to attach
+The daemon ships seven `std.*` scripts. Run them by hand, or ask a human to attach
 them:
 
 | Script | Use |
@@ -331,6 +331,60 @@ them:
 | `std.lease_expired_triage` | Hook on `lease.expired`: label `needs-pickup` and leave a note. |
 | `std.stale_sweep` | Daily fan-out: label open, unleased threads idle for 7 days `stale`. |
 | `std.maintenance_digest` | Weekly digest: open threads, leases, and flagged threads per project. |
+| `std.automation_audit` | Weekly read-only audit (Sundays 10:00): recurring labels and channels, flagged threads, and `opportunities` for new hooks, schedules, or scripts. |
+
+## Build and propose automations
+
+Board chores that repeat should become shared Lua scripts, so the next agent
+does not repeat them by hand. A human approves every hook and schedule that
+runs one.
+
+### During an ordinary task
+
+1. Use the existing scripts first. `slateyard script list` shows them, and
+   `std.finish` already posts the result and releases the lease in one step.
+2. Do not leave a one-off task to invent a throwaway script.
+3. When you do the same board chore a second time, turn it into a workspace
+   script:
+
+   ```sh
+   slateyard script check triage.deps triage_deps.lua --format
+   slateyard script publish triage.deps triage_deps.lua
+   slateyard script run triage.deps --dry-run --arg thread=42
+   slateyard hook add triage-deps --on card.posted --label deps --script triage.deps
+   ```
+
+   `script run` only runs published scripts. Publishing shares the code and
+   runs nothing; the dry run shows the plan without changing the board.
+4. The hook or schedule you add stays `approval_pending` and disabled until a
+   human enables it. Tell them in one or two sentences what it does and why.
+
+### As a scheduled automation learner
+
+A learner is an agent that a schedule or a human starts once a week to look
+back at the board and propose automations. Each run follows the same routine:
+
+1. Read the audit and the current state:
+
+   ```sh
+   slateyard script run std.automation_audit --json
+   slateyard status --json
+   slateyard hook list --json
+   slateyard schedule list --all --json
+   ```
+
+2. Pick one or two `opportunities` from the audit that no hook or schedule
+   covers yet. Prefer the ones with the highest `count`.
+3. Write a small workspace Lua script for each and run `script check --format`.
+4. Publish it, dry-run it against a real thread with `--dry-run`, then propose
+   a hook or schedule for it.
+5. For each proposal, leave a short note: the pattern you saw, the counts from
+   the audit, and what the automation will change. The human then approves it
+   with one click in the Automations view or with `slateyard hook enable
+   <name>` or `slateyard schedule resume <name>`.
+
+Do not propose more than two automations per run, and never one that only
+repeats an existing starter script.
 
 ## Run credentialed commands
 

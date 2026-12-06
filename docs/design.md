@@ -130,7 +130,7 @@ A lease fences all guarded board writes and admission of new external effects. I
 - Publishing shares code only. Attaching a pinned revision to a hook or binding a Latchrun alias requires explicit operator confirmation.
 - **Addressing:** A bare name (`review.handoff`) is a workspace package, shared by every project. `local:<name>` is the current project's own package, published with `--project-only`. A local package never shadows a workspace one, because the two live under different addresses. `std.*` is reserved for the starter catalog. A lock records the exact `revision_id` of each dependency, so a re-published name never changes a pinned graph.
 - `script check` runs every publish check without publishing. With `--format`, check and publish run StyLua first and validate the formatted source, so the digest covers the bytes that were stored.
-- **Starter catalog:** At startup the daemon seeds six workspace packages as the `slateyard` system actor: `std.finish`, `std.result_gate`, `std.review_flag`, `std.lease_expired_triage`, `std.stale_sweep`, and `std.maintenance_digest`. Seeding is idempotent. `STARTER_AUTOMATIONS` in `slateyard-model` describes how each one is meant to be attached (by hand, as a hook, or as a schedule) for the UI.
+- **Starter catalog:** At startup the daemon seeds seven workspace packages as the `slateyard` system actor: `std.finish`, `std.result_gate`, `std.review_flag`, `std.lease_expired_triage`, `std.stale_sweep`, `std.maintenance_digest`, and `std.automation_audit`. Seeding is idempotent. `STARTER_AUTOMATIONS` in `slateyard-model` describes how each one is meant to be attached (by hand, as a hook, or as a schedule) for the UI.
 
 ### Sandbox and Snapshot-Plan Execution
 

@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::activity::drain_activity;
 use crate::live::{self, WaitOutcome};
-use crate::state::{Connection, Tab, UiState, load_snapshot};
+use crate::state::{Connection, ProjectIndicator, Tab, UiState, load_snapshot};
 
 /// Root-owned refresh channel so refreshes survive child tab unmounts.
 #[derive(Clone)]
@@ -270,17 +270,13 @@ fn TopBar(state: Signal<UiState>) -> Element {
 }
 
 /// Shared multi-select project chips. `All projects` is active when no chip is selected.
+/// Each chip shows a live dot while the project holds an active lease, and an open-thread
+/// pill when the loaded thread list can count that project's open threads.
 #[component]
 fn ProjectChips(state: Signal<UiState>) -> Element {
     let (projects, all) = {
         let ui = state.read();
-        let projects: Vec<(String, bool)> = ui
-            .snapshot
-            .boards
-            .iter()
-            .map(|board| (board.name.clone(), ui.project_filter.contains(&board.name)))
-            .collect();
-        (projects, ui.project_filter.is_empty())
+        (ui.project_indicators(), ui.project_filter.is_empty())
     };
     rsx! {
         div { class: "project-strip",
@@ -293,25 +289,35 @@ fn ProjectChips(state: Signal<UiState>) -> Element {
                 },
                 "All projects"
             }
-            for (name, on) in projects {
-                ProjectChip { key: "{name}", state, name, on }
+            for indicator in projects {
+                ProjectChip { key: "{indicator.name}", state, indicator }
             }
         }
     }
 }
 
-/// One toggleable project chip.
+/// One toggleable project chip with its live indicators.
 #[component]
-fn ProjectChip(state: Signal<UiState>, name: String, on: bool) -> Element {
-    let toggled = name.clone();
+fn ProjectChip(state: Signal<UiState>, indicator: ProjectIndicator) -> Element {
+    let toggled = indicator.name.clone();
+    let live = indicator.live();
+    let leases = indicator.leases;
+    let lease_noun = if leases == 1 { "lease" } else { "leases" };
+    let open = indicator.open_badge();
     rsx! {
         button {
-            class: if on { "chip project on" } else { "chip project" },
+            class: if indicator.selected { "chip project on" } else { "chip project" },
             onclick: move |_| {
                 state.write().toggle_project(&toggled);
                 refresh_now(state);
             },
-            "{name}"
+            if live {
+                span { class: "live-dot", title: "{leases} active {lease_noun}" }
+            }
+            "{indicator.name}"
+            if let Some(count) = open {
+                span { class: "chip-count", title: "{count} open", "{count}" }
+            }
         }
     }
 }
