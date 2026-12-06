@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 use crate::activity::drain_activity;
 use crate::live::{self, WaitOutcome};
 use crate::notify;
-use crate::state::{Connection, ProjectIndicator, Tab, UiState, load_snapshot};
+use crate::state::{Connection, ProjectIndicator, Tab, ThreadRef, UiState, load_snapshot};
 
 /// Root-owned refresh channel so refreshes survive child tab unmounts.
 #[derive(Clone)]
@@ -47,6 +47,10 @@ pub struct AppConfig {
     pub client: SlateyardClient,
     /// Project from `--board` / `--project`, preselected in the project chips.
     pub initial_project: Option<String>,
+    /// Starting tab from `--tab` (defaults to Overview).
+    pub initial_tab: Tab,
+    /// Starting thread from `--thread` (`project#number`), if any.
+    pub initial_thread: Option<ThreadRef>,
     /// Explicit actor label, or `None` to act as the daemon's operator.
     pub actor: Option<String>,
 }
@@ -182,7 +186,16 @@ async fn live_loop(client: SlateyardClient, mut state: Signal<UiState>) {
 pub fn App() -> Element {
     let config = use_context::<AppConfig>();
     let initial_project = config.initial_project.clone();
-    let state = use_signal(move || UiState::new(initial_project, Instant::now()));
+    let initial_tab = config.initial_tab;
+    let initial_thread = config.initial_thread.clone();
+    let state = use_signal(move || {
+        let mut ui = UiState::new(initial_project, Instant::now());
+        ui.tab = initial_tab;
+        if let Some(target) = initial_thread {
+            ui.open_thread(&target.board, target.number);
+        }
+        ui
+    });
     let mut now = use_signal(Instant::now);
     let refresh_rx = use_hook(|| {
         let (tx, rx) = mpsc::unbounded_channel();
