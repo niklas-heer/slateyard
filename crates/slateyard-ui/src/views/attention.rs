@@ -1,39 +1,40 @@
-//! Attention view: one cross-board queue of items waiting on a human.
+//! Attention view: one queue of items waiting on a human, narrowed by the shared project
+//! chips. Workspace items stay visible under every filter.
 
 use dioxus::prelude::*;
 use slateyard_api::AttentionItem;
 
-use super::refresh_now;
+use super::widgets::{ScopeBadge, ThreadLink};
 use crate::format;
-use crate::state::{AttentionScope, UiState};
+use crate::state::{Tab, UiState};
 
-/// Unified attention queue across all boards (or narrowed to the selected board).
+/// Attention queue across the selected projects and the workspace.
 #[component]
 pub fn AttentionView(state: Signal<UiState>) -> Element {
-    let (scope, items) = {
-        let current = state.read();
+    let (items, pending) = {
+        let ui = state.read();
         (
-            current.attention_scope,
-            current
-                .visible_attention()
+            ui.visible_attention()
                 .into_iter()
                 .cloned()
                 .collect::<Vec<_>>(),
+            ui.pending_approval_count(),
         )
     };
     let now_ms = format::now_utc_ms();
+    let callout = if pending == 1 {
+        "1 hook or schedule waits for operator approval.".to_owned()
+    } else {
+        format!("{pending} hooks or schedules wait for operator approval.")
+    };
     rsx! {
-        div { class: "filters",
-            div { class: "chips",
-                for candidate in AttentionScope::ALL {
-                    button {
-                        key: "{candidate.label()}",
-                        class: if scope == candidate { "chip on" } else { "chip" },
-                        onclick: move |_| {
-                            state.write().attention_scope = candidate;
-                        },
-                        "{candidate.label()}"
-                    }
+        if pending > 0 {
+            div { class: "callout warn",
+                span { class: "msg", "{callout}" }
+                button {
+                    class: "btn small",
+                    onclick: move |_| state.write().tab = Tab::Automations,
+                    "Review in Automations"
                 }
             }
         }
@@ -49,14 +50,14 @@ pub fn AttentionView(state: Signal<UiState>) -> Element {
     }
 }
 
-/// One attention item with its board label and a link to its thread.
+/// One attention item with its scope and a link to its thread.
 #[component]
 fn AttentionRow(state: Signal<UiState>, item: AttentionItem, now_ms: i64) -> Element {
     let (kind, class) = format::attention_badge(&item.kind);
     let age = format::age(item.created_at_ms, now_ms);
-    let scope = item.board.clone().unwrap_or_else(|| "workspace".to_owned());
     // A thread link needs the project the thread lives on.
     let link = item.board.clone().zip(item.thread);
+    let approval = item.kind == "approval_pending";
     rsx! {
         div { class: "attention-item",
             div {
@@ -65,15 +66,15 @@ fn AttentionRow(state: Signal<UiState>, item: AttentionItem, now_ms: i64) -> Ele
             div {
                 div { "{item.summary}" }
                 div { class: "meta",
-                    span { class: "badge neutral", "{scope}" }
+                    ScopeBadge { board: item.board.clone() }
                     if let Some((board, number)) = link {
+                        ThreadLink { state, board, number }
+                    }
+                    if approval {
                         button {
-                            class: "link",
-                            onclick: move |_| {
-                                state.write().open_thread(&board, number);
-                                refresh_now(state);
-                            },
-                            "#{number}"
+                            class: "btn small primary",
+                            onclick: move |_| state.write().tab = Tab::Automations,
+                            "Review and approve"
                         }
                     }
                 }

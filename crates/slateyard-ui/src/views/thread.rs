@@ -7,12 +7,12 @@ use serde_json::json;
 use slateyard_client::PostCardParams;
 use slateyard_model::{Card, LeaseAttempt, Thread, ThreadNumber};
 
-use super::widgets::{Labels, LeaseBar, StateBadge};
-use super::{AppConfig, app_client, refresh};
+use super::widgets::{Labels, LeaseBar, OpenLink, StateBadge};
+use super::{AppConfig, app_client, refresh_trigger};
 use crate::cards::{self, CardView};
 use crate::format;
 use crate::live;
-use crate::state::{Countdown, UiState};
+use crate::state::{Countdown, Tab, ThreadRef, UiState};
 
 /// Selected thread with its timeline.
 #[component]
@@ -33,22 +33,27 @@ pub fn ThreadView(state: Signal<UiState>, now: Signal<Instant>) -> Element {
                 detail.attempts.clone(),
             )
         });
-        (ui.selected_thread, page)
+        (ui.selected_thread.clone(), page)
     };
-    let board = state.read().selected_board.clone().unwrap_or_default();
-    let Some(number) = selected else {
+    let Some(selected) = selected else {
         return rsx! {
-            div { class: "empty", "Pick a thread on the Board tab to see its timeline." }
+            BackBar { state }
+            div { class: "empty", "Pick a thread on the Overview to see its timeline." }
         };
     };
     let Some((thread, countdown, cards, attempts)) = page else {
+        let label = selected.label();
         return rsx! {
-            div { class: "empty", "Loading thread #{number}…" }
+            BackBar { state }
+            div { class: "empty", "Loading {label}…" }
         };
     };
     let now_ms = format::now_utc_ms();
+    let board = selected.board.clone();
+    let number = selected.number;
     rsx! {
-        ThreadHeader { thread, countdown, attempts }
+        BackBar { state }
+        ThreadHeader { state, target: selected, thread, countdown, attempts }
         div { class: "section-title", "Timeline" }
         if cards.is_empty() {
             div { class: "empty", "No cards yet." }
@@ -59,23 +64,44 @@ pub fn ThreadView(state: Signal<UiState>, now: Signal<Instant>) -> Element {
                 }
             }
         }
-        ReplyBox { state, board, thread: number }
+        ReplyBox { board, thread: number }
     }
 }
 
-/// Number, title, state, labels, lease, worktree, and attempt history.
+/// Back to the Overview, keeping every filter as it was.
+#[component]
+fn BackBar(state: Signal<UiState>) -> Element {
+    rsx! {
+        div { class: "back-bar",
+            button {
+                class: "btn small",
+                onclick: move |_| state.write().tab = Tab::Overview,
+                "<- Overview"
+            }
+        }
+    }
+}
+
+/// Project reference, title, state, labels, lease, worktree, and attempt history.
 #[component]
 fn ThreadHeader(
+    state: Signal<UiState>,
+    target: ThreadRef,
     thread: Thread,
     countdown: Option<Countdown>,
     attempts: Vec<LeaseAttempt>,
 ) -> Element {
     let lease = thread.active_lease.clone();
     let worktree = lease.as_ref().and_then(|lease| lease.worktree.clone());
+    let link = lease
+        .as_ref()
+        .and_then(|lease| lease.session.as_ref())
+        .and_then(|session| session.link.clone());
+    let label = target.label();
     rsx! {
         section { class: "thread-head",
             h1 {
-                span { class: "num", "#{thread.number}" }
+                span { class: "ref-badge", "{label}" }
                 span { "{thread.title}" }
             }
             div { class: "meta",
@@ -89,6 +115,12 @@ fn ThreadHeader(
                     span { class: "v", "{lease.actor} · epoch {lease.epoch}" }
                     span { class: "k", "lease" }
                     LeaseBar { countdown }
+                    if let Some(link) = link {
+                        span { class: "k", "session" }
+                        span { class: "v",
+                            OpenLink { state, link, label: "Open in T3 Code".to_owned() }
+                        }
+                    }
                     if let Some(worktree) = worktree {
                         span { class: "k", "branch" }
                         span { class: "v", "{worktree.branch}" }
@@ -240,8 +272,10 @@ fn CardBody(view: CardView) -> Element {
 /// Human reply box. Posts an unguarded `note` card without a lease proof, so it never
 /// touches or renews the holder's lease.
 #[component]
-fn ReplyBox(state: Signal<UiState>, board: String, thread: ThreadNumber) -> Element {
-    let actor = use_context::<AppConfig>().actor;
+fn ReplyBox(board: String, thread: ThreadNumber) -> Element {
+    let actor = use_context::<AppConfig>()
+        .actor
+        .unwrap_or_else(|| "the operator".to_owned());
     let mut draft = use_signal(String::new);
     let mut posting = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
@@ -258,6 +292,7 @@ fn ReplyBox(state: Signal<UiState>, board: String, thread: ThreadNumber) -> Elem
         posting.set(true);
         error.set(None);
         let client = app_client();
+        let trigger = refresh_trigger();
         let params = PostCardParams {
             board: board.clone(),
             thread,
@@ -266,10 +301,10 @@ fn ReplyBox(state: Signal<UiState>, board: String, thread: ThreadNumber) -> Elem
             proof: None,
         };
         spawn(async move {
-            match live::fetch(client.clone(), move |client| client.post_card(params)).await {
+            match live::fetch(client, move |client| client.post_card(params)).await {
                 Ok(_) => {
                     draft.set(String::new());
-                    refresh(client, state).await;
+                    trigger.request();
                 }
                 Err(failure) => error.set(Some(failure.to_string())),
             }

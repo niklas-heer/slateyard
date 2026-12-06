@@ -2,6 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use slateyard_api::FleetEvent;
 use slateyard_model::{AttemptDisposition, SessionState, ThreadState};
 
 /// Format a millisecond duration as a compact countdown such as `14m 22s` or `1h 05m`.
@@ -37,6 +38,16 @@ pub fn age(created_at_ms: i64, now_ms: i64) -> String {
     match u64::try_from(elapsed) {
         Ok(ms) if ms >= 1_000 => format!("{} ago", duration_ms(ms)),
         _ => "just now".to_owned(),
+    }
+}
+
+/// Describe how far in the future `at_ms` is, relative to `now_ms` (for example,
+/// `in 3m 04s`), or `due` once it has passed.
+#[must_use]
+pub fn until(at_ms: i64, now_ms: i64) -> String {
+    match u64::try_from(at_ms.saturating_sub(now_ms)) {
+        Ok(ms) if ms >= 1_000 => format!("in {}", duration_ms(ms)),
+        _ => "due".to_owned(),
     }
 }
 
@@ -123,9 +134,91 @@ pub fn hook_run_class(status: &str) -> &'static str {
     }
 }
 
+/// Badge text and CSS modifier for an activity event kind.
+#[must_use]
+pub fn event_badge(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "card.posted" => ("card", "badge-open"),
+        "thread.opened" => ("opened", "badge-open"),
+        "thread.done" => ("done", "badge-done"),
+        "thread.labeled" | "thread.unlabeled" => ("label", "badge-muted"),
+        "lease.claimed" => ("claimed", "badge-question"),
+        "lease.renewed" => ("renewed", "badge-muted"),
+        "lease.completed" => ("completed", "badge-done"),
+        "lease.released" => ("released", "badge-muted"),
+        "lease.expired" => ("expired", "badge-warn"),
+        "lease.invalidated" => ("invalidated", "badge-danger"),
+        "hook.ran" => ("hook", "badge-open"),
+        "schedule.tick" | "schedule.ran" => ("schedule", "badge-open"),
+        "hook.enabled" | "schedule.resumed" | "hook.added" | "schedule.added" => {
+            ("approved", "badge-done")
+        }
+        "hook.disabled" | "schedule.disabled" | "schedule.paused" => ("disabled", "badge-warn"),
+        "effect.enqueued" | "effect.updated" => ("effect", "badge-muted"),
+        "script.published" => ("script", "badge-muted"),
+        _ => ("event", "badge-muted"),
+    }
+}
+
+/// String field of an event payload.
+fn payload_str<'a>(event: &'a FleetEvent, field: &str) -> Option<&'a str> {
+    event
+        .event
+        .payload
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+}
+
+/// Concise human summary of an activity event.
+#[must_use]
+pub fn event_summary(event: &FleetEvent) -> String {
+    let kind = event.event.kind.as_str();
+    let text = |field: &str| payload_str(event, field).unwrap_or("").to_owned();
+    match kind {
+        "card.posted" => format!("posted a {} card", text("card_type")),
+        "thread.opened" => format!("opened \"{}\"", text("title")),
+        "thread.done" => "marked the thread done".to_owned(),
+        "thread.labeled" => format!("added label {}", text("label")),
+        "thread.unlabeled" => format!("removed label {}", text("label")),
+        "lease.claimed" => "claimed the lease".to_owned(),
+        "lease.renewed" => "renewed the lease".to_owned(),
+        "lease.completed" => "completed the lease".to_owned(),
+        "lease.released" => "released the lease".to_owned(),
+        "lease.expired" => "lease expired".to_owned(),
+        "lease.invalidated" => "lease invalidated".to_owned(),
+        "hook.ran" => {
+            let head = format!("hook {} {}", text("hook"), text("status"));
+            payload_str(event, "error")
+                .filter(|error| !error.is_empty())
+                .map_or_else(|| head.clone(), |error| format!("{head}: {error}"))
+        }
+        "schedule.tick" => format!("schedule {} fired", text("name")),
+        _ => kind.replace(['.', '_'], " "),
+    }
+}
+
+/// Whether every whitespace-separated term of `query` appears (case-insensitively) in at
+/// least one of `fields`. An empty query matches everything.
+#[must_use]
+pub fn matches_query(query: &str, fields: &[&str]) -> bool {
+    let lowered: Vec<String> = fields.iter().map(|field| field.to_lowercase()).collect();
+    query.split_whitespace().all(|term| {
+        let term = term.to_lowercase();
+        lowered.iter().any(|field| field.contains(&term))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_terms_must_all_match_some_field() {
+        assert!(matches_query("", &["anything"]));
+        assert!(matches_query("  ", &[]));
+        assert!(matches_query("Lease beta", &["beta", "Fix lease bug"]));
+        assert!(!matches_query("lease gamma", &["beta", "Fix lease bug"]));
+    }
 
     #[test]
     fn cache_expiry_counts_down_from_unix_seconds() {
@@ -142,6 +235,12 @@ mod tests {
         assert_eq!(duration_ms(862_000), "14m 22s");
         assert_eq!(duration_ms(65_000), "1m 05s");
         assert_eq!(duration_ms(3_900_000), "1h 05m");
+    }
+
+    #[test]
+    fn until_counts_down_and_reports_due() {
+        assert_eq!(until(184_000, 0), "in 3m 04s");
+        assert_eq!(until(0, 5_000), "due");
     }
 
     #[test]

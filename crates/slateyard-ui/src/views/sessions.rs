@@ -7,8 +7,8 @@ use std::time::Instant;
 use dioxus::prelude::*;
 use slateyard_model::{LatchrunSessionInfo, RunnerKind, ThreadNumber};
 
-use super::widgets::LeaseBar;
-use super::{app_client, refresh_now};
+use super::app_client;
+use super::widgets::{LeaseBar, ScopeBadge, ThreadLink};
 use crate::attach;
 use crate::format;
 use crate::live;
@@ -28,7 +28,7 @@ pub fn SessionsView(state: Signal<UiState>, now: Signal<Instant>) -> Element {
     };
     rsx! {
         if rows.is_empty() {
-            div { class: "empty", "No active leases. Claimed threads show their worktrees and sessions here." }
+            div { class: "empty", "No active leases in these projects. Claimed threads show their worktrees and sessions here." }
         } else {
             div { class: "rows",
                 for row in rows {
@@ -82,7 +82,6 @@ fn SessionItem(state: Signal<UiState>, row: SessionRow) -> Element {
     let is_t3 = row.runner == RunnerKind::T3;
     let board = row.board.clone();
     let number = row.number;
-    let open_board = row.board.clone();
     let preview_title = if is_t3 {
         "Latest T3 Code messages (read-only)"
     } else {
@@ -91,16 +90,10 @@ fn SessionItem(state: Signal<UiState>, row: SessionRow) -> Element {
     rsx! {
         div { class: "session",
             div {
-                div { class: "title",
-                    button {
-                        class: "link",
-                        onclick: move |_| {
-                            state.write().open_thread(&open_board, number);
-                            refresh_now(state);
-                        },
-                        "#{number}"
-                    }
-                    " {row.title}"
+                div { class: "title session-title",
+                    ScopeBadge { board: Some(row.board.clone()) }
+                    ThreadLink { state, board: row.board.clone(), number }
+                    span { " {row.title}" }
                 }
                 div { class: "meta",
                     span { class: "actor", "{row.actor}" }
@@ -197,7 +190,7 @@ fn load_attach(mut state: Signal<UiState>, board: String, number: ThreadNumber) 
                 });
             }
             Err(error) => {
-                state.write().notice = Some(format!("Cannot attach to #{number}: {error}"));
+                state.write().notice = Some(format!("Cannot attach to {board}#{number}: {error}"));
             }
         }
     });
@@ -215,7 +208,7 @@ fn AttachBox(state: Signal<UiState>, panel: AttachPanel) -> Element {
     };
     rsx! {
         section { class: "attach-panel",
-            div { class: "section-title", "Attach to #{panel.thread} on {panel.board}" }
+            div { class: "section-title", "Attach to {panel.board}#{panel.thread}" }
             code { class: "attach-cmd", "{panel.command}" }
             div { class: "actions",
                 button {

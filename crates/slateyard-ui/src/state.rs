@@ -1,61 +1,71 @@
 //! Display-independent UI state: daemon snapshots, selection, filters, and view rows.
 //!
-//! [`load_snapshot`] reads everything the five views need in one pass. [`UiState`] keeps the
-//! latest snapshot plus purely local choices (selected board, tab, thread, filters). Lease
-//! countdowns derive from the snapshot's `remaining_ms` and the instant it loaded, so a single
-//! shared tick animates every bar without asking the daemon again.
+//! [`load_snapshot`] reads everything the five views need across every project in one pass.
+//! [`UiState`] keeps the latest snapshot plus purely local choices (tab, project chips,
+//! search, selected thread). The shared project filter narrows every view at render time;
+//! the snapshot itself is never filtered to one project. Lease countdowns derive from the
+//! snapshot's `remaining_ms` and the instant it loaded, so a single shared tick animates
+//! every bar without asking the daemon again.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
-use slateyard_api::{ActiveThreadStatus, AttentionItem};
-use slateyard_client::{ClientError, ScriptDetail, SlateyardClient, ThreadDetail, ThreadFilter};
+use slateyard_api::{ActiveThreadStatus, AttentionItem, FleetEvent, FleetThread};
+use slateyard_client::{ClientError, ScriptDetail, SlateyardClient, ThreadDetail};
 use slateyard_model::{
-    AttachSpec, Board, Channel, ErrorCode, EventSeq, Hook, HookId, HookRun, LatchrunSessionInfo,
-    LeaseSummary, RunnerKind, ScriptPackage, SessionState, Thread, ThreadNumber, ThreadState,
+    APPROVAL_PENDING, AttachSpec, Board, ErrorCode, EventSeq, Hook, HookId, HookRun,
+    LatchrunSessionInfo, LeaseSummary, RunnerKind, STD_SCRIPT_PREFIX, Schedule, ScheduleId,
+    ScheduleRun, ScriptPackage, SessionState, ThreadNumber, ThreadState,
 };
 
+use crate::activity::ActivityFeed;
+use crate::automations::{self, AutomationPreview, StarterCard};
+use crate::format;
 use crate::lease;
+
+/// Maximum threads the Overview reads across every project.
+pub const FLEET_THREAD_LIMIT: u32 = 300;
 
 /// Primary navigation tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
-    /// Threads by channel with lease countdowns.
+    /// Threads, live leases, and activity across every project.
     #[default]
-    Board,
+    Overview,
     /// One thread's timeline and reply box.
     Thread,
     /// Items waiting on a human.
     Attention,
     /// Active worktrees and runner sessions.
     Sessions,
-    /// Lua packages and hooks.
-    Scripts,
+    /// Starter catalog, hooks, schedules, and the script library.
+    Automations,
 }
 
 impl Tab {
     /// Tabs in navigation order.
     pub const ALL: [Self; 5] = [
-        Self::Board,
+        Self::Overview,
         Self::Thread,
         Self::Attention,
         Self::Sessions,
-        Self::Scripts,
+        Self::Automations,
     ];
 
     /// Tab label.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Board => "Board",
+            Self::Overview => "Overview",
             Self::Thread => "Thread",
             Self::Attention => "Attention",
             Self::Sessions => "Sessions",
-            Self::Scripts => "Scripts & Hooks",
+            Self::Automations => "Automations",
         }
     }
 }
 
-/// Thread lifecycle filter on the Board view.
+/// Thread lifecycle filter on the Overview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StateFilter {
     /// Only open threads.
@@ -97,30 +107,6 @@ impl StateFilter {
     }
 }
 
-/// Scope filter for the Attention queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AttentionScope {
-    /// Items across every registered board (one unified review inbox).
-    #[default]
-    AllBoards,
-    /// Items belonging only to the currently selected board.
-    SelectedBoard,
-}
-
-impl AttentionScope {
-    /// Scopes in display order.
-    pub const ALL: [Self; 2] = [Self::AllBoards, Self::SelectedBoard];
-
-    /// Chip label.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::AllBoards => "All boards",
-            Self::SelectedBoard => "This board",
-        }
-    }
-}
-
 /// Connection state shown in the header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Connection {
@@ -132,40 +118,86 @@ pub enum Connection {
     Failed(String),
 }
 
+/// A thread addressed across projects.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ThreadRef {
+    /// Project (board) name.
+    pub board: String,
+    /// Project-local thread number.
+    pub number: ThreadNumber,
+}
+
+impl ThreadRef {
+    /// Reference to `board#number`.
+    #[must_use]
+    pub fn new(board: &str, number: ThreadNumber) -> Self {
+        Self {
+            board: board.to_owned(),
+            number,
+        }
+    }
+
+    /// Display form such as `slateyard#7`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        format!("{}#{}", self.board, self.number)
+    }
+}
+
+/// A script package addressed by scope and name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScriptKey {
+    /// Owning project, or `None` for a workspace package.
+    pub board: Option<String>,
+    /// Package name without any `local:` prefix.
+    pub name: String,
+}
+
+impl ScriptKey {
+    /// Key of a package.
+    #[must_use]
+    pub fn of(package: &ScriptPackage) -> Self {
+        Self {
+            board: package.board.clone(),
+            name: package.name.clone(),
+        }
+    }
+}
+
 /// What [`load_snapshot`] should read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SnapshotRequest {
-    /// Preferred board name; falls back to the first board when missing.
-    pub board: Option<String>,
     /// Thread whose detail should be loaded.
-    pub thread: Option<ThreadNumber>,
+    pub thread: Option<ThreadRef>,
 }
 
-/// Everything the views render, read from the daemon in one pass.
+/// Everything the views render, read from the daemon across every project in one pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiSnapshot {
-    /// All boards.
+    /// Every registered project.
     pub boards: Vec<Board>,
-    /// Board the rest of the snapshot belongs to.
-    pub board: Option<String>,
-    /// Channels of the selected board.
-    pub channels: Vec<Channel>,
-    /// Threads of the selected board in every lifecycle state.
-    pub threads: Vec<Thread>,
-    /// Threads with live leases and their observed runner state.
+    /// Threads across every project, most recently updated first.
+    pub threads: Vec<FleetThread>,
+    /// Every active lease and its observed runner state.
     pub active: Vec<ActiveThreadStatus>,
-    /// Items waiting on a human.
+    /// Items waiting on a human, across every project and the workspace.
     pub attention: Vec<AttentionItem>,
     /// Sessions of the local Latchrun service, empty when it is not running.
     pub latchrun_sessions: Vec<LatchrunSessionInfo>,
-    /// Detail of the requested thread, when it exists on the selected board.
+    /// Thread the detail belongs to.
+    pub detail_ref: Option<ThreadRef>,
+    /// Detail of the requested thread, when it exists.
     pub detail: Option<ThreadDetail>,
-    /// Published Lua packages.
+    /// Every published Lua package (workspace and project-local).
     pub scripts: Vec<ScriptPackage>,
-    /// Registered hooks.
+    /// Every hook (workspace and project).
     pub hooks: Vec<Hook>,
     /// Most recent hook runs, newest first.
     pub hook_runs: Vec<HookRun>,
+    /// Every schedule (workspace and project).
+    pub schedules: Vec<Schedule>,
+    /// Most recent schedule runs, newest first.
+    pub schedule_runs: Vec<ScheduleRun>,
     /// Event cursor taken before any read, so no later event can be missed.
     pub cursor: EventSeq,
 }
@@ -174,16 +206,17 @@ impl Default for UiSnapshot {
     fn default() -> Self {
         Self {
             boards: Vec::new(),
-            board: None,
-            channels: Vec::new(),
             threads: Vec::new(),
             active: Vec::new(),
             attention: Vec::new(),
             latchrun_sessions: Vec::new(),
+            detail_ref: None,
             detail: None,
             scripts: Vec::new(),
             hooks: Vec::new(),
             hook_runs: Vec::new(),
+            schedules: Vec::new(),
+            schedule_runs: Vec::new(),
             cursor: EventSeq::new(0),
         }
     }
@@ -196,21 +229,23 @@ impl UiSnapshot {
             .iter()
             .filter(move |run| &run.hook_id == hook)
     }
+
+    /// Recent runs of one schedule, newest first.
+    pub fn runs_for_schedule<'a>(
+        &'a self,
+        schedule: &'a ScheduleId,
+    ) -> impl Iterator<Item = &'a ScheduleRun> {
+        self.schedule_runs
+            .iter()
+            .filter(move |run| &run.schedule_id == schedule)
+    }
 }
 
-/// Pick the board to show: the preferred one when it exists, else the first board.
-#[must_use]
-pub fn resolve_board(boards: &[Board], preferred: Option<&str>) -> Option<String> {
-    preferred
-        .and_then(|name| boards.iter().find(|board| board.name == name))
-        .or_else(|| boards.first())
-        .map(|board| board.name.clone())
-}
-
-/// Read a full snapshot from the daemon.
+/// Read a full cross-project snapshot from the daemon.
 ///
 /// The cursor comes from a `ping` before any other read. Events that land during the load are
 /// therefore after the cursor, and the next long poll reloads again instead of missing them.
+/// Nothing is narrowed to one project here; the views filter at render time.
 ///
 /// # Errors
 /// Returns the first client error, except that a missing requested thread yields no detail.
@@ -220,61 +255,36 @@ pub fn load_snapshot(
 ) -> Result<UiSnapshot, ClientError> {
     let cursor = client.ping()?.cursor;
     let boards = client.list_boards()?;
-    let Some(board) = resolve_board(&boards, request.board.as_deref()) else {
-        return Ok(UiSnapshot {
-            boards,
-            cursor,
-            ..UiSnapshot::default()
-        });
-    };
-    let channels = client.list_channels(&board)?;
     let threads = client
-        .list_threads(&board, ThreadFilter::default())?
+        .list_fleet_threads(None, Some(FLEET_THREAD_LIMIT))?
         .threads;
     let status = client.status(None)?;
-    let active = status
-        .active
-        .into_iter()
-        .filter(|item| item.board == board)
-        .collect();
-    let detail = match request.thread {
-        Some(number) => match client.get_thread(&board, number) {
+    let detail = match &request.thread {
+        Some(target) => match client.get_thread(&target.board, target.number) {
             Ok(detail) => Some(detail),
             Err(error) if error.code() == ErrorCode::NotFound => None,
             Err(error) => return Err(error),
         },
         None => None,
     };
-    let scripts = client.list_scripts(Some(&board))?;
-    let hooks = client.list_hooks(Some(&board))?;
+    let scripts = client.list_scripts(None)?;
+    let hooks = client.list_hooks(None)?;
+    let schedules = client.list_schedules(None, true)?;
     Ok(UiSnapshot {
         boards,
-        board: Some(board),
-        channels,
         threads,
-        active,
+        active: status.active,
         attention: status.attention,
         latchrun_sessions: status.latchrun_sessions,
+        detail_ref: detail.as_ref().and_then(|_| request.thread.clone()),
         detail,
         scripts,
         hooks: hooks.hooks,
         hook_runs: hooks.recent_runs,
+        schedules: schedules.schedules,
+        schedule_runs: schedules.recent_runs,
         cursor,
     })
-}
-
-/// Filter threads by channel name and lifecycle state, keeping daemon order.
-#[must_use]
-pub fn filter_threads<'a>(
-    threads: &'a [Thread],
-    channel: Option<&str>,
-    state: StateFilter,
-) -> Vec<&'a Thread> {
-    threads
-        .iter()
-        .filter(|thread| channel.is_none_or(|name| thread.channel_name == name))
-        .filter(|thread| state.matches(thread.state))
-        .collect()
 }
 
 /// Live countdown of one lease at render time.
@@ -309,9 +319,11 @@ impl Countdown {
     }
 }
 
-/// One Board view row.
+/// One Overview thread row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadRow {
+    /// Project name.
+    pub board: String,
     /// Thread number.
     pub number: ThreadNumber,
     /// Title.
@@ -328,12 +340,18 @@ pub struct ThreadRow {
     pub branch: Option<String>,
     /// Live countdown, when claimed.
     pub countdown: Option<Countdown>,
+    /// Runner of the lease's session, when one is bound.
+    pub runner: Option<RunnerKind>,
+    /// Session link (a T3 Code thread URL), when the runner provides one.
+    pub link: Option<String>,
+    /// Last update (UTC epoch milliseconds).
+    pub updated_at_ms: i64,
 }
 
-/// One Sessions view row.
+/// One Sessions view row (also a card of the Overview live lease strip).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRow {
-    /// Board name.
+    /// Project name.
     pub board: String,
     /// Thread number.
     pub number: ThreadNumber,
@@ -364,7 +382,7 @@ pub struct SessionRow {
 /// Attach command fetched for a runner session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachPanel {
-    /// Board name.
+    /// Project name.
     pub board: String,
     /// Thread number.
     pub thread: ThreadNumber,
@@ -387,20 +405,22 @@ pub struct UiState {
     pub connection: Connection,
     /// Active tab.
     pub tab: Tab,
-    /// Board the user chose (or the board from `--board`).
-    pub selected_board: Option<String>,
+    /// Projects the views are narrowed to. Empty means every project.
+    pub project_filter: BTreeSet<String>,
+    /// Free-text search across threads, activity, sessions, attention, and automations.
+    pub search_query: String,
     /// Thread open in the Thread view.
-    pub selected_thread: Option<ThreadNumber>,
-    /// Channel chip filter on the Board view.
-    pub channel_filter: Option<String>,
-    /// Lifecycle filter on the Board view.
+    pub selected_thread: Option<ThreadRef>,
+    /// Lifecycle filter on the Overview.
     pub state_filter: StateFilter,
-    /// Board scope filter on the Attention view (defaults to all boards).
-    pub attention_scope: AttentionScope,
-    /// Package inspected in the Scripts view.
-    pub selected_script: Option<String>,
+    /// Live activity feed with its own event cursor.
+    pub activity: ActivityFeed,
+    /// Package inspected in the Automations view.
+    pub selected_script: Option<ScriptKey>,
     /// Loaded revision of the inspected package.
     pub script_detail: Option<ScriptDetail>,
+    /// Result of the last Preview or Run in the Automations view.
+    pub preview_result: Option<AutomationPreview>,
     /// Attach command panel in the Sessions view.
     pub attach: Option<AttachPanel>,
     /// Transient action error or confirmation.
@@ -409,21 +429,22 @@ pub struct UiState {
 }
 
 impl UiState {
-    /// Fresh state before the first snapshot.
+    /// Fresh state before the first snapshot. `initial_project` only preselects a chip.
     #[must_use]
-    pub fn new(initial_board: Option<String>, now: Instant) -> Self {
+    pub fn new(initial_project: Option<String>, now: Instant) -> Self {
         Self {
             snapshot: UiSnapshot::default(),
             loaded_at: now,
             connection: Connection::Connecting,
-            tab: Tab::Board,
-            selected_board: initial_board,
+            tab: Tab::Overview,
+            project_filter: initial_project.into_iter().collect(),
+            search_query: String::new(),
             selected_thread: None,
-            channel_filter: None,
             state_filter: StateFilter::Open,
-            attention_scope: AttentionScope::AllBoards,
+            activity: ActivityFeed::default(),
             selected_script: None,
             script_detail: None,
+            preview_result: None,
             attach: None,
             notice: None,
             generation: 0,
@@ -434,8 +455,7 @@ impl UiState {
     #[must_use]
     pub fn snapshot_request(&self) -> SnapshotRequest {
         SnapshotRequest {
-            board: self.selected_board.clone(),
-            thread: self.selected_thread,
+            thread: self.selected_thread.clone(),
         }
     }
 
@@ -450,19 +470,16 @@ impl UiState {
         if generation != self.generation {
             return false;
         }
-        if snapshot.board != self.selected_board {
-            self.channel_filter = None;
-            self.selected_script = None;
-            self.script_detail = None;
+        // A chip for a project that no longer exists would hide everything.
+        if !snapshot.boards.is_empty() {
+            self.project_filter
+                .retain(|name| snapshot.boards.iter().any(|board| &board.name == name));
         }
-        self.selected_board.clone_from(&snapshot.board);
-        if let Some(channel) = &self.channel_filter
-            && !snapshot.channels.iter().any(|known| &known.name == channel)
-        {
-            self.channel_filter = None;
-        }
-        if let Some(script) = &self.selected_script
-            && !snapshot.scripts.iter().any(|known| &known.name == script)
+        if let Some(key) = &self.selected_script
+            && !snapshot
+                .scripts
+                .iter()
+                .any(|known| &ScriptKey::of(known) == key)
         {
             self.selected_script = None;
             self.script_detail = None;
@@ -487,56 +504,95 @@ impl UiState {
         self.connection = Connection::Failed(message);
     }
 
-    /// Switch boards. Thread, filters, and inspector reset; the next refresh loads the board.
-    pub fn select_board(&mut self, name: &str) {
-        if self.selected_board.as_deref() == Some(name) {
-            return;
-        }
-        self.selected_board = Some(name.to_owned());
-        self.selected_thread = None;
-        self.channel_filter = None;
-        self.selected_script = None;
-        self.script_detail = None;
-        self.attach = None;
-        if self.tab == Tab::Thread {
-            self.tab = Tab::Board;
+    /// Toggle one project chip.
+    pub fn toggle_project(&mut self, name: &str) {
+        if !self.project_filter.remove(name) {
+            self.project_filter.insert(name.to_owned());
         }
     }
 
-    /// Open a thread on the selected board in the Thread view.
-    pub fn show_thread(&mut self, number: ThreadNumber) {
-        self.selected_thread = Some(number);
+    /// Select the `All projects` chip.
+    pub fn clear_project_filter(&mut self) {
+        self.project_filter.clear();
+    }
+
+    /// Whether a project passes the chip filter.
+    #[must_use]
+    pub fn project_visible(&self, board: &str) -> bool {
+        self.project_filter.is_empty() || self.project_filter.contains(board)
+    }
+
+    /// Whether an item scoped to `board` passes the chip filter. Workspace items (`None`)
+    /// concern every project, so they always pass.
+    #[must_use]
+    pub fn scope_visible(&self, board: Option<&str>) -> bool {
+        board.is_none_or(|name| self.project_visible(name))
+    }
+
+    /// Whether the search query matches any of `fields`.
+    #[must_use]
+    pub fn search_matches(&self, fields: &[&str]) -> bool {
+        format::matches_query(&self.search_query, fields)
+    }
+
+    /// Project used as the context of a Preview or Run: the first selected chip, else the
+    /// first project.
+    #[must_use]
+    pub fn context_project(&self) -> Option<String> {
+        self.project_filter
+            .iter()
+            .next()
+            .cloned()
+            .or_else(|| self.snapshot.boards.first().map(|board| board.name.clone()))
+    }
+
+    /// Open a thread in the Thread view. Never changes the project chips.
+    pub fn open_thread(&mut self, board: &str, number: ThreadNumber) {
+        self.selected_thread = Some(ThreadRef::new(board, number));
         self.tab = Tab::Thread;
         self.notice = None;
-    }
-
-    /// Open a thread (switching boards first if needed) in the Thread view.
-    pub fn open_thread(&mut self, board: &str, number: ThreadNumber) {
-        self.select_board(board);
-        self.show_thread(number);
     }
 
     /// Detail of the selected thread, once the snapshot for it has loaded.
     #[must_use]
     pub fn selected_detail(&self) -> Option<&ThreadDetail> {
-        let number = self.selected_thread?;
-        if self.snapshot.board != self.selected_board {
+        let selected = self.selected_thread.as_ref()?;
+        if self.snapshot.detail_ref.as_ref() != Some(selected) {
             return None;
         }
-        self.snapshot
-            .detail
-            .as_ref()
-            .filter(|detail| detail.thread.number == number)
+        self.snapshot.detail.as_ref()
     }
 
-    /// Threads passing the channel and state filters.
+    /// Threads passing the project, state, and search filters, in daemon order.
     #[must_use]
-    pub fn visible_threads(&self) -> Vec<&Thread> {
-        filter_threads(
-            &self.snapshot.threads,
-            self.channel_filter.as_deref(),
-            self.state_filter,
-        )
+    pub fn visible_threads(&self) -> Vec<&FleetThread> {
+        self.snapshot
+            .threads
+            .iter()
+            .filter(|item| self.project_visible(&item.board))
+            .filter(|item| self.state_filter.matches(item.thread.state))
+            .filter(|item| self.thread_matches_search(item))
+            .collect()
+    }
+
+    fn thread_matches_search(&self, item: &FleetThread) -> bool {
+        let number = format!("#{}", item.thread.number);
+        let reference = format!("{}#{}", item.board, item.thread.number);
+        let actor = item
+            .thread
+            .active_lease
+            .as_ref()
+            .map_or("", |lease| lease.actor.as_str());
+        let mut fields = vec![
+            item.board.as_str(),
+            item.thread.title.as_str(),
+            item.thread.channel_name.as_str(),
+            number.as_str(),
+            reference.as_str(),
+            actor,
+        ];
+        fields.extend(item.thread.labels.iter().map(String::as_str));
+        self.search_matches(&fields)
     }
 
     /// Live countdown for a lease at `now`.
@@ -545,14 +601,17 @@ impl UiState {
         Countdown::of(lease, self.loaded_at, now)
     }
 
-    /// Board view rows at `now`.
+    /// Overview thread rows at `now`.
     #[must_use]
     pub fn thread_rows(&self, now: Instant) -> Vec<ThreadRow> {
         self.visible_threads()
             .into_iter()
-            .map(|thread| {
+            .map(|item| {
+                let thread = &item.thread;
                 let lease = thread.active_lease.as_ref();
+                let session = lease.and_then(|lease| lease.session.as_ref());
                 ThreadRow {
+                    board: item.board.clone(),
                     number: thread.number,
                     title: thread.title.clone(),
                     channel: thread.channel_name.clone(),
@@ -563,17 +622,37 @@ impl UiState {
                         .and_then(|lease| lease.worktree.as_ref())
                         .map(|worktree| worktree.branch.clone()),
                     countdown: lease.map(|lease| self.countdown(lease, now)),
+                    runner: session.map(|session| session.kind),
+                    link: session.and_then(|session| session.link.clone()),
+                    updated_at_ms: thread.updated_at_ms,
                 }
             })
             .collect()
     }
 
-    /// Sessions view rows at `now`.
+    /// Active leases passing the project and search filters.
+    fn visible_active(&self) -> impl Iterator<Item = &ActiveThreadStatus> {
+        self.snapshot.active.iter().filter(|active| {
+            let number = format!("#{}", active.thread.number);
+            let actor = active
+                .thread
+                .active_lease
+                .as_ref()
+                .map_or("", |lease| lease.actor.as_str());
+            self.project_visible(&active.board)
+                && self.search_matches(&[
+                    active.board.as_str(),
+                    active.thread.title.as_str(),
+                    number.as_str(),
+                    actor,
+                ])
+        })
+    }
+
+    /// Sessions view rows (every active lease across matching projects) at `now`.
     #[must_use]
     pub fn session_rows(&self, now: Instant) -> Vec<SessionRow> {
-        self.snapshot
-            .active
-            .iter()
+        self.visible_active()
             .map(|active| {
                 let lease = active.thread.active_lease.as_ref();
                 let session = lease.and_then(|lease| lease.session.as_ref());
@@ -606,46 +685,169 @@ impl UiState {
         &self.snapshot.latchrun_sessions
     }
 
-    /// Attention items visible under the current [`AttentionScope`].
+    /// Activity events passing the project and search filters, newest first. Workspace
+    /// events (no project) always pass the project filter.
+    #[must_use]
+    pub fn visible_activity(&self) -> Vec<&FleetEvent> {
+        self.activity
+            .events
+            .iter()
+            .filter(|event| self.scope_visible(event.board.as_deref()))
+            .filter(|event| {
+                let summary = format::event_summary(event);
+                let number = event
+                    .event
+                    .thread_number
+                    .map(|number| format!("#{number}"))
+                    .unwrap_or_default();
+                self.search_matches(&[
+                    event.board.as_deref().unwrap_or("workspace"),
+                    event.event.kind.as_str(),
+                    event.event.actor.as_str(),
+                    event.event.channel_name.as_deref().unwrap_or(""),
+                    number.as_str(),
+                    summary.as_str(),
+                ])
+            })
+            .collect()
+    }
+
+    /// Attention items passing the project and search filters. Workspace items always pass
+    /// the project filter.
     #[must_use]
     pub fn visible_attention(&self) -> Vec<&AttentionItem> {
-        match self.attention_scope {
-            AttentionScope::AllBoards => self.snapshot.attention.iter().collect(),
-            AttentionScope::SelectedBoard => {
-                // Workspace items (no project) concern every project, so they always show.
-                let selected = self.selected_board.as_deref();
-                self.snapshot
-                    .attention
-                    .iter()
-                    .filter(|item| {
-                        selected.is_none_or(|name| {
-                            item.board.as_deref().is_none_or(|board| board == name)
-                        })
-                    })
-                    .collect()
-            }
-        }
+        self.snapshot
+            .attention
+            .iter()
+            .filter(|item| self.scope_visible(item.board.as_deref()))
+            .filter(|item| {
+                self.search_matches(&[
+                    item.board.as_deref().unwrap_or("workspace"),
+                    item.kind.as_str(),
+                    item.summary.as_str(),
+                ])
+            })
+            .collect()
     }
 
-    /// Number of attention items across all boards (the Attention tab badge).
+    /// Hooks passing the project and search filters.
     #[must_use]
-    pub const fn attention_count(&self) -> usize {
-        self.snapshot.attention.len()
+    pub fn visible_hooks(&self) -> Vec<&Hook> {
+        self.snapshot
+            .hooks
+            .iter()
+            .filter(|hook| self.scope_visible(hook.board.as_deref()))
+            .filter(|hook| {
+                self.search_matches(&[
+                    hook.board.as_deref().unwrap_or("workspace"),
+                    hook.name.as_str(),
+                    hook.script_name.as_str(),
+                    hook.event_kind.as_str(),
+                    hook.approval_status.as_str(),
+                ])
+            })
+            .collect()
     }
 
-    /// Number of active leased threads (the Sessions tab badge).
+    /// Schedules passing the project and search filters.
     #[must_use]
-    pub const fn session_count(&self) -> usize {
-        self.snapshot.active.len()
+    pub fn visible_schedules(&self) -> Vec<&Schedule> {
+        self.snapshot
+            .schedules
+            .iter()
+            .filter(|schedule| self.scope_visible(schedule.board.as_deref()))
+            .filter(|schedule| {
+                self.search_matches(&[
+                    schedule.board.as_deref().unwrap_or("workspace"),
+                    schedule.name.as_str(),
+                    schedule.script_name.as_deref().unwrap_or(""),
+                    schedule.mode.as_str(),
+                    schedule.approval_status.as_str(),
+                ])
+            })
+            .collect()
     }
 
-    /// Number of open threads on the board (the Board tab badge).
+    /// Script packages passing the project and search filters: workspace packages first
+    /// (built-in `std.*` ahead of the rest), then project-local ones.
+    #[must_use]
+    pub fn visible_scripts(&self) -> Vec<&ScriptPackage> {
+        let mut scripts: Vec<&ScriptPackage> = self
+            .snapshot
+            .scripts
+            .iter()
+            .filter(|package| self.scope_visible(package.board.as_deref()))
+            .filter(|package| {
+                let address = package.address();
+                self.search_matches(&[
+                    package.board.as_deref().unwrap_or("workspace"),
+                    address.as_str(),
+                ])
+            })
+            .collect();
+        scripts.sort_by_key(|package| {
+            (
+                package.board.is_some(),
+                !package.name.starts_with(STD_SCRIPT_PREFIX),
+                package.board.clone(),
+                package.name.clone(),
+            )
+        });
+        scripts
+    }
+
+    /// Starter catalog cards. Status considers every registration, whatever the filter.
+    #[must_use]
+    pub fn starter_cards(&self) -> Vec<StarterCard> {
+        automations::starter_cards(&self.snapshot.hooks, &self.snapshot.schedules)
+            .into_iter()
+            .filter(|card| {
+                self.search_matches(&[
+                    card.starter.name,
+                    card.starter.title,
+                    card.starter.description,
+                ])
+            })
+            .collect()
+    }
+
+    /// Hooks and schedules waiting for an operator, within the project filter.
+    #[must_use]
+    pub fn pending_approval_count(&self) -> usize {
+        let hooks = self
+            .snapshot
+            .hooks
+            .iter()
+            .filter(|hook| self.scope_visible(hook.board.as_deref()))
+            .filter(|hook| hook.approval_status == APPROVAL_PENDING)
+            .count();
+        let schedules = self
+            .snapshot
+            .schedules
+            .iter()
+            .filter(|schedule| self.scope_visible(schedule.board.as_deref()))
+            .filter(|schedule| schedule.approval_status == APPROVAL_PENDING)
+            .count();
+        hooks.saturating_add(schedules)
+    }
+
+    /// Visible attention items of kind `approval_pending`.
+    #[must_use]
+    pub fn approval_attention_count(&self) -> usize {
+        self.visible_attention()
+            .iter()
+            .filter(|item| item.kind == "approval_pending")
+            .count()
+    }
+
+    /// Open threads within the project filter (the Overview badge).
     #[must_use]
     pub fn open_thread_count(&self) -> usize {
         self.snapshot
             .threads
             .iter()
-            .filter(|thread| thread.state == ThreadState::Open)
+            .filter(|item| self.project_visible(&item.board))
+            .filter(|item| item.thread.state == ThreadState::Open)
             .count()
     }
 
@@ -653,11 +855,20 @@ impl UiState {
     #[must_use]
     pub fn tab_badge(&self, tab: Tab) -> Option<usize> {
         match tab {
-            Tab::Board => Some(self.open_thread_count()),
+            Tab::Overview => Some(self.open_thread_count()),
             Tab::Thread => None,
-            Tab::Attention => Some(self.attention_count()),
-            Tab::Sessions => Some(self.session_count()),
-            Tab::Scripts => Some(self.snapshot.scripts.len()),
+            Tab::Attention => Some(self.visible_attention().len()),
+            Tab::Sessions => Some(self.visible_active().count()),
+            Tab::Automations => Some(self.pending_approval_count()),
+        }
+    }
+
+    /// Navigation label of a tab, such as `Thread slateyard#7`.
+    #[must_use]
+    pub fn tab_label(&self, tab: Tab) -> String {
+        match (tab, &self.selected_thread) {
+            (Tab::Thread, Some(selected)) => format!("Thread {}", selected.label()),
+            _ => tab.label().to_owned(),
         }
     }
 
@@ -696,5 +907,19 @@ mod tests {
         assert!(state.apply_snapshot(second, UiSnapshot::default(), now));
         assert_eq!(state.connection, Connection::Connected);
         assert_eq!(state.connection_label(), "Connected · seq #0");
+    }
+
+    #[test]
+    fn project_chips_toggle_and_clear() {
+        let mut state = UiState::new(Some("alpha".to_owned()), Instant::now());
+        assert!(state.project_visible("alpha"));
+        assert!(!state.project_visible("beta"));
+        assert!(state.scope_visible(None));
+        state.toggle_project("beta");
+        assert!(state.project_visible("beta"));
+        state.toggle_project("alpha");
+        assert!(!state.project_visible("alpha"));
+        state.clear_project_filter();
+        assert!(state.project_visible("gamma"));
     }
 }

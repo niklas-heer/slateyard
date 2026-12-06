@@ -1,0 +1,402 @@
+//! Display-independent logic of the Automations view: starter catalog status, the action a
+//! hook or schedule button performs, and dry-run previews.
+
+use slateyard_client::{AddHookParams, AddScheduleParams, ScriptRun};
+use slateyard_model::{
+    APPROVAL_PENDING, Hook, ProposedMutation, STARTER_AUTOMATIONS, Schedule, ScheduleMode,
+    ScheduleSpec, StarterAutomation, StarterKind,
+};
+
+/// Whether a starter automation is set up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarterStatus {
+    /// A manual script: run it by hand, nothing to enable.
+    Manual,
+    /// At least one live hook or schedule runs it.
+    Active,
+    /// Registered, but waiting for an operator to approve it.
+    PendingApproval,
+    /// Registered, but every registration is disabled or paused.
+    Paused,
+    /// No hook or schedule runs it yet.
+    NotEnabled,
+}
+
+impl StarterStatus {
+    /// Badge text and CSS modifier.
+    #[must_use]
+    pub const fn badge(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Manual => ("manual", "badge-muted"),
+            Self::Active => ("active", "badge-done"),
+            Self::PendingApproval => ("pending approval", "badge-warn"),
+            Self::Paused => ("paused", "badge-muted"),
+            Self::NotEnabled => ("not enabled", "badge-muted"),
+        }
+    }
+}
+
+/// Badge text for a starter kind.
+#[must_use]
+pub const fn starter_kind_label(kind: StarterKind) -> &'static str {
+    match kind {
+        StarterKind::Manual => "Manual",
+        StarterKind::Hook => "Hook",
+        StarterKind::Schedule => "Schedule",
+    }
+}
+
+/// Registration of a starter automation, by the hooks or schedules that pin it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StarterTrigger {
+    /// Manual script; nothing to register.
+    None,
+    /// The hook that runs it (the first matching one), if any.
+    Hook(Option<Hook>),
+    /// The schedule that runs it (the first matching one), if any.
+    Schedule(Option<Schedule>),
+}
+
+/// One catalog card of the Automations view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StarterCard {
+    /// Catalog entry.
+    pub starter: StarterAutomation,
+    /// Current status.
+    pub status: StarterStatus,
+    /// The registered trigger, for hook and schedule templates.
+    pub trigger: StarterTrigger,
+    /// Whether a dry-run preview can run (scripts that need no lease proof or event).
+    pub previewable: bool,
+    /// Whether a committed run is safe from the UI (read-only digests).
+    pub runnable: bool,
+}
+
+/// Whether `starter` can be previewed with a dry run from the UI.
+#[must_use]
+pub const fn previewable(starter: &StarterAutomation) -> bool {
+    matches!(starter.kind, StarterKind::Schedule)
+}
+
+/// Whether `starter` can be run for real from the UI: only read-only digests.
+#[must_use]
+pub fn runnable(starter: &StarterAutomation) -> bool {
+    starter.schedule_mode == Some(ScheduleMode::WorkspaceDigest)
+}
+
+/// Status of every registration matching a script name.
+fn status_of<'a>(mut registrations: impl Iterator<Item = (bool, &'a str)>) -> StarterStatus {
+    let mut any = false;
+    let mut pending = false;
+    let active = registrations.any(|(enabled, approval)| {
+        any = true;
+        pending |= approval == APPROVAL_PENDING;
+        enabled
+    });
+    if active {
+        StarterStatus::Active
+    } else if pending {
+        StarterStatus::PendingApproval
+    } else if any {
+        StarterStatus::Paused
+    } else {
+        StarterStatus::NotEnabled
+    }
+}
+
+/// Status of one starter given the registered hooks and schedules.
+#[must_use]
+pub fn starter_card(
+    starter: StarterAutomation,
+    hooks: &[Hook],
+    schedules: &[Schedule],
+) -> StarterCard {
+    let (status, trigger) = match starter.kind {
+        StarterKind::Manual => (StarterStatus::Manual, StarterTrigger::None),
+        StarterKind::Hook => {
+            let matching: Vec<&Hook> = hooks
+                .iter()
+                .filter(|hook| hook.script_name == starter.name)
+                .collect();
+            let status = status_of(
+                matching
+                    .iter()
+                    .map(|hook| (hook.enabled, hook.approval_status.as_str())),
+            );
+            let first = matching
+                .iter()
+                .find(|hook| hook.enabled)
+                .or_else(|| matching.first())
+                .map(|hook| (*hook).clone());
+            (status, StarterTrigger::Hook(first))
+        }
+        StarterKind::Schedule => {
+            let matching: Vec<&Schedule> = schedules
+                .iter()
+                .filter(|schedule| schedule.script_name.as_deref() == Some(starter.name))
+                .collect();
+            let status = status_of(
+                matching
+                    .iter()
+                    .map(|schedule| (schedule.enabled, schedule.approval_status.as_str())),
+            );
+            let first = matching
+                .iter()
+                .find(|schedule| schedule.enabled)
+                .or_else(|| matching.first())
+                .map(|schedule| (*schedule).clone());
+            (status, StarterTrigger::Schedule(first))
+        }
+    };
+    StarterCard {
+        previewable: previewable(&starter),
+        runnable: runnable(&starter),
+        starter,
+        status,
+        trigger,
+    }
+}
+
+/// Catalog cards for every built-in starter, in catalog order.
+#[must_use]
+pub fn starter_cards(hooks: &[Hook], schedules: &[Schedule]) -> Vec<StarterCard> {
+    STARTER_AUTOMATIONS
+        .iter()
+        .map(|starter| starter_card(*starter, hooks, schedules))
+        .collect()
+}
+
+/// Name a starter registers under: the package name with dots turned into dashes
+/// (`std.result_gate` becomes `std-result_gate`).
+#[must_use]
+pub fn starter_registration_name(starter: &StarterAutomation) -> String {
+    starter.name.replace('.', "-")
+}
+
+/// Parameters that register a hook template as a workspace hook.
+#[must_use]
+pub fn starter_hook_params(starter: &StarterAutomation) -> Option<AddHookParams> {
+    let event_kind = starter.event_kind?;
+    Some(AddHookParams {
+        board: None,
+        name: starter_registration_name(starter),
+        script_name: starter.name.to_owned(),
+        script_revision: None,
+        event_kind: event_kind.to_owned(),
+        channel_filter: None,
+        board_filter: Vec::new(),
+        card_type_filter: starter.card_type_filter.map(str::to_owned),
+        label_filter: None,
+    })
+}
+
+/// Parameters that register a schedule template as a workspace schedule.
+#[must_use]
+pub fn starter_schedule_params(starter: &StarterAutomation) -> Option<AddScheduleParams> {
+    let cron = starter.cron?;
+    Some(AddScheduleParams {
+        board: None,
+        name: starter_registration_name(starter),
+        every_secs: None,
+        cron: Some(cron.to_owned()),
+        timezone: Some("local".to_owned()),
+        script_name: Some(starter.name.to_owned()),
+        script_revision: None,
+        mode: starter.schedule_mode,
+    })
+}
+
+/// What the toggle button of a hook or schedule does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriggerAction {
+    /// Button label.
+    pub label: &'static str,
+    /// Value passed to `set_hook_enabled` or `set_schedule_enabled`.
+    pub enable: bool,
+    /// Whether the button approves a pending proposal (needs an operator).
+    pub approves: bool,
+}
+
+/// Toggle action of a hook.
+#[must_use]
+pub fn hook_action(hook: &Hook) -> TriggerAction {
+    toggle(hook.enabled, &hook.approval_status, "Enable", "Disable")
+}
+
+/// Toggle action of a schedule.
+#[must_use]
+pub fn schedule_action(schedule: &Schedule) -> TriggerAction {
+    toggle(
+        schedule.enabled,
+        &schedule.approval_status,
+        "Resume",
+        "Pause",
+    )
+}
+
+fn toggle(enabled: bool, approval: &str, on: &'static str, off: &'static str) -> TriggerAction {
+    if approval == APPROVAL_PENDING {
+        TriggerAction {
+            label: "Approve",
+            enable: true,
+            approves: true,
+        }
+    } else if enabled {
+        TriggerAction {
+            label: off,
+            enable: false,
+            approves: false,
+        }
+    } else {
+        TriggerAction {
+            label: on,
+            enable: true,
+            approves: false,
+        }
+    }
+}
+
+/// Human cadence of a schedule, such as `every 15m 00s` or `cron 0 9 * * * (local)`.
+#[must_use]
+pub fn cadence(spec: &ScheduleSpec) -> String {
+    match spec {
+        ScheduleSpec::Every { seconds } => {
+            format!(
+                "every {}",
+                crate::format::duration_ms(seconds.saturating_mul(1_000))
+            )
+        }
+        ScheduleSpec::Cron { expr, timezone } => format!("cron {expr} ({timezone})"),
+    }
+}
+
+/// One-line description of a proposed mutation.
+#[must_use]
+pub fn describe_mutation(mutation: &ProposedMutation) -> String {
+    match mutation {
+        ProposedMutation::PostCard {
+            thread, card_type, ..
+        } => format!("post a {card_type} card on #{thread}"),
+        ProposedMutation::AddLabel { thread, label } => format!("label #{thread} {label}"),
+        ProposedMutation::RemoveLabel { thread, label } => {
+            format!("remove label {label} from #{thread}")
+        }
+        ProposedMutation::RenewLease { thread, .. } => format!("renew the lease on #{thread}"),
+        ProposedMutation::ReleaseLease { thread, done, .. } => {
+            if *done {
+                format!("release #{thread} as done")
+            } else {
+                format!("release the lease on #{thread}")
+            }
+        }
+    }
+}
+
+/// Result of a Preview or Run from the Automations view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutomationPreview {
+    /// Package address that ran.
+    pub script: String,
+    /// Revision that ran.
+    pub revision: u32,
+    /// Project the run used as its context.
+    pub board: String,
+    /// Whether this was a dry run that wrote nothing.
+    pub dry_run: bool,
+    /// Proposed (or committed) mutations, described.
+    pub mutations: Vec<String>,
+    /// Mutations committed (zero for a dry run).
+    pub mutations_applied: u32,
+    /// Pretty-printed JSON result of the script.
+    pub result: String,
+}
+
+impl AutomationPreview {
+    /// Build the preview from a script run on `board`.
+    #[must_use]
+    pub fn from_run(board: &str, run: &ScriptRun) -> Self {
+        Self {
+            script: run.name.clone(),
+            revision: run.revision,
+            board: board.to_owned(),
+            dry_run: run.dry_run,
+            mutations: run.plan.mutations.iter().map(describe_mutation).collect(),
+            mutations_applied: run.mutations_applied,
+            result: pretty_json(&run.plan.result),
+        }
+    }
+}
+
+/// Pretty-print JSON, falling back to compact text.
+#[must_use]
+pub fn pretty_json(value: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use slateyard_model::{APPROVAL_APPROVED, ThreadNumber};
+
+    use super::*;
+
+    #[test]
+    fn toggles_cover_pending_enabled_and_paused() {
+        let approve = toggle(false, APPROVAL_PENDING, "Enable", "Disable");
+        assert_eq!(approve.label, "Approve");
+        assert!(approve.enable && approve.approves);
+        let off = toggle(true, APPROVAL_APPROVED, "Resume", "Pause");
+        assert_eq!(off.label, "Pause");
+        assert!(!off.enable);
+        let on = toggle(false, APPROVAL_APPROVED, "Resume", "Pause");
+        assert_eq!(on.label, "Resume");
+        assert!(on.enable && !on.approves);
+    }
+
+    #[test]
+    fn starter_params_follow_the_catalog() {
+        let gate = STARTER_AUTOMATIONS
+            .iter()
+            .find(|starter| starter.name == "std.review_flag")
+            .copied()
+            .unwrap();
+        let hook = starter_hook_params(&gate).unwrap();
+        assert_eq!(hook.name, "std-review_flag");
+        assert_eq!(hook.event_kind, "card.posted");
+        assert_eq!(hook.card_type_filter.as_deref(), Some("result"));
+        assert!(hook.board.is_none());
+        assert!(starter_schedule_params(&gate).is_none());
+
+        let digest = STARTER_AUTOMATIONS
+            .iter()
+            .find(|starter| starter.name == "std.maintenance_digest")
+            .copied()
+            .unwrap();
+        let schedule = starter_schedule_params(&digest).unwrap();
+        assert_eq!(schedule.cron.as_deref(), Some("0 8 * * 1"));
+        assert_eq!(schedule.mode, Some(ScheduleMode::WorkspaceDigest));
+        assert!(runnable(&digest) && previewable(&digest));
+    }
+
+    #[test]
+    fn mutations_and_cadence_read_naturally() {
+        let thread = ThreadNumber::new(4).unwrap();
+        assert_eq!(
+            describe_mutation(&ProposedMutation::AddLabel {
+                thread,
+                label: "stale".to_owned()
+            }),
+            "label #4 stale"
+        );
+        assert_eq!(
+            cadence(&ScheduleSpec::Every { seconds: 900 }),
+            "every 15m 00s"
+        );
+        assert_eq!(
+            cadence(&ScheduleSpec::Cron {
+                expr: "0 9 * * *".to_owned(),
+                timezone: "UTC".to_owned()
+            }),
+            "cron 0 9 * * * (UTC)"
+        );
+    }
+}

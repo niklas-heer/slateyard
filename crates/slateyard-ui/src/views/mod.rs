@@ -2,8 +2,8 @@
 //! to the daemon; none of them writes board state locally.
 
 mod attention;
-mod board;
-mod scripts;
+mod automations;
+mod overview;
 mod sessions;
 mod thread;
 mod widgets;
@@ -16,6 +16,7 @@ use dioxus::prelude::*;
 use slateyard_client::SlateyardClient;
 use tokio::sync::mpsc;
 
+use crate::activity::drain_activity;
 use crate::live::{self, WaitOutcome};
 use crate::state::{Connection, Tab, UiState, load_snapshot};
 
@@ -23,15 +24,28 @@ use crate::state::{Connection, Tab, UiState, load_snapshot};
 #[derive(Clone)]
 struct RefreshTrigger(mpsc::UnboundedSender<()>);
 
+impl RefreshTrigger {
+    /// Ask the root task to reload. Safe to call from spawned tasks.
+    fn request(&self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// The root refresh trigger. Take it in the component (or event handler) before spawning a
+/// task that needs to refresh after its daemon call.
+fn refresh_trigger() -> RefreshTrigger {
+    consume_context::<RefreshTrigger>()
+}
+
 /// Launch-time configuration shared with every component through Dioxus context.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     /// Client for the local daemon (auto-starts it when nothing is listening).
     pub client: SlateyardClient,
-    /// Board from `--board`, if any.
-    pub initial_board: Option<String>,
-    /// Actor label used for human replies.
-    pub actor: String,
+    /// Project from `--board` / `--project`, preselected in the project chips.
+    pub initial_project: Option<String>,
+    /// Explicit actor label, or `None` to act as the daemon's operator.
+    pub actor: Option<String>,
 }
 
 /// Client from the app context.
@@ -66,17 +80,42 @@ async fn refresh(client: SlateyardClient, mut state: Signal<UiState>) -> bool {
     }
 }
 
+/// Drain every event after the activity feed's own cursor into the feed.
+///
+/// Each drain reads a bounded number of batches; while the daemon still has more, drain again
+/// before going back to the long poll, so a burst never leaves a gap in the feed. Returns
+/// `false` when the daemon could not be read (the feed cursor stays put and the next drain
+/// re-reads the same events, which the feed dedupes).
+#[expect(
+    clippy::future_not_send,
+    reason = "Dioxus signals are single-threaded; this future runs on the UI's local executor"
+)]
+async fn sync_activity(client: SlateyardClient, mut state: Signal<UiState>) -> bool {
+    loop {
+        let since = state.peek().activity.feed_cursor;
+        match live::fetch(client.clone(), move |client| drain_activity(client, since)).await {
+            Ok(delta) => {
+                let more = delta.more;
+                state.write().activity.apply(delta);
+                if !more {
+                    return true;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Ask the root `App` task to reload the snapshot immediately.
 ///
 /// Using a root-owned channel instead of `spawn` inside a child component guarantees that
 /// switching tabs (which unmounts the clicking view) never cancels the in-flight reload.
 fn refresh_now(_state: Signal<UiState>) {
-    let trigger = consume_context::<RefreshTrigger>();
-    let _ = trigger.0.send(());
+    refresh_trigger().request();
 }
 
-/// Keep the snapshot current: reload, then long-poll for the next event and reload again.
-/// Reconnects after failures. No polling happens while the board is quiet.
+/// Keep the snapshot and activity feed current: reload, then long-poll for the next event and
+/// reload again. Reconnects after failures. No polling happens while the workspace is quiet.
 #[expect(
     clippy::future_not_send,
     reason = "Dioxus signals are single-threaded; this future runs on the UI's local executor"
@@ -84,6 +123,7 @@ fn refresh_now(_state: Signal<UiState>) {
 async fn live_loop(client: SlateyardClient, mut state: Signal<UiState>) {
     loop {
         if refresh(client.clone(), state).await {
+            sync_activity(client.clone(), state).await;
             loop {
                 let cursor = state.peek().snapshot.cursor;
                 let result = live::fetch(client.clone(), move |client| {
@@ -95,6 +135,7 @@ async fn live_loop(client: SlateyardClient, mut state: Signal<UiState>) {
                         if !refresh(client.clone(), state).await {
                             break;
                         }
+                        sync_activity(client.clone(), state).await;
                     }
                     WaitOutcome::Idle => {}
                     WaitOutcome::Failed(message) => {
@@ -112,8 +153,8 @@ async fn live_loop(client: SlateyardClient, mut state: Signal<UiState>) {
 #[component]
 pub fn App() -> Element {
     let config = use_context::<AppConfig>();
-    let initial_board = config.initial_board.clone();
-    let state = use_signal(move || UiState::new(initial_board, Instant::now()));
+    let initial_project = config.initial_project.clone();
+    let state = use_signal(move || UiState::new(initial_project, Instant::now()));
     let mut now = use_signal(Instant::now);
     let refresh_rx = use_hook(|| {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -149,63 +190,50 @@ pub fn App() -> Element {
         div { class: "app",
             TopBar { state }
             Tabs { state }
+            ProjectChips { state }
             Banners { state }
             main { class: "content",
                 match tab {
-                    Tab::Board => rsx! { board::BoardView { state, now } },
+                    Tab::Overview => rsx! { overview::OverviewView { state, now } },
                     Tab::Thread => rsx! { thread::ThreadView { state, now } },
                     Tab::Attention => rsx! { attention::AttentionView { state } },
                     Tab::Sessions => rsx! { sessions::SessionsView { state, now } },
-                    Tab::Scripts => rsx! { scripts::ScriptsView { state } },
+                    Tab::Automations => rsx! { automations::AutomationsView { state } },
                 }
             }
         }
     }
 }
 
-/// Brand, board switcher, and connection indicator.
+/// Brand, unified search, and connection indicator.
 #[component]
 fn TopBar(state: Signal<UiState>) -> Element {
-    let (boards, selected, dot, label) = {
+    let (query, dot, label) = {
         let ui = state.read();
         let dot = match ui.connection {
             Connection::Connected => "dot ok",
             Connection::Failed(_) => "dot bad",
             Connection::Connecting => "dot",
         };
-        (
-            ui.snapshot
-                .boards
-                .iter()
-                .map(|board| board.name.clone())
-                .collect::<Vec<_>>(),
-            ui.selected_board.clone().unwrap_or_default(),
-            dot,
-            ui.connection_label(),
-        )
+        (ui.search_query.clone(), dot, ui.connection_label())
     };
+    let has_query = !query.is_empty();
     rsx! {
         header { class: "topbar",
             div { class: "brand", "Slate" span { "yard" } }
-            select {
-                class: "board-select",
-                title: "Board",
-                onchange: move |event: Event<FormData>| {
-                    let name = event.value();
-                    if !name.is_empty() {
-                        state.write().select_board(&name);
-                        refresh_now(state);
-                    }
-                },
-                if boards.is_empty() {
-                    option { value: "", "No boards yet" }
+            div { class: "search",
+                input {
+                    r#type: "search",
+                    placeholder: "Search threads, activity, sessions, automations",
+                    value: "{query}",
+                    oninput: move |event: Event<FormData>| state.write().search_query = event.value(),
                 }
-                for name in boards {
-                    option {
-                        key: "{name}",
-                        value: "{name}",
-                        selected: name == selected,
-                        "{name}"
+                if has_query {
+                    button {
+                        class: "search-clear",
+                        title: "Clear search",
+                        onclick: move |_| state.write().search_query.clear(),
+                        "×"
                     }
                 }
             }
@@ -218,6 +246,47 @@ fn TopBar(state: Signal<UiState>) -> Element {
     }
 }
 
+/// Shared multi-select project chips. `All projects` is active when no chip is selected.
+#[component]
+fn ProjectChips(state: Signal<UiState>) -> Element {
+    let (projects, all) = {
+        let ui = state.read();
+        let projects: Vec<(String, bool)> = ui
+            .snapshot
+            .boards
+            .iter()
+            .map(|board| (board.name.clone(), ui.project_filter.contains(&board.name)))
+            .collect();
+        (projects, ui.project_filter.is_empty())
+    };
+    rsx! {
+        div { class: "project-strip",
+            span { class: "strip-label", "Projects" }
+            button {
+                class: if all { "chip on" } else { "chip" },
+                onclick: move |_| state.write().clear_project_filter(),
+                "All projects"
+            }
+            for (name, on) in projects {
+                ProjectChip { key: "{name}", state, name, on }
+            }
+        }
+    }
+}
+
+/// One toggleable project chip.
+#[component]
+fn ProjectChip(state: Signal<UiState>, name: String, on: bool) -> Element {
+    let toggled = name.clone();
+    rsx! {
+        button {
+            class: if on { "chip project on" } else { "chip project" },
+            onclick: move |_| state.write().toggle_project(&toggled),
+            "{name}"
+        }
+    }
+}
+
 /// Primary tabs with live badge counts.
 #[component]
 fn Tabs(state: Signal<UiState>) -> Element {
@@ -225,26 +294,20 @@ fn Tabs(state: Signal<UiState>) -> Element {
         let ui = state.read();
         Tab::ALL
             .iter()
-            .map(|&tab| {
-                let label = match (tab, ui.selected_thread) {
-                    (Tab::Thread, Some(number)) => format!("Thread #{number}"),
-                    _ => tab.label().to_owned(),
-                };
-                (tab, label, ui.tab_badge(tab), ui.tab == tab)
-            })
+            .map(|&tab| (tab, ui.tab_label(tab), ui.tab_badge(tab), ui.tab == tab))
             .collect()
     };
     rsx! {
         nav { class: "tabs",
             for (tab, label, badge, active) in items {
                 button {
-                    key: "{label}",
+                    key: "{tab.label()}",
                     class: if active { "tab active" } else { "tab" },
                     onclick: move |_| state.write().tab = tab,
                     "{label}"
                     if let Some(count) = badge {
                         span {
-                            class: if tab == Tab::Attention && count > 0 { "count hot" } else { "count" },
+                            class: if matches!(tab, Tab::Attention | Tab::Automations) && count > 0 { "count hot" } else { "count" },
                             "{count}"
                         }
                     }

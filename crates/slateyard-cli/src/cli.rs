@@ -27,7 +27,7 @@ pub struct GlobalArgs {
     #[arg(long, global = true)]
     pub json: bool,
     /// Board name [env: `SLATEYARD_BOARD`; default: from .slateyard.toml]
-    #[arg(long, global = true, value_name = "NAME")]
+    #[arg(long, alias = "project", global = true, value_name = "NAME")]
     pub board: Option<String>,
     /// Daemon socket path [env: `SLATEYARD_SOCKET`]
     #[arg(long, global = true, value_name = "PATH")]

@@ -11,29 +11,29 @@ use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
 use slateyard_client::{SlateyardClient, default_socket_path};
 use slateyard_ui::{App, AppConfig, styles};
 
-/// Slateyard desktop board.
+/// Slateyard desktop workspace.
 #[derive(Debug, Parser)]
-#[command(name = "slateyard-ui", version, about = "Slateyard desktop board")]
+#[command(name = "slateyard-ui", version, about = "Slateyard desktop workspace")]
 struct Args {
     /// Daemon socket path (defaults to the standard Slateyard socket).
     #[arg(long, value_name = "PATH")]
     socket: Option<PathBuf>,
-    /// Board to open first (defaults to the first board).
-    #[arg(long, value_name = "NAME")]
+    /// Project to preselect in the project chips. Every project stays one click away.
+    #[arg(long, alias = "project", value_name = "NAME")]
     board: Option<String>,
-    /// Actor label used for replies posted from the UI.
-    #[arg(long, value_name = "NAME", default_value = "human")]
-    actor: String,
+    /// Actor label for replies and approvals (defaults to the daemon's operator, the local
+    /// OS user, so Approve and Enable pass the operator check).
+    #[arg(long, value_name = "NAME")]
+    actor: Option<String>,
 }
 
 fn main() {
     let args = Args::parse();
     let socket = args.socket.unwrap_or_else(default_socket_path);
-    let client =
-        SlateyardClient::with_auto_start(socket, true).with_actor(Some(args.actor.clone()));
+    let client = SlateyardClient::with_auto_start(socket, true).with_actor(args.actor.clone());
     let config = AppConfig {
         client,
-        initial_board: args.board,
+        initial_project: args.board,
         actor: args.actor,
     };
     let window = WindowBuilder::new()
