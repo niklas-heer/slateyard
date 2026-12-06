@@ -500,6 +500,38 @@ pub struct AttentionItem {
     pub summary: String,
     /// Creation timestamp (UTC epoch milliseconds).
     pub created_at_ms: i64,
+    /// Who asked the question, proposed the automation, or was refused.
+    pub actor: Option<String>,
+    /// Answers the asker offered (`choices` of a `question` card), if any.
+    pub choices: Option<Vec<String>>,
+    /// Name of the hook or schedule the item concerns.
+    pub target_name: Option<String>,
+    /// `hook` or `schedule`, when the item concerns one.
+    pub target_kind: Option<String>,
+}
+
+impl AttentionItem {
+    /// An item with no actor, choices, or automation target.
+    #[must_use]
+    pub const fn new(
+        board: Option<String>,
+        thread: Option<ThreadNumber>,
+        kind: AttentionKind,
+        summary: String,
+        created_at_ms: i64,
+    ) -> Self {
+        Self {
+            board,
+            thread,
+            kind,
+            summary,
+            created_at_ms,
+            actor: None,
+            choices: None,
+            target_name: None,
+            target_kind: None,
+        }
+    }
 }
 
 /// Active leases, attention items, and the event cursor from one read snapshot.

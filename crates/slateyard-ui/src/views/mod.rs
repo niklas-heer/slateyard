@@ -4,7 +4,9 @@
 mod attention;
 mod automations;
 mod overview;
+mod respond;
 mod sessions;
+mod stats;
 mod thread;
 mod widgets;
 
@@ -18,6 +20,7 @@ use tokio::sync::mpsc;
 
 use crate::activity::drain_activity;
 use crate::live::{self, WaitOutcome};
+use crate::notify;
 use crate::state::{Connection, ProjectIndicator, Tab, UiState, load_snapshot};
 
 /// Root-owned refresh channel so refreshes survive child tab unmounts.
@@ -66,9 +69,14 @@ async fn refresh(client: SlateyardClient, mut state: Signal<UiState>) -> bool {
     };
     match live::fetch(client, move |client| load_snapshot(client, &request)).await {
         Ok(snapshot) => {
-            state
-                .write()
-                .apply_snapshot(generation, snapshot, Instant::now());
+            let notices = {
+                let mut ui = state.write();
+                ui.apply_snapshot(generation, snapshot, Instant::now());
+                ui.take_desktop_notices()
+            };
+            for notice in &notices {
+                notify::send(notice);
+            }
             true
         }
         Err(error) => {
@@ -222,8 +230,11 @@ pub fn App() -> Element {
                     Tab::Attention => rsx! { attention::AttentionView { state } },
                     Tab::Sessions => rsx! { sessions::SessionsView { state, now } },
                     Tab::Automations => rsx! { automations::AutomationsView { state } },
+                    Tab::Stats => rsx! { stats::StatsView { state } },
                 }
             }
+            respond::Toasts { state }
+            respond::RespondModal { state }
         }
     }
 }
@@ -231,14 +242,24 @@ pub fn App() -> Element {
 /// Brand, unified search, and connection indicator.
 #[component]
 fn TopBar(state: Signal<UiState>) -> Element {
-    let (query, dot, label) = {
+    let (query, dot, label, notify_on) = {
         let ui = state.read();
         let dot = match ui.connection {
             Connection::Connected => "dot ok",
             Connection::Failed(_) => "dot bad",
             Connection::Connecting => "dot",
         };
-        (ui.search_query.clone(), dot, ui.connection_label())
+        (
+            ui.search_query.clone(),
+            dot,
+            ui.connection_label(),
+            ui.notifications_enabled,
+        )
+    };
+    let notify_title = if notify_on {
+        "Desktop notifications for new questions and approvals are on"
+    } else {
+        "Desktop notifications are off (toasts still show)"
     };
     let has_query = !query.is_empty();
     rsx! {
@@ -261,6 +282,16 @@ fn TopBar(state: Signal<UiState>) -> Element {
                 }
             }
             div { class: "spacer" }
+            button {
+                class: if notify_on { "chip on notify" } else { "chip notify" },
+                title: "{notify_title}",
+                onclick: move |_| {
+                    let mut ui = state.write();
+                    let enabled = !ui.notifications_enabled;
+                    ui.set_notifications(enabled);
+                },
+                if notify_on { "Notify on" } else { "Notify off" }
+            }
             div { class: "conn",
                 span { class: "{dot}" }
                 span { class: "mono", "{label}" }

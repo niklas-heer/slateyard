@@ -4,9 +4,10 @@
 use dioxus::prelude::*;
 use slateyard_api::AttentionItem;
 
+use super::respond::{ChoiceButton, approve};
 use super::widgets::{ScopeBadge, ThreadLink};
 use crate::format;
-use crate::state::{Tab, UiState};
+use crate::state::{ReplyAction, Tab, UiState};
 
 /// Attention queue across the selected projects and the workspace.
 #[component]
@@ -50,7 +51,9 @@ pub fn AttentionView(state: Signal<UiState>) -> Element {
     }
 }
 
-/// One attention item with its scope and a link to its thread.
+/// One attention item with its scope, a link to its thread, and its one-click actions:
+/// Respond (plus the asker's own choices) for a question, Approve and Review for a proposed
+/// hook or schedule.
 #[component]
 fn AttentionRow(state: Signal<UiState>, item: AttentionItem, now_ms: i64) -> Element {
     let (kind, class) = format::attention_badge(&item.kind);
@@ -58,6 +61,10 @@ fn AttentionRow(state: Signal<UiState>, item: AttentionItem, now_ms: i64) -> Ele
     // A thread link needs the project the thread lives on.
     let link = item.board.clone().zip(item.thread);
     let approval = item.kind == "approval_pending";
+    let question = item.kind == "question" && link.is_some();
+    let choices = item.choices.clone().unwrap_or_default();
+    let respond_item = item.clone();
+    let approve_item = item.clone();
     rsx! {
         div { class: "attention-item",
             div {
@@ -67,14 +74,44 @@ fn AttentionRow(state: Signal<UiState>, item: AttentionItem, now_ms: i64) -> Ele
                 div { "{item.summary}" }
                 div { class: "meta",
                     ScopeBadge { board: item.board.clone() }
-                    if let Some((board, number)) = link {
+                    if let Some((board, number)) = link.clone() {
                         ThreadLink { state, board, number }
+                    }
+                    if question {
+                        button {
+                            class: "btn small primary",
+                            onclick: move |_| {
+                                state.write().open_respond(&respond_item);
+                            },
+                            "Respond"
+                        }
+                    }
+                    if let (true, Some((board, number))) = (question, link) {
+                        for choice in choices {
+                            ChoiceButton {
+                                key: "{choice}",
+                                state,
+                                board: board.clone(),
+                                thread: number,
+                                to: item.actor.clone(),
+                                action: ReplyAction::Choice(choice.clone()),
+                                label: choice,
+                                primary: false,
+                                disabled: false,
+                            }
+                        }
                     }
                     if approval {
                         button {
                             class: "btn small primary",
+                            title: "Approve and enable (operator only)",
+                            onclick: move |_| approve(state, approve_item.clone()),
+                            "Approve"
+                        }
+                        button {
+                            class: "btn small",
                             onclick: move |_| state.write().tab = Tab::Automations,
-                            "Review and approve"
+                            "Review"
                         }
                     }
                 }

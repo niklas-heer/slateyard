@@ -19,7 +19,7 @@ use crate::cli::{
     ScheduleAddArgs, ScheduleCommand, ScheduleNameArgs, SchemaCommand, ScriptCommand, SkillCommand,
     SkillInstallArgs, ThreadCommand, WaitArgs, parse_thread,
 };
-use crate::context::{Context, THREAD_ENV, env_text};
+use crate::context::{BOARD_ENV, Context, THREAD_ENV, env_text};
 use crate::error::CliError;
 use crate::skill::{self, Scope};
 use crate::{git, guide, output};
@@ -68,6 +68,7 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Command::Release(args) => release(&context, &args),
         Command::Wait(args) => wait(&context, args),
         Command::Status { all } => status(&context, all),
+        Command::Stats { days } => stats(&context, days),
         Command::Show { thread } => {
             on_board(&context, |board| Ok(Request::GetThread { board, thread }))
         }
@@ -575,6 +576,24 @@ fn status(context: &Context, all: bool) -> Result<Outcome, CliError> {
         context.optional_board(&client, None)?
     };
     send(context, &client, Request::Status { board })
+}
+
+/// Workspace statistics: one project when `--board` or `SLATEYARD_BOARD` names it, else the
+/// whole workspace (a repository's `.slateyard.toml` does not narrow it).
+fn stats(context: &Context, days: Option<u32>) -> Result<Outcome, CliError> {
+    let client = context.client(context.explicit_agent()?);
+    let board = match &context.global.board {
+        Some(board) => Some(board.clone()),
+        None => env_text(BOARD_ENV)?,
+    };
+    send(
+        context,
+        &client,
+        Request::WorkspaceStats {
+            boards: board.into_iter().collect(),
+            days,
+        },
+    )
 }
 
 fn attach(context: &Context, thread: ThreadNumber) -> Result<Outcome, CliError> {

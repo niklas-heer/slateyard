@@ -720,6 +720,7 @@ impl Service {
                 boards,
                 limit,
             } => self.list_fleet_threads(state, boards, limit).await,
+            Request::WorkspaceStats { boards, days } => self.workspace_stats(boards, days).await,
             Request::ListEvents {
                 board,
                 channel,
@@ -1553,6 +1554,10 @@ impl Service {
                 kind: item.kind.as_str().to_owned(),
                 summary: item.summary,
                 created_at_ms: item.created_at_ms,
+                actor: item.actor,
+                choices: item.choices,
+                target_name: item.target_name,
+                target_kind: item.target_kind,
             })
             .collect();
         Ok(Response::Status {

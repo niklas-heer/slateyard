@@ -1,5 +1,6 @@
 //! Automations view: the built-in starter catalog, every hook and schedule with approval and
-//! circuit-breaker state, and the script library with its revision inspector.
+//! circuit-breaker state, and the function and script library with its revision inspector
+//! and a form to run (or dry-run) any runnable package with JSON arguments.
 
 use dioxus::prelude::*;
 use serde_json::json;
@@ -12,7 +13,7 @@ use slateyard_model::{
 use super::widgets::ScopeBadge;
 use super::{app_client, refresh_trigger};
 use crate::automations::{
-    self, AutomationPreview, StarterCard, StarterStatus, StarterTrigger, TriggerAction,
+    self, AutomationPreview, RunForm, StarterCard, StarterStatus, StarterTrigger, TriggerAction,
 };
 use crate::format;
 use crate::live;
@@ -63,7 +64,20 @@ pub fn AutomationsView(state: Signal<UiState>) -> Element {
             preview: ui.preview_result.clone(),
             pending: ui.pending_approval_count(),
             context: ui.context_project(),
+            projects: ui
+                .snapshot
+                .boards
+                .iter()
+                .map(|board| board.name.clone())
+                .collect(),
+            form: ui.run_form.clone(),
         }
+    };
+    // A run of the inspected package shows its result inside the inspector instead.
+    let inspected = page.detail.as_ref().map(|detail| detail.package.address());
+    let (top_preview, inspector_preview) = match page.preview.clone() {
+        Some(preview) if inspected.as_ref() == Some(&preview.script) => (None, Some(preview)),
+        other => (other, None),
     };
     let context_label = page
         .context
@@ -89,7 +103,7 @@ pub fn AutomationsView(state: Signal<UiState>) -> Element {
                 }
             }
         }
-        if let Some(preview) = page.preview {
+        if let Some(preview) = top_preview {
             PreviewBox { state, preview }
         }
         section {
@@ -122,7 +136,7 @@ pub fn AutomationsView(state: Signal<UiState>) -> Element {
             }
         }
         section {
-            div { class: "section-title", "Script library" }
+            div { class: "section-title", "Functions & Script Library" }
             div { class: "split",
                 div {
                     if page.scripts.is_empty() {
@@ -140,7 +154,15 @@ pub fn AutomationsView(state: Signal<UiState>) -> Element {
                         }
                     }
                 }
-                Inspector { state, selected: page.selected, detail: page.detail }
+                Inspector {
+                    state,
+                    selected: page.selected,
+                    detail: page.detail,
+                    preview: inspector_preview,
+                    projects: page.projects,
+                    context: page.context,
+                    form: page.form,
+                }
             }
         }
     }
@@ -157,6 +179,8 @@ struct AutomationsPage {
     preview: Option<AutomationPreview>,
     pending: usize,
     context: Option<String>,
+    projects: Vec<String>,
+    form: RunForm,
 }
 
 /// One starter catalog card with its status and actions.
@@ -637,6 +661,7 @@ fn inspect_script(mut state: Signal<UiState>, key: ScriptKey) {
         let mut ui = state.write();
         ui.selected_script = Some(key.clone());
         ui.script_detail = None;
+        ui.run_form = RunForm::default();
     }
     let client = app_client();
     spawn(async move {
@@ -661,12 +686,153 @@ fn inspect_script(mut state: Signal<UiState>, key: ScriptKey) {
     });
 }
 
-/// Immutable revision source, digest, and locked dependencies of the inspected package.
+/// Run (or dry-run) the inspected function with the form's JSON arguments. Errors stay
+/// inline in the form; the result opens in the inspector's result panel.
+fn run_function(
+    mut state: Signal<UiState>,
+    package_board: Option<&str>,
+    address: String,
+    dry_run: bool,
+) {
+    let (form, fallback) = {
+        let ui = state.peek();
+        (ui.run_form.clone(), ui.context_project())
+    };
+    let args = match automations::parse_run_args(&form.args) {
+        Ok(args) => args,
+        Err(message) => {
+            state.write().run_form.error = Some(message);
+            return;
+        }
+    };
+    let Some(board) = automations::run_target(package_board, &form.project, fallback.as_deref())
+    else {
+        state.write().run_form.error =
+            Some("Register a project before running a function.".to_owned());
+        return;
+    };
+    {
+        let mut ui = state.write();
+        ui.run_form.error = None;
+        ui.run_form.running = true;
+    }
+    let client: SlateyardClient = app_client();
+    let trigger = refresh_trigger();
+    spawn(async move {
+        let params = RunScriptParams {
+            board: board.clone(),
+            name: address.clone(),
+            revision: None,
+            args,
+            proof: None,
+            dry_run,
+        };
+        let result = live::fetch(client, move |client| client.run_script(params)).await;
+        let mut ui = state.write();
+        ui.run_form.running = false;
+        match result {
+            Ok(run) => ui.preview_result = Some(AutomationPreview::from_run(&board, &run)),
+            Err(error) => ui.run_form.error = Some(format!("{address} on {board}: {error}")),
+        }
+        drop(ui);
+        if !dry_run {
+            trigger.request();
+        }
+    });
+}
+
+/// The inspector's Run function form: target project, JSON arguments, Dry run and Run.
+#[component]
+fn RunFunctionForm(
+    state: Signal<UiState>,
+    package_board: Option<String>,
+    address: String,
+    projects: Vec<String>,
+    context: Option<String>,
+    form: RunForm,
+) -> Element {
+    let default_label = context.map_or_else(
+        || "default project (none yet)".to_owned(),
+        |name| format!("default ({name})"),
+    );
+    let busy = form.running;
+    let dry_board = package_board.clone();
+    let dry_address = address.clone();
+    let fixed = package_board.clone();
+    let run_board = package_board;
+    rsx! {
+        div { class: "run-form",
+            div { class: "subsection-title", "Run function" }
+            div { class: "run-form-grid",
+                label { class: "field",
+                    span { "Project" }
+                    if let Some(own) = fixed {
+                        span { class: "scope project", title: "A project-local function runs in its own project", "{own}" }
+                    } else {
+                        select {
+                            disabled: busy,
+                            onchange: move |event: Event<FormData>| state.write().run_form.project = event.value(),
+                            option { value: "", selected: form.project.is_empty(), "{default_label}" }
+                            for name in projects {
+                                option {
+                                    key: "{name}",
+                                    value: "{name}",
+                                    selected: name == form.project,
+                                    "{name}"
+                                }
+                            }
+                        }
+                    }
+                }
+                label { class: "field",
+                    span { "Arguments (JSON)" }
+                    textarea {
+                        class: "args",
+                        placeholder: "{{}}",
+                        value: "{form.args}",
+                        disabled: busy,
+                        oninput: move |event: Event<FormData>| {
+                            let mut ui = state.write();
+                            ui.run_form.args = event.value();
+                            ui.run_form.error = None;
+                        },
+                    }
+                }
+            }
+            div { class: "actions",
+                button {
+                    class: "btn small",
+                    disabled: busy,
+                    title: "Run the function and check its plan, but commit nothing",
+                    onclick: move |_| run_function(state, dry_board.as_deref(), dry_address.clone(), true),
+                    "Dry run"
+                }
+                button {
+                    class: "btn small primary",
+                    disabled: busy,
+                    title: "Run the function and commit its mutations atomically",
+                    onclick: move |_| run_function(state, run_board.as_deref(), address.clone(), false),
+                    if busy { "Running…" } else { "Run" }
+                }
+                if let Some(error) = &form.error {
+                    span { class: "error-text", "{error}" }
+                }
+            }
+        }
+    }
+}
+
+/// Immutable revision source, digest, and locked dependencies of the inspected package, its
+/// leading doc comment as a summary, and (for a runnable package) the Run function form.
 #[component]
 fn Inspector(
     state: Signal<UiState>,
     selected: Option<ScriptKey>,
     detail: Option<slateyard_client::ScriptDetail>,
+    preview: Option<AutomationPreview>,
+    projects: Vec<String>,
+    context: Option<String>,
+    form: RunForm,
 ) -> Element {
     let Some(detail) = detail else {
         return rsx! {
@@ -682,19 +848,14 @@ fn Inspector(
     let runnable = detail.revision.kind == ScriptKind::Runnable;
     let address = detail.package.address();
     let board = detail.package.board.clone();
+    let summary = automations::doc_summary(&detail.revision.source);
     rsx! {
         div { class: "inspector",
             div { class: "item-head",
                 h2 { "{address}@{detail.revision.revision}" }
-                div { class: "spacer" }
-                if runnable {
-                    button {
-                        class: "btn small",
-                        title: "Dry run: shows the proposed plan and writes nothing",
-                        onclick: move |_| run_script(state, board.clone(), address.clone(), true),
-                        "Preview (dry run)"
-                    }
-                }
+            }
+            if let Some(summary) = summary {
+                div { class: "doc-summary", "{summary}" }
             }
             div { class: "meta",
                 ScopeBadge { board: detail.package.board.clone() }
@@ -716,6 +877,19 @@ fn Inspector(
                         }
                     }
                 }
+            }
+            if runnable {
+                RunFunctionForm {
+                    state,
+                    package_board: board,
+                    address,
+                    projects,
+                    context,
+                    form,
+                }
+            }
+            if let Some(preview) = preview {
+                PreviewBox { state, preview }
             }
             pre { class: "source", "{detail.revision.source}" }
         }

@@ -102,15 +102,15 @@ impl BoardStore {
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             for (board_name, number, kind, id, attempt_id, updated_at_ms) in unresolved_effects {
-                attention.push(AttentionItem {
-                    board: Some(board_name),
-                    thread: Some(thread_number(number)?),
-                    kind: AttentionKind::UnresolvedEffect,
-                    summary: format!(
+                attention.push(AttentionItem::new(
+                    Some(board_name),
+                    Some(thread_number(number)?),
+                    AttentionKind::UnresolvedEffect,
+                    format!(
                         "{kind} intent {id} for attempt {attempt_id} needs manual reconciliation"
                     ),
-                    created_at_ms: updated_at_ms,
-                });
+                    updated_at_ms,
+                ));
             }
 
             attention.extend(failed_hook_runs(conn, board_param)?);
@@ -379,15 +379,20 @@ fn failed_hook_runs(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<At
     rows.into_iter()
         .map(
             |(board_name, number, hook, seq, kind, error, created_at_ms)| {
+                let summary = truncate(&format!(
+                    "hook {hook} failed on {kind} (event {seq}): {}",
+                    error.as_deref().unwrap_or("unknown error")
+                ));
                 Ok(AttentionItem {
-                    board: board_name,
-                    thread: number.map(thread_number).transpose()?,
-                    kind: AttentionKind::HookFailed,
-                    summary: truncate(&format!(
-                        "hook {hook} failed on {kind} (event {seq}): {}",
-                        error.as_deref().unwrap_or("unknown error")
-                    )),
-                    created_at_ms,
+                    target_name: Some(hook),
+                    target_kind: Some("hook".to_owned()),
+                    ..AttentionItem::new(
+                        board_name,
+                        number.map(thread_number).transpose()?,
+                        AttentionKind::HookFailed,
+                        summary,
+                        created_at_ms,
+                    )
                 })
             },
         )
@@ -432,17 +437,24 @@ fn failed_schedules(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<At
     Ok(rows
         .into_iter()
         .map(
-            |(board_name, schedule, slot, seq, error, created_at_ms, failures)| AttentionItem {
-                board: board_name,
-                thread: None,
-                kind: AttentionKind::ScheduleFailed,
-                summary: truncate(&format!(
+            |(board_name, schedule, slot, seq, error, created_at_ms, failures)| {
+                let summary = truncate(&format!(
                     "schedule {schedule} failed on its tick at {slot} (event {seq}, {failures} \
                      failure{} since the last success): {}",
                     if failures == 1 { "" } else { "s" },
                     error.as_deref().unwrap_or("unknown error")
-                )),
-                created_at_ms,
+                ));
+                AttentionItem {
+                    target_name: Some(schedule),
+                    target_kind: Some("schedule".to_owned()),
+                    ..AttentionItem::new(
+                        board_name,
+                        None,
+                        AttentionKind::ScheduleFailed,
+                        summary,
+                        created_at_ms,
+                    )
+                }
             },
         )
         .collect())
@@ -478,20 +490,42 @@ fn policy_denials(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<Atte
         .map(|(board_name, number, actor, data, created_at_ms)| {
             let data: Value = serde_json::from_str(&data)?;
             let text = |name: &str| data.get(name).and_then(Value::as_str).unwrap_or_default();
+            let summary = truncate(&format!(
+                "Latchrun refused alias {} for {actor} (operation {}): {}",
+                text("alias"),
+                text("operation_id"),
+                text("reason")
+            ));
             Ok(AttentionItem {
-                board: Some(board_name),
-                thread: Some(thread_number(number)?),
-                kind: AttentionKind::PolicyDenied,
-                summary: truncate(&format!(
-                    "Latchrun refused alias {} for {actor} (operation {}): {}",
-                    text("alias"),
-                    text("operation_id"),
-                    text("reason")
-                )),
-                created_at_ms,
+                actor: Some(actor),
+                ..AttentionItem::new(
+                    Some(board_name),
+                    Some(thread_number(number)?),
+                    AttentionKind::PolicyDenied,
+                    summary,
+                    created_at_ms,
+                )
             })
         })
         .collect()
+}
+
+/// Most choices one attention item carries (matches the `question` schema's `maxItems`).
+const MAX_QUESTION_CHOICES: usize = 8;
+
+/// The non-blank string `choices` of a `question` card body, or `None` when it offers none.
+fn question_choices(data: &Value) -> Option<Vec<String>> {
+    let choices: Vec<String> = data
+        .get("choices")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|choice| !choice.is_empty())
+        .take(MAX_QUESTION_CHOICES)
+        .map(str::to_owned)
+        .collect();
+    (!choices.is_empty()).then_some(choices)
 }
 
 /// Questions that nobody but their author or automation has answered yet.
@@ -524,12 +558,17 @@ fn open_questions(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<Atte
     for (board_name, number, actor, data, created_at_ms) in open_questions {
         let data: Value = serde_json::from_str(&data)?;
         let text = data.get("text").and_then(Value::as_str).unwrap_or_default();
+        let summary = truncate(&format!("question from {actor}: {text}"));
         items.push(AttentionItem {
-            board: Some(board_name),
-            thread: Some(thread_number(number)?),
-            kind: AttentionKind::Question,
-            summary: truncate(&format!("question from {actor}: {text}")),
-            created_at_ms,
+            actor: Some(actor),
+            choices: question_choices(&data),
+            ..AttentionItem::new(
+                Some(board_name),
+                Some(thread_number(number)?),
+                AttentionKind::Question,
+                summary,
+                created_at_ms,
+            )
         });
     }
     Ok(items)
@@ -565,15 +604,23 @@ fn pending_approvals(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<A
     Ok(rows
         .into_iter()
         .map(
-            |(what, board_name, name, script, proposer, created_at_ms)| AttentionItem {
-                board: board_name,
-                thread: None,
-                kind: AttentionKind::ApprovalPending,
-                summary: truncate(&format!(
+            |(what, board_name, name, script, proposer, created_at_ms)| {
+                let summary = truncate(&format!(
                     "{what} {name} ({}) proposed by {proposer} waits for an operator's approval",
                     script.as_deref().unwrap_or("no script")
-                )),
-                created_at_ms,
+                ));
+                AttentionItem {
+                    actor: Some(proposer),
+                    target_name: Some(name),
+                    target_kind: Some(what),
+                    ..AttentionItem::new(
+                        board_name,
+                        None,
+                        AttentionKind::ApprovalPending,
+                        summary,
+                        created_at_ms,
+                    )
+                }
             },
         )
         .collect())

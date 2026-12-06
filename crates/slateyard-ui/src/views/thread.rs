@@ -7,12 +7,13 @@ use serde_json::json;
 use slateyard_client::PostCardParams;
 use slateyard_model::{Card, LeaseAttempt, Thread, ThreadNumber};
 
+use super::respond::ChoiceButton;
 use super::widgets::{Labels, LeaseBar, OpenLink, StateBadge};
 use super::{AppConfig, app_client, refresh_trigger};
 use crate::cards::{self, CardView};
 use crate::format;
 use crate::live;
-use crate::state::{Countdown, Tab, ThreadRef, UiState};
+use crate::state::{Countdown, Reaction, ReplyAction, Tab, ThreadRef, UiState};
 
 /// Selected thread with its timeline.
 #[component]
@@ -60,7 +61,14 @@ pub fn ThreadView(state: Signal<UiState>, now: Signal<Instant>) -> Element {
         } else {
             div { class: "timeline",
                 for card in cards {
-                    CardItem { key: "{card.id}", card, now_ms }
+                    CardItem {
+                        key: "{card.id}",
+                        state,
+                        board: board.clone(),
+                        number,
+                        card,
+                        now_ms,
+                    }
                 }
             }
         }
@@ -153,11 +161,19 @@ fn AttemptChip(attempt: LeaseAttempt) -> Element {
     }
 }
 
-/// One typed card with its specialized renderer.
+/// One typed card with its specialized renderer. A card addressed to someone shows
+/// `actor -> addressee` in its head.
 #[component]
-fn CardItem(card: Card, now_ms: i64) -> Element {
+fn CardItem(
+    state: Signal<UiState>,
+    board: String,
+    number: ThreadNumber,
+    card: Card,
+    now_ms: i64,
+) -> Element {
     let view = cards::card_view(&card.card_type, &card.data);
     let age = format::age(card.created_at_ms, now_ms);
+    let addressee = cards::addressee(&view).map(str::to_owned);
     let kind_class = match &view {
         CardView::Note { .. } => "note",
         CardView::Status { .. } => "status",
@@ -174,19 +190,34 @@ fn CardItem(card: Card, now_ms: i64) -> Element {
         article { class: "card {kind_class}",
             div { class: "card-head",
                 span { class: "card-type", "{card.card_type}" }
-                span { "{card.actor}" }
+                span { class: "actor", "{card.actor}" }
+                if let Some(to) = addressee {
+                    span { class: "mention", "-> {to}" }
+                }
                 span { "· {age}" }
             }
-            CardBody { view }
+            CardBody { state, board, number, asker: card.actor, view }
         }
     }
 }
 
-/// Body renderer for each [`CardView`].
+/// Body renderer for each [`CardView`]. A question offers its choices and the standard
+/// reactions as one-click replies addressed to `asker`.
 #[component]
-fn CardBody(view: CardView) -> Element {
+fn CardBody(
+    state: Signal<UiState>,
+    board: String,
+    number: ThreadNumber,
+    asker: String,
+    view: CardView,
+) -> Element {
     match view {
-        CardView::Note { text } => rsx! {
+        CardView::Note { text, reaction, .. } => rsx! {
+            if let Some(reaction) = reaction {
+                div { class: "pills",
+                    span { class: "badge badge-done reaction", "{reaction}" }
+                }
+            }
             div { class: "card-body", "{text}" }
         },
         CardView::Status { state, detail } => rsx! {
@@ -222,14 +253,47 @@ fn CardBody(view: CardView) -> Element {
                 }
             }
         }
-        CardView::Question { to, text } => rsx! {
+        CardView::Question {
+            text,
+            context,
+            choices,
+            ..
+        } => rsx! {
             div { class: "pills",
                 span { class: "badge badge-question", "needs an answer" }
-                if let Some(to) = to {
-                    span { class: "pill neutral", "to {to}" }
-                }
             }
             div { class: "card-body", "{text}" }
+            if let Some(context) = context {
+                div { class: "card-context", "{context}" }
+            }
+            div { class: "choice-row",
+                for choice in choices {
+                    ChoiceButton {
+                        key: "c-{choice}",
+                        state,
+                        board: board.clone(),
+                        thread: number,
+                        to: Some(asker.clone()),
+                        action: ReplyAction::Choice(choice.clone()),
+                        label: choice,
+                        primary: true,
+                        disabled: false,
+                    }
+                }
+                for reaction in Reaction::ALL {
+                    ChoiceButton {
+                        key: "r-{reaction.key()}",
+                        state,
+                        board: board.clone(),
+                        thread: number,
+                        to: Some(asker.clone()),
+                        action: ReplyAction::Reaction(reaction),
+                        label: reaction.label().to_owned(),
+                        primary: false,
+                        disabled: false,
+                    }
+                }
+            }
         },
         CardView::Handoff {
             summary,

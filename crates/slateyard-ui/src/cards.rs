@@ -9,10 +9,14 @@ use serde_json::Value;
 /// Display model for one card body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CardView {
-    /// Free-form prose.
+    /// Free-form prose, optionally addressed to an actor and carrying a reaction.
     Note {
         /// Note text.
         text: String,
+        /// Addressee, if any.
+        to: Option<String>,
+        /// Short answer such as `approved`, if any.
+        reaction: Option<String>,
     },
     /// Progress state update.
     Status {
@@ -38,6 +42,10 @@ pub enum CardView {
         to: Option<String>,
         /// Question text.
         text: String,
+        /// Background the asker gave, if any.
+        context: Option<String>,
+        /// One-click answers the asker offered (may be empty).
+        choices: Vec<String>,
     },
     /// Handoff to a reviewer or successor.
     Handoff {
@@ -76,6 +84,35 @@ fn count(data: &Value, key: &str) -> Option<u64> {
     data.get(key).and_then(Value::as_u64)
 }
 
+/// Most choices a question card renders (matches the `question` schema's `maxItems`).
+pub const MAX_CHOICES: usize = 8;
+
+/// Non-blank string entries of a JSON array field, at most [`MAX_CHOICES`].
+fn strings(data: &Value, key: &str) -> Vec<String> {
+    data.get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .take(MAX_CHOICES)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Addressee of a card (`to`), if it names one.
+#[must_use]
+pub fn addressee(view: &CardView) -> Option<&str> {
+    match view {
+        CardView::Note { to, .. } | CardView::Question { to, .. } => to.as_deref(),
+        _ => None,
+    }
+}
+
 /// Pretty-print a JSON value, falling back to its compact form.
 #[must_use]
 pub fn pretty_json(data: &Value) -> String {
@@ -86,7 +123,11 @@ pub fn pretty_json(data: &Value) -> String {
 #[must_use]
 pub fn card_view(card_type: &str, data: &Value) -> CardView {
     let view = match card_type {
-        "note" => field(data, "text").map(|text| CardView::Note { text }),
+        "note" => field(data, "text").map(|text| CardView::Note {
+            text,
+            to: field(data, "to"),
+            reaction: field(data, "reaction"),
+        }),
         "status" => field(data, "state").map(|state| CardView::Status {
             state,
             detail: field(data, "detail"),
@@ -100,6 +141,8 @@ pub fn card_view(card_type: &str, data: &Value) -> CardView {
         "question" => field(data, "text").map(|text| CardView::Question {
             to: field(data, "to"),
             text,
+            context: field(data, "context"),
+            choices: strings(data, "choices"),
         }),
         "handoff" => field(data, "summary").map(|summary| CardView::Handoff {
             summary,
@@ -122,7 +165,10 @@ pub fn card_view(card_type: &str, data: &Value) -> CardView {
 #[must_use]
 pub fn summary(view: &CardView) -> String {
     match view {
-        CardView::Note { text } => first_line(text),
+        CardView::Note { text, reaction, .. } => reaction.as_ref().map_or_else(
+            || first_line(text),
+            |reaction| format!("[{reaction}] {}", first_line(text)),
+        ),
         CardView::Status { state, detail } => detail
             .as_ref()
             .map_or_else(|| state.clone(), |detail| format!("{state}: {detail}")),
@@ -144,7 +190,7 @@ pub fn summary(view: &CardView) -> String {
             }
             parts.join(" · ")
         }
-        CardView::Question { to, text } => to.as_ref().map_or_else(
+        CardView::Question { to, text, .. } => to.as_ref().map_or_else(
             || first_line(text),
             |to| format!("@{to}: {}", first_line(text)),
         ),
@@ -203,9 +249,17 @@ mod tests {
         assert_eq!(
             card_view("note", &json!({"text": "hello"})),
             CardView::Note {
-                text: "hello".to_owned()
+                text: "hello".to_owned(),
+                to: None,
+                reaction: None,
             }
         );
+        let reply = card_view(
+            "note",
+            &json!({"text": "Go ahead.", "to": "claude-1", "reaction": "go_ahead"}),
+        );
+        assert_eq!(addressee(&reply), Some("claude-1"));
+        assert_eq!(summary(&reply), "[go_ahead] Go ahead.");
         assert_eq!(
             card_view(
                 "result",
@@ -222,7 +276,21 @@ mod tests {
             card_view("question", &json!({"text": "ok?", "to": "human"})),
             CardView::Question {
                 to: Some("human".to_owned()),
-                text: "ok?".to_owned()
+                text: "ok?".to_owned(),
+                context: None,
+                choices: Vec::new(),
+            }
+        );
+        assert_eq!(
+            card_view(
+                "question",
+                &json!({"text": "port?", "context": "8080 busy", "choices": ["8081", " ", 3, "9090"]})
+            ),
+            CardView::Question {
+                to: None,
+                text: "port?".to_owned(),
+                context: Some("8080 busy".to_owned()),
+                choices: vec!["8081".to_owned(), "9090".to_owned()],
             }
         );
     }

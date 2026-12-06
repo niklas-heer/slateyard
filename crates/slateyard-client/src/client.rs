@@ -14,7 +14,7 @@ use slateyard_api::{
 use slateyard_model::{
     Board, BoardEvent, CardSchema, Channel, ErrorCode, Hook, LatchrunAliasRecord,
     LatchrunSessionInfo, LeaseProof, RequestId, Schedule, SchemaId, ScriptKind, ScriptPackage,
-    ScriptRevision, Thread, ThreadNumber, ThreadState,
+    ScriptRevision, Thread, ThreadNumber, ThreadState, WorkspaceStats,
 };
 use thiserror::Error;
 
@@ -1140,6 +1140,25 @@ impl SlateyardClient {
         }
     }
 
+    /// Workspace statistics of `boards` (the whole workspace when empty), with `days` of
+    /// daily activity (default 14, clamped to `1..=90` by the daemon).
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn workspace_stats(
+        &self,
+        boards: &[String],
+        days: Option<u32>,
+    ) -> Result<WorkspaceStats, ClientError> {
+        match self.call(Request::WorkspaceStats {
+            boards: boards.to_vec(),
+            days,
+        })? {
+            Response::WorkspaceStats { stats } => Ok(stats),
+            other => Err(unexpected("workspace_stats", &other)),
+        }
+    }
+
     /// Recent events across the fleet: the newest page without `since`, or the events after
     /// `since` (oldest first) for polling.
     ///
@@ -1403,6 +1422,7 @@ const fn is_mutation(request: &Request) -> bool {
         | Request::ListSchedules { .. }
         | Request::ListFleetThreads { .. }
         | Request::ListEvents { .. }
+        | Request::WorkspaceStats { .. }
         | Request::Doctor => false,
     }
 }
@@ -1449,6 +1469,7 @@ const fn expected_kind(request: &Request) -> &'static str {
         Request::ListSchedules { .. } => "schedules",
         Request::ListFleetThreads { .. } => "fleet_threads",
         Request::ListEvents { .. } => "events",
+        Request::WorkspaceStats { .. } => "workspace_stats",
     }
 }
 
@@ -1492,6 +1513,7 @@ const fn response_kind(response: &Response) -> &'static str {
         Response::Schedules { .. } => "schedules",
         Response::FleetThreads { .. } => "fleet_threads",
         Response::Events { .. } => "events",
+        Response::WorkspaceStats { .. } => "workspace_stats",
     }
 }
 

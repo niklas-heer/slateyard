@@ -11,6 +11,7 @@ mod rows;
 mod schedules;
 mod scripts;
 mod snapshot;
+mod stats;
 mod status;
 mod threads;
 
@@ -114,6 +115,7 @@ impl BoardStore {
                 )?;
             }
             for schema in builtin_schemas()? {
+                let document = serde_json::to_string(&schema.schema)?;
                 tx.execute(
                     "INSERT OR IGNORE INTO card_schemas
                          (id, board_id, card_type, revision, schema_json, created_at_ms)
@@ -122,9 +124,16 @@ impl BoardStore {
                         schema.id.as_str(),
                         schema.card_type,
                         schema.revision,
-                        serde_json::to_string(&schema.schema)?,
+                        document,
                         env.now.utc_ms,
                     ],
+                )?;
+                // Built-in revisions only ever gain optional, typed fields, so every payload
+                // that passed an older copy still passes; refresh the stored copy in place.
+                tx.execute(
+                    "UPDATE card_schemas SET schema_json = ?2
+                     WHERE id = ?1 AND board_id IS NULL AND schema_json != ?2",
+                    params![schema.id.as_str(), document],
                 )?;
             }
             Ok(())

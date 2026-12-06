@@ -1,6 +1,6 @@
 //! Display-independent UI state: daemon snapshots, selection, filters, and view rows.
 //!
-//! [`load_snapshot`] reads everything the five views need across every project in one pass.
+//! [`load_snapshot`] reads everything the six views need across every project in one pass.
 //! [`UiState`] keeps the latest snapshot plus purely local choices (tab, project chips,
 //! search, selected thread). The shared project filter narrows every view at render time.
 //! The Overview's thread list is the one exception: its project and state filters go to the
@@ -12,7 +12,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use slateyard_api::{ActiveThreadStatus, ApiError, AttentionItem, FleetEvent, FleetThread};
+use serde_json::{Map, Value};
+use slateyard_api::{
+    ActiveThreadStatus, ApiError, AttentionItem, FleetEvent, FleetThread, WorkspaceStats,
+};
 use slateyard_client::{ClientError, ScriptDetail, SlateyardClient, ThreadDetail};
 use slateyard_model::{
     APPROVAL_PENDING, AttachSpec, Board, Channel, ErrorCode, EventSeq, Hook, HookId, HookRun,
@@ -21,9 +24,11 @@ use slateyard_model::{
 };
 
 use crate::activity::ActivityFeed;
-use crate::automations::{self, AutomationPreview, StarterCard};
+use crate::automations::{self, AutomationPreview, RunForm, StarterCard};
 use crate::format;
 use crate::lease;
+use crate::notify::{self, DesktopNotice};
+use crate::stats::STATS_DAYS;
 
 /// Channel a new thread goes to when the composer names none and the project has it.
 pub const DEFAULT_CHANNEL: &str = "general";
@@ -45,16 +50,19 @@ pub enum Tab {
     Sessions,
     /// Starter catalog, hooks, schedules, and the script library.
     Automations,
+    /// Workspace statistics.
+    Stats,
 }
 
 impl Tab {
     /// Tabs in navigation order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Overview,
         Self::Thread,
         Self::Attention,
         Self::Sessions,
         Self::Automations,
+        Self::Stats,
     ];
 
     /// Tab label.
@@ -66,6 +74,7 @@ impl Tab {
             Self::Attention => "Attention",
             Self::Sessions => "Sessions",
             Self::Automations => "Automations",
+            Self::Stats => "Stats",
         }
     }
 }
@@ -332,6 +341,9 @@ pub struct UiSnapshot {
     pub schedules: Vec<Schedule>,
     /// Most recent schedule runs, newest first.
     pub schedule_runs: Vec<ScheduleRun>,
+    /// Statistics of the requested projects, or `None` when the daemon could not report
+    /// them (for example, an older daemon).
+    pub stats: Option<WorkspaceStats>,
     /// Event cursor taken before any read, so no later event can be missed.
     pub cursor: EventSeq,
 }
@@ -355,6 +367,7 @@ impl Default for UiSnapshot {
             hook_runs: Vec::new(),
             schedules: Vec::new(),
             schedule_runs: Vec::new(),
+            stats: None,
             cursor: EventSeq::new(0),
         }
     }
@@ -383,11 +396,13 @@ impl UiSnapshot {
 ///
 /// The cursor comes from a `ping` before any other read. Events that land during the load are
 /// therefore after the cursor, and the next long poll reloads again instead of missing them.
-/// Only the Overview's thread list is narrowed (by the requested projects and state, before
-/// the limit); everything else is read for every project and filtered at render time.
+/// Only the Overview's thread list and the statistics are narrowed (by the requested
+/// projects, and the thread list by state before the limit); everything else is read for
+/// every project and filtered at render time.
 ///
 /// # Errors
-/// Returns the first client error, except that a missing requested thread yields no detail.
+/// Returns the first client error, except that a missing requested thread yields no detail
+/// and unavailable statistics yield `None`.
 pub fn load_snapshot(
     client: &SlateyardClient,
     request: &SnapshotRequest,
@@ -418,6 +433,10 @@ pub fn load_snapshot(
     let scripts = client.list_scripts(None)?;
     let hooks = client.list_hooks(None)?;
     let schedules = client.list_schedules(None, true)?;
+    // Statistics are optional: an older daemon without them still serves every other view.
+    let workspace = client
+        .workspace_stats(&request.boards, Some(STATS_DAYS))
+        .ok();
     Ok(UiSnapshot {
         boards,
         thread_total: threads.total,
@@ -435,6 +454,7 @@ pub fn load_snapshot(
         hook_runs: hooks.recent_runs,
         schedules: schedules.schedules,
         schedule_runs: schedules.recent_runs,
+        stats: workspace,
         cursor,
     })
 }
@@ -706,6 +726,149 @@ pub struct AttachPanel {
     pub message: Option<String>,
 }
 
+/// Most toasts shown at once; older ones drop off.
+pub const MAX_TOASTS: usize = 3;
+
+/// Identity of an attention item across snapshots.
+#[must_use]
+pub fn attention_key(item: &AttentionItem) -> String {
+    format!(
+        "{}|{}|{}|{}:{}|{}",
+        item.kind,
+        item.board.as_deref().unwrap_or(""),
+        item.thread
+            .map(|number| number.to_string())
+            .unwrap_or_default(),
+        item.target_kind.as_deref().unwrap_or(""),
+        item.target_name.as_deref().unwrap_or(""),
+        item.created_at_ms
+    )
+}
+
+/// A floating notice for a question or approval request that arrived while the app was open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toast {
+    /// [`attention_key`] of the item.
+    pub key: String,
+    /// The attention item.
+    pub item: AttentionItem,
+    /// Title and body.
+    pub notice: DesktopNotice,
+}
+
+impl Toast {
+    /// Whether the toast offers Approve (else Respond).
+    #[must_use]
+    pub fn is_approval(&self) -> bool {
+        self.item.kind == "approval_pending"
+    }
+}
+
+/// One-click decisions offered under every question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reaction {
+    /// The asker may proceed as proposed.
+    Approved,
+    /// The asker may not proceed as proposed.
+    NotApproved,
+    /// Carry on.
+    GoAhead,
+    /// Wait for further instructions.
+    Hold,
+}
+
+impl Reaction {
+    /// Reactions in display order.
+    pub const ALL: [Self; 4] = [Self::Approved, Self::NotApproved, Self::GoAhead, Self::Hold];
+
+    /// Button label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Approved => "👍 Approved",
+            Self::NotApproved => "👎 Not approved",
+            Self::GoAhead => "✅ Go ahead",
+            Self::Hold => "⏸ Hold",
+        }
+    }
+
+    /// Stable `reaction` value of the posted note.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::NotApproved => "not_approved",
+            Self::GoAhead => "go_ahead",
+            Self::Hold => "hold",
+        }
+    }
+
+    /// Note text posted for the reaction.
+    #[must_use]
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::Approved => "Approved.",
+            Self::NotApproved => "Not approved.",
+            Self::GoAhead => "Go ahead.",
+            Self::Hold => "Hold for now; wait for further instructions.",
+        }
+    }
+}
+
+/// How a human answers a question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplyAction {
+    /// One of the question's own `choices`.
+    Choice(String),
+    /// One of the standard [`Reaction`]s.
+    Reaction(Reaction),
+    /// Free text.
+    Custom(String),
+}
+
+/// A validated reply: the `note` card to post and the message to forward to a waiting T3
+/// Code agent, if one holds the thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickReply {
+    /// Project name.
+    pub board: String,
+    /// Thread number.
+    pub thread: ThreadNumber,
+    /// `note` card body (`text`, plus `to` and `reaction` when known).
+    pub data: Value,
+    /// Message for the thread's T3 Code session, when one is running.
+    pub forward: Option<String>,
+}
+
+/// The Quick-Respond popup for one question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RespondPopup {
+    /// Project name.
+    pub board: String,
+    /// Thread number.
+    pub thread: ThreadNumber,
+    /// Who asked.
+    pub actor: Option<String>,
+    /// Question summary.
+    pub summary: String,
+    /// The asker's own choices.
+    pub choices: Vec<String>,
+    /// Custom reply text.
+    pub draft: String,
+    /// Whether a reply is being posted.
+    pub sending: bool,
+    /// Last posting error.
+    pub error: Option<String>,
+}
+
+impl RespondPopup {
+    /// Scope badge text, such as `api#12`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        format!("{}#{}", self.board, self.thread)
+    }
+}
+
 /// Complete UI state: the latest snapshot plus local navigation choices.
 #[derive(Debug, Clone)]
 pub struct UiState {
@@ -745,6 +908,18 @@ pub struct UiState {
     pub attach: Option<AttachPanel>,
     /// Transient action error or confirmation.
     pub notice: Option<String>,
+    /// Whether new questions and approval requests raise OS desktop notifications.
+    pub notifications_enabled: bool,
+    /// Floating notices for questions and approvals that arrived while the app was open.
+    pub toasts: Vec<Toast>,
+    /// Open Quick-Respond popup.
+    pub respond: Option<RespondPopup>,
+    /// The inspector's Run function form.
+    pub run_form: RunForm,
+    /// Attention keys of the last applied snapshot; `None` before the first one.
+    seen_attention: Option<BTreeSet<String>>,
+    /// Desktop notifications waiting to be fired.
+    desktop_queue: Vec<DesktopNotice>,
     generation: u64,
 }
 
@@ -774,6 +949,12 @@ impl UiState {
             preview_result: None,
             attach: None,
             notice: None,
+            notifications_enabled: true,
+            toasts: Vec::new(),
+            respond: None,
+            run_form: RunForm::default(),
+            seen_attention: None,
+            desktop_queue: Vec::new(),
             generation: 0,
         }
     }
@@ -847,10 +1028,139 @@ impl UiState {
             self.selected_script = None;
             self.script_detail = None;
         }
+        self.track_attention(&snapshot.attention);
         self.snapshot = snapshot;
         self.loaded_at = now;
         self.connection = Connection::Connected;
         true
+    }
+
+    /// Raise toasts (and queue desktop notifications) for questions and approval requests
+    /// that were not in the previous snapshot. The first snapshot only seeds what was seen,
+    /// so opening the app never replays old items. Toasts whose item went away (answered or
+    /// approved elsewhere) close, and at most [`MAX_TOASTS`] stay, newest last.
+    fn track_attention(&mut self, attention: &[AttentionItem]) {
+        let current: BTreeSet<String> = attention.iter().map(attention_key).collect();
+        if let Some(seen) = &self.seen_attention {
+            for item in attention {
+                let key = attention_key(item);
+                if seen.contains(&key) {
+                    continue;
+                }
+                let Some(notice) = notify::notice_for(item) else {
+                    continue;
+                };
+                if self.notifications_enabled {
+                    self.desktop_queue.push(notice.clone());
+                }
+                self.toasts.push(Toast {
+                    key,
+                    item: item.clone(),
+                    notice,
+                });
+            }
+        }
+        self.toasts.retain(|toast| current.contains(&toast.key));
+        let excess = self.toasts.len().saturating_sub(MAX_TOASTS);
+        self.toasts.drain(..excess);
+        self.seen_attention = Some(current);
+    }
+
+    /// Desktop notifications to fire now (emptied by the call).
+    pub fn take_desktop_notices(&mut self) -> Vec<DesktopNotice> {
+        std::mem::take(&mut self.desktop_queue)
+    }
+
+    /// Turn desktop notifications on or off. Turning them off drops queued ones.
+    pub fn set_notifications(&mut self, enabled: bool) {
+        self.notifications_enabled = enabled;
+        if !enabled {
+            self.desktop_queue.clear();
+        }
+    }
+
+    /// Close one toast.
+    pub fn dismiss_toast(&mut self, key: &str) {
+        self.toasts.retain(|toast| toast.key != key);
+    }
+
+    /// Open the Quick-Respond popup for a question that belongs to a thread. Returns whether
+    /// it opened. Closes the item's toast.
+    pub fn open_respond(&mut self, item: &AttentionItem) -> bool {
+        let (Some(board), Some(thread)) = (item.board.clone(), item.thread) else {
+            return false;
+        };
+        self.dismiss_toast(&attention_key(item));
+        self.respond = Some(RespondPopup {
+            board,
+            thread,
+            actor: item.actor.clone(),
+            summary: item.summary.clone(),
+            choices: item.choices.clone().unwrap_or_default(),
+            draft: String::new(),
+            sending: false,
+            error: None,
+        });
+        true
+    }
+
+    /// Whether a T3 Code session holds the thread's lease (and so can take a forwarded reply).
+    #[must_use]
+    pub fn has_t3_session(&self, board: &str, thread: ThreadNumber) -> bool {
+        self.snapshot.active.iter().any(|active| {
+            active.board == board
+                && active.thread.number == thread
+                && active
+                    .thread
+                    .active_lease
+                    .as_ref()
+                    .and_then(|lease| lease.session.as_ref())
+                    .is_some_and(|session| session.kind == RunnerKind::T3)
+        })
+    }
+
+    /// Build the `note` reply to a question on `board#thread` asked by `to`.
+    ///
+    /// # Errors
+    /// Returns a short message when a custom reply or choice is blank.
+    pub fn quick_reply(
+        &self,
+        board: &str,
+        thread: ThreadNumber,
+        to: Option<&str>,
+        action: &ReplyAction,
+    ) -> Result<QuickReply, String> {
+        let (text, reaction) = match action {
+            ReplyAction::Choice(choice) => (choice.trim().to_owned(), Some(choice.trim())),
+            ReplyAction::Reaction(reaction) => (reaction.text().to_owned(), Some(reaction.key())),
+            ReplyAction::Custom(text) => (text.trim().to_owned(), None),
+        };
+        if text.is_empty() {
+            return Err("Write a reply first.".to_owned());
+        }
+        let mut data = Map::new();
+        data.insert("text".to_owned(), Value::String(text.clone()));
+        if let Some(to) = to.map(str::trim).filter(|to| !to.is_empty()) {
+            data.insert("to".to_owned(), Value::String(to.to_owned()));
+        }
+        if let Some(reaction) = reaction {
+            data.insert("reaction".to_owned(), Value::String(reaction.to_owned()));
+        }
+        let forward = self
+            .has_t3_session(board, thread)
+            .then(|| format!("Reply on Slateyard thread {board}#{thread}: {text}"));
+        Ok(QuickReply {
+            board: board.to_owned(),
+            thread,
+            data: Value::Object(data),
+            forward,
+        })
+    }
+
+    /// Statistics of the selected projects, once loaded.
+    #[must_use]
+    pub const fn stats(&self) -> Option<&WorkspaceStats> {
+        self.snapshot.stats.as_ref()
     }
 
     /// Record a failed refresh if it belongs to the newest refresh. Returns whether it applied.
@@ -1435,7 +1745,7 @@ impl UiState {
     pub fn tab_badge(&self, tab: Tab) -> Option<usize> {
         match tab {
             Tab::Overview => Some(self.open_thread_count()),
-            Tab::Thread => None,
+            Tab::Thread | Tab::Stats => None,
             Tab::Attention => Some(self.visible_attention().len()),
             Tab::Sessions => Some(self.visible_active().count()),
             Tab::Automations => Some(self.pending_approval_count()),

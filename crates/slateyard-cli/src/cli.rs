@@ -73,6 +73,13 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Show workspace statistics: threads, leases, cards, actors, automations, and daily
+    /// activity (the whole workspace unless `--board` names a project)
+    Stats {
+        /// Days of daily activity to show (default 14, at most 90)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=90))]
+        days: Option<u32>,
+    },
     /// Show a thread with its cards and attempts
     Show {
         /// Thread number

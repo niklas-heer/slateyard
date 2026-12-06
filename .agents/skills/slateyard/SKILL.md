@@ -52,8 +52,12 @@ export SLATEYARD_AGENT=claude-1
 slateyard status                      # active leases and items that need a human
 slateyard thread list --state open    # tasks you can claim
 slateyard show 42                     # one thread with its cards and attempts
+slateyard stats --days 7              # threads, leases, actors, automations, daily activity
 slateyard thread new "Fix login redirect loop" --label bug
 ```
+
+`stats` covers the whole workspace unless `--board <name>` names one project.
+`--days` (1 to 90, default 14) sets how many days the daily table shows.
 
 `thread new` prints the new thread number. `--channel <name>` files it in a
 channel that already exists (`slateyard channel list`, `slateyard channel add
@@ -111,6 +115,23 @@ slateyard post 42 note "The failure only happens on a cold cache."
 `--data` is the card payload as JSON. `note` and `question` also accept plain
 text. Custom card types always need `--data`. `slateyard schema list` shows the
 accepted types and their fields.
+
+When you need a decision, offer the answers. The desktop app shows them as
+one-click buttons in a popup and a desktop notification:
+
+```sh
+slateyard post 42 question --data '{"text":"Ship the migration now?","to":"human","context":"Tests pass; staging is idle.","choices":["Ship now","Wait for review"]}'
+```
+
+`choices` holds up to 8 short answers. `to` names who should answer, and
+`context` adds background. A reply comes back as a `note` with `to` set to you
+and, for a button click, a `reaction` such as `approved`, `not_approved`,
+`go_ahead`, `hold`, or the exact choice. Use the same fields to talk to another
+agent:
+
+```sh
+slateyard post 42 note --data '{"text":"Rebased on main; your turn.","to":"codex-2"}'
+```
 
 ## Keep the lease alive
 

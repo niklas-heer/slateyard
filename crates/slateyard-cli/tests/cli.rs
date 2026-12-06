@@ -2227,3 +2227,112 @@ fn hook_and_schedule_scopes_default_to_the_workspace() {
     };
     assert_eq!(script, "std.stale_sweep");
 }
+
+fn workspace_stats() -> slateyard_api::WorkspaceStats {
+    slateyard_api::WorkspaceStats {
+        days: 2,
+        totals: slateyard_api::StatsTotals {
+            threads_open: 2,
+            threads_done: 1,
+            cards_total: 5,
+            leases_completed: 3,
+            leases_expired: 1,
+            hook_runs_succeeded: 4,
+            hook_runs_failed: 1,
+            ..slateyard_api::StatsTotals::default()
+        },
+        projects: vec![slateyard_api::ProjectStats {
+            board: "app".to_owned(),
+            threads_open: 2,
+            cards_total: 5,
+            ..slateyard_api::ProjectStats::default()
+        }],
+        actors: vec![slateyard_api::ActorStats {
+            actor: "claude-1".to_owned(),
+            cards_posted: 5,
+            leases_claimed: 4,
+            leases_completed: 3,
+            leases_expired: 1,
+            avg_lease_secs: Some(90),
+        }],
+        card_types: vec![slateyard_api::NamedCount {
+            name: "note".to_owned(),
+            count: 5,
+        }],
+        daily: vec![
+            slateyard_api::DailyActivity {
+                date: "2026-12-05".to_owned(),
+                ..slateyard_api::DailyActivity::default()
+            },
+            slateyard_api::DailyActivity {
+                date: "2026-12-06".to_owned(),
+                cards_posted: 5,
+                ..slateyard_api::DailyActivity::default()
+            },
+        ],
+        top_scripts: vec![slateyard_api::ScriptStats {
+            script_name: "std.finish".to_owned(),
+            runs_succeeded: 4,
+            runs_failed: 1,
+            mutations_applied: 2,
+        }],
+    }
+}
+
+#[test]
+fn stats_reads_the_workspace_or_one_board_and_prints_json() {
+    let reply = || {
+        Ok(Response::WorkspaceStats {
+            stats: workspace_stats(),
+        })
+    };
+    // A repository configuration does not narrow the workspace statistics.
+    let sandbox = Sandbox::configured(vec![reply(), reply()]);
+    let json = sandbox.run(&["stats", "--days", "2", "--json"]).ok();
+    assert_eq!(json.json()["kind"], "workspace_stats");
+    assert_eq!(json.json()["stats"]["totals"]["threads_open"], 2);
+    assert_eq!(json.json()["stats"]["daily"][1]["date"], "2026-12-06");
+    assert_eq!(json.json()["stats"]["actors"][0]["avg_lease_secs"], 90);
+
+    let human = sandbox.run(&["--board", "app", "stats"]).ok();
+    assert!(
+        human
+            .stdout
+            .starts_with("threads: 3 (2 open, 1 done, 0 cancelled)\n"),
+        "{}",
+        human.stdout
+    );
+    assert!(
+        human.stdout.contains("(completion 75%)"),
+        "{}",
+        human.stdout
+    );
+    assert!(human.stdout.contains("(success 80%)"), "{}", human.stdout);
+    assert!(human.stdout.contains("claude-1"), "{}", human.stdout);
+    assert!(human.stdout.contains("last 2 days"), "{}", human.stdout);
+    assert!(human.stdout.contains("std.finish"), "{}", human.stdout);
+
+    let requests = sandbox.requests();
+    assert_eq!(
+        requests[0].request,
+        Request::WorkspaceStats {
+            boards: Vec::new(),
+            days: Some(2),
+        }
+    );
+    assert_eq!(
+        requests[1].request,
+        Request::WorkspaceStats {
+            boards: vec!["app".to_owned()],
+            days: None,
+        }
+    );
+}
+
+#[test]
+fn stats_rejects_out_of_range_days_without_contacting_the_daemon() {
+    let sandbox = Sandbox::new(Vec::new());
+    sandbox.run(&["stats", "--days", "0"]).exits(2);
+    sandbox.run(&["stats", "--days", "91"]).exits(2);
+    assert!(sandbox.requests().is_empty());
+}

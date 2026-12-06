@@ -360,6 +360,77 @@ pub fn pretty_json(value: &serde_json::Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
+/// The leading `--` comment block of a Lua source as readable prose.
+///
+/// Returns `None` when the source does not open with one. Blank lines before the block are
+/// skipped; a blank comment line keeps its paragraph break; the block ends at the first line
+/// that is not a line comment.
+#[must_use]
+pub fn doc_summary(source: &str) -> Option<String> {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in source.lines().map(str::trim) {
+        if lines.is_empty() && line.is_empty() {
+            continue;
+        }
+        let Some(comment) = line.strip_prefix("--") else {
+            break;
+        };
+        // A block comment (`--[[`) is not a line comment.
+        if comment.starts_with("[[") || comment.starts_with("[=") {
+            break;
+        }
+        let comment = comment.trim_start_matches('-');
+        lines.push(comment.strip_prefix(' ').unwrap_or(comment).trim_end());
+    }
+    let summary = lines.join("\n").trim().to_owned();
+    (!summary.is_empty()).then_some(summary)
+}
+
+/// Fields of the inspector's Run function form.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunForm {
+    /// Project to run against; empty picks the default project.
+    pub project: String,
+    /// JSON arguments; blank means `{}`.
+    pub args: String,
+    /// Inline parse or run error.
+    pub error: Option<String>,
+    /// Whether a run is in flight.
+    pub running: bool,
+}
+
+/// Parse the Run function form's JSON arguments. Blank input is `{}`.
+///
+/// # Errors
+/// Returns a short message naming the line and column of invalid JSON.
+pub fn parse_run_args(text: &str) -> Result<serde_json::Value, String> {
+    if text.trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    serde_json::from_str(text).map_err(|error| {
+        format!(
+            "Arguments must be JSON (line {}, column {}): {error}",
+            error.line(),
+            error.column()
+        )
+    })
+}
+
+/// The project a function runs against: a project-local package always runs in its own
+/// project; a workspace package runs in the project picked in the form, else `fallback`.
+#[must_use]
+pub fn run_target(
+    package_board: Option<&str>,
+    picked: &str,
+    fallback: Option<&str>,
+) -> Option<String> {
+    let picked = picked.trim();
+    package_board
+        .or_else(|| (!picked.is_empty()).then_some(picked))
+        .or(fallback)
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use slateyard_model::{APPROVAL_APPROVED, ThreadNumber};
@@ -402,6 +473,27 @@ mod tests {
         assert_eq!(schedule.cron.as_deref(), Some("0 8 * * 1"));
         assert_eq!(schedule.mode, Some(ScheduleMode::WorkspaceDigest));
         assert!(runnable(&digest) && previewable(&digest));
+    }
+
+    #[test]
+    fn run_form_parses_arguments_and_picks_a_project() {
+        assert_eq!(parse_run_args("  "), Ok(serde_json::json!({})));
+        assert_eq!(
+            parse_run_args(r#"{"thread": 4}"#),
+            Ok(serde_json::json!({"thread": 4}))
+        );
+        let error = parse_run_args("{thread: 4}").unwrap_err();
+        assert!(
+            error.starts_with("Arguments must be JSON (line 1, column 2)"),
+            "{error}"
+        );
+        assert_eq!(
+            run_target(Some("api"), "web", Some("x")),
+            Some("api".to_owned())
+        );
+        assert_eq!(run_target(None, " web ", Some("x")), Some("web".to_owned()));
+        assert_eq!(run_target(None, "", Some("x")), Some("x".to_owned()));
+        assert_eq!(run_target(None, "", None), None);
     }
 
     #[test]

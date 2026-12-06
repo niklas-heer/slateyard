@@ -40,11 +40,17 @@ pub struct BuiltinSchema {
 pub fn builtin_schemas() -> CoreResult<Vec<BuiltinSchema>> {
     let docs = [
         (
+            // `to` addresses another actor; `reaction` is a short answer such as
+            // `approved`, often to a question's choices.
             "note",
             json!({
                 "type": "object",
                 "required": ["text"],
-                "properties": { "text": { "type": "string", "minLength": 1 } }
+                "properties": {
+                    "text": { "type": "string", "minLength": 1 },
+                    "to": { "type": "string" },
+                    "reaction": { "type": "string" }
+                }
             }),
         ),
         (
@@ -72,13 +78,20 @@ pub fn builtin_schemas() -> CoreResult<Vec<BuiltinSchema>> {
             }),
         ),
         (
+            // `choices` offers one-click answers; `context` explains what the asker needs.
             "question",
             json!({
                 "type": "object",
                 "required": ["text"],
                 "properties": {
                     "text": { "type": "string", "minLength": 1 },
-                    "to": { "type": "string" }
+                    "to": { "type": "string" },
+                    "choices": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "maxItems": 8
+                    },
+                    "context": { "type": "string" }
                 }
             }),
         ),
@@ -297,6 +310,45 @@ mod tests {
             errors.iter().any(|e| e.starts_with("/tests_passed")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn questions_offer_typed_choices_and_notes_carry_reactions() {
+        let question = builtin("question");
+        validate_payload("question", &question, &json!({"text": "ship?"})).unwrap();
+        validate_payload(
+            "question",
+            &question,
+            &json!({
+                "text": "ship?",
+                "to": "human",
+                "context": "tests pass",
+                "choices": ["yes", "no"]
+            }),
+        )
+        .unwrap();
+        for bad in [
+            json!({"text": "ship?", "choices": "yes"}),
+            json!({"text": "ship?", "choices": [""]}),
+            json!({"text": "ship?", "choices": [1]}),
+            json!({"text": "ship?", "choices": ["1", "2", "3", "4", "5", "6", "7", "8", "9"]}),
+            json!({"text": "ship?", "context": 3}),
+        ] {
+            let err = validate_payload("question", &question, &bad).unwrap_err();
+            assert_eq!(
+                err.code(),
+                slateyard_model::ErrorCode::SchemaValidation,
+                "{bad}"
+            );
+        }
+        let note = builtin("note");
+        validate_payload(
+            "note",
+            &note,
+            &json!({"text": "go", "to": "claude-1", "reaction": "approved"}),
+        )
+        .unwrap();
+        assert!(validate_payload("note", &note, &json!({"text": "go", "reaction": 1})).is_err());
     }
 
     #[test]

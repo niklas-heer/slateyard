@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use slateyard_api::{
-    ActiveThreadStatus, ApiError, AttentionItem, FleetEvent, FleetThread, Request, RequestEnvelope,
-    Response, ResponseEnvelope,
+    ActiveThreadStatus, ApiError, AttentionItem, DailyActivity, FleetEvent, FleetThread,
+    ProjectStats, Request, RequestEnvelope, Response, ResponseEnvelope, StatsTotals,
+    WorkspaceStats,
 };
 use slateyard_client::SlateyardClient;
 use slateyard_model::{
@@ -31,13 +32,14 @@ use slateyard_ui::activity::{
     ActivityFeed, FEED_BATCH_LIMIT, FEED_CAPACITY, FEED_INITIAL_LIMIT, FEED_MAX_BATCHES,
     drain_activity,
 };
-use slateyard_ui::automations::StarterStatus;
+use slateyard_ui::automations::{StarterStatus, doc_summary};
 use slateyard_ui::cards::{self, CardView};
 use slateyard_ui::lease::Urgency;
 use slateyard_ui::state::{
-    ActivityFilter, ClaimFilter, Connection, GroupBy, KpiSummary, NewThreadDraft, NewThreadRequest,
-    ProjectIndicator, SnapshotRequest, StateFilter, Tab, ThreadRef, UiState, default_channel,
-    load_snapshot, open_new_thread, parse_labels,
+    ActivityFilter, ClaimFilter, Connection, GroupBy, KpiSummary, MAX_TOASTS, NewThreadDraft,
+    NewThreadRequest, ProjectIndicator, Reaction, ReplyAction, SnapshotRequest, StateFilter, Tab,
+    ThreadRef, UiState, attention_key, default_channel, load_snapshot, open_new_thread,
+    parse_labels,
 };
 
 const PING_CURSOR: u64 = 40;
@@ -208,6 +210,9 @@ fn attention() -> Vec<AttentionItem> {
             kind: "question".to_owned(),
             summary: "Which schema version?".to_owned(),
             created_at_ms: 5,
+            actor: Some("claude-1".to_owned()),
+            choices: Some(vec!["v1".to_owned(), "v2".to_owned()]),
+            ..AttentionItem::default()
         },
         AttentionItem {
             board: Some("alpha".to_owned()),
@@ -215,6 +220,8 @@ fn attention() -> Vec<AttentionItem> {
             kind: "policy_denied".to_owned(),
             summary: "Latchrun refused deploy alias".to_owned(),
             created_at_ms: 6,
+            actor: Some("t3-agent".to_owned()),
+            ..AttentionItem::default()
         },
         AttentionItem {
             board: Some("beta".to_owned()),
@@ -222,6 +229,9 @@ fn attention() -> Vec<AttentionItem> {
             kind: "hook_failed".to_owned(),
             summary: "hook notify failed".to_owned(),
             created_at_ms: 7,
+            target_name: Some("notify".to_owned()),
+            target_kind: Some("hook".to_owned()),
+            ..AttentionItem::default()
         },
         AttentionItem {
             board: None,
@@ -229,6 +239,10 @@ fn attention() -> Vec<AttentionItem> {
             kind: "approval_pending".to_owned(),
             summary: "hook std-review_flag waits for an operator".to_owned(),
             created_at_ms: 8,
+            actor: Some("codex-2".to_owned()),
+            target_name: Some("std-review_flag".to_owned()),
+            target_kind: Some("hook".to_owned()),
+            ..AttentionItem::default()
         },
     ]
 }
@@ -481,6 +495,10 @@ fn created_thread(board: &str, channel: &str, title: &str, labels: &[String]) ->
 struct Mock {
     events: Mutex<Vec<FleetEvent>>,
     requests: Mutex<Vec<Request>>,
+    /// Attention items added after the fixture ones.
+    extra_attention: Mutex<Vec<AttentionItem>>,
+    /// Make `workspace_stats` fail, like a daemon without statistics.
+    no_stats: std::sync::atomic::AtomicBool,
 }
 
 impl Mock {
@@ -550,8 +568,47 @@ fn list_fleet_threads(
     }
 }
 
+/// Statistics echoing the requested projects, with one project row per name.
+fn stats_response(boards: &[String], days: Option<u32>) -> Response {
+    let names: Vec<String> = if boards.is_empty() {
+        vec!["alpha".to_owned(), "beta".to_owned()]
+    } else {
+        boards.to_vec()
+    };
+    let days = days.unwrap_or(14);
+    Response::WorkspaceStats {
+        stats: WorkspaceStats {
+            days,
+            totals: StatsTotals {
+                threads_open: 4,
+                threads_done: 1,
+                threads_cancelled: 1,
+                cards_total: u64::try_from(names.len()).unwrap().saturating_mul(10),
+                leases_completed: 3,
+                leases_expired: 1,
+                ..StatsTotals::default()
+            },
+            projects: names
+                .iter()
+                .map(|board| ProjectStats {
+                    board: board.clone(),
+                    cards_total: 10,
+                    ..ProjectStats::default()
+                })
+                .collect(),
+            daily: (1..=days)
+                .map(|day| DailyActivity {
+                    date: format!("2026-11-{day:02}"),
+                    ..DailyActivity::default()
+                })
+                .collect(),
+            ..WorkspaceStats::default()
+        },
+    }
+}
+
 /// Every active lease, the attention items, and one Latchrun session.
-fn status_response(cursor: EventSeq) -> Response {
+fn status_response(mock: &Mock, cursor: EventSeq) -> Response {
     let active = fleet_threads()
         .into_iter()
         .filter(|item| item.thread.active_lease.is_some())
@@ -572,7 +629,10 @@ fn status_response(cursor: EventSeq) -> Response {
     Response::Status {
         cursor,
         active,
-        attention: attention(),
+        attention: attention()
+            .into_iter()
+            .chain(mock.extra_attention.lock().unwrap().iter().cloned())
+            .collect(),
         latchrun_sessions: vec![LatchrunSessionInfo {
             name: "work".to_owned(),
             state: "active".to_owned(),
@@ -600,7 +660,16 @@ fn respond(mock: &Mock, request: &Request) -> Result<Response, ApiError> {
             boards,
             limit,
         } => Ok(list_fleet_threads(*state, boards, *limit, cursor)),
-        Request::Status { .. } => Ok(status_response(cursor)),
+        Request::Status { .. } => Ok(status_response(mock, cursor)),
+        Request::WorkspaceStats { .. }
+            if mock.no_stats.load(std::sync::atomic::Ordering::SeqCst) =>
+        {
+            Err(ApiError::new(
+                ErrorCode::InvalidInput,
+                "unknown variant `workspace_stats`",
+            ))
+        }
+        Request::WorkspaceStats { boards, days } => Ok(stats_response(boards, *days)),
         Request::GetThread { board, thread, .. } => fleet_threads()
             .into_iter()
             .find(|item| &item.board == board && item.thread.number == *thread)
@@ -761,6 +830,10 @@ fn load_snapshot_reads_every_project_without_board_filtering() {
                 board: None,
                 all: true,
             } => "schedules",
+            Request::WorkspaceStats {
+                boards,
+                days: Some(14),
+            } if boards.is_empty() => "stats",
             _ => "other",
         })
         .collect();
@@ -775,7 +848,8 @@ fn load_snapshot_reads_every_project_without_board_filtering() {
             "thread",
             "scripts",
             "hooks",
-            "schedules"
+            "schedules",
+            "stats"
         ]
     );
 }
@@ -1952,4 +2026,362 @@ fn opening_a_new_thread_resolves_a_blank_channel() {
         ],
         "a named channel skips the lookup, and no project means no thread"
     );
+}
+
+fn stats_requests(mock: &Mock) -> Vec<(Vec<String>, Option<u32>)> {
+    mock.requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|request| match request {
+            Request::WorkspaceStats { boards, days } => Some((boards.clone(), *days)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn stats_tab_loads_statistics_scoped_to_the_project_chips() {
+    assert_eq!(Tab::ALL.len(), 6);
+    assert_eq!(Tab::ALL.last(), Some(&Tab::Stats));
+    let labels: Vec<&str> = Tab::ALL.iter().map(|tab| tab.label()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Overview",
+            "Thread",
+            "Attention",
+            "Sessions",
+            "Automations",
+            "Stats"
+        ]
+    );
+
+    let mut loaded = loaded(None);
+    assert_eq!(loaded.state.tab_badge(Tab::Stats), None);
+    assert_eq!(loaded.state.tab_label(Tab::Stats), "Stats");
+    let stats = loaded.state.stats().unwrap();
+    assert_eq!(stats.days, 14);
+    assert_eq!(stats.daily.len(), 14);
+    assert_eq!(stats.projects.len(), 2);
+    assert_eq!(stats_requests(&loaded.mock), [(Vec::new(), Some(14))]);
+
+    // Clicking a project row toggles its chip; the next load narrows the statistics.
+    loaded.state.tab = Tab::Stats;
+    loaded.state.toggle_project("alpha");
+    loaded.refresh();
+    assert_eq!(loaded.state.tab, Tab::Stats);
+    let stats = loaded.state.stats().unwrap();
+    assert_eq!(stats.projects.len(), 1);
+    assert_eq!(stats.projects[0].board, "alpha");
+    assert_eq!(
+        stats_requests(&loaded.mock).last().cloned(),
+        Some((vec!["alpha".to_owned()], Some(14)))
+    );
+    let headline = slateyard_ui::stats::Headline::of(&stats.totals);
+    assert_eq!(headline.threads_total, 6);
+    assert_eq!(headline.lease_completion, Some(75));
+
+    // A daemon without statistics still serves every other view.
+    loaded
+        .mock
+        .no_stats
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    loaded.refresh();
+    assert!(loaded.state.stats().is_none());
+    assert_eq!(loaded.state.snapshot.attention.len(), 4);
+}
+
+fn new_question(board: &str, thread: u64, created_at_ms: i64) -> AttentionItem {
+    AttentionItem {
+        board: Some(board.to_owned()),
+        thread: Some(number(thread)),
+        kind: "question".to_owned(),
+        summary: "question from t3-agent: Deploy now?".to_owned(),
+        created_at_ms,
+        actor: Some("t3-agent".to_owned()),
+        choices: Some(vec!["Deploy".to_owned(), "Wait".to_owned()]),
+        ..AttentionItem::default()
+    }
+}
+
+fn new_approval(name: &str, created_at_ms: i64) -> AttentionItem {
+    AttentionItem {
+        board: None,
+        thread: None,
+        kind: "approval_pending".to_owned(),
+        summary: format!("schedule {name} proposed by codex-2 waits for an operator's approval"),
+        created_at_ms,
+        actor: Some("codex-2".to_owned()),
+        target_name: Some(name.to_owned()),
+        target_kind: Some("schedule".to_owned()),
+        ..AttentionItem::default()
+    }
+}
+
+#[test]
+fn notifications_skip_the_first_snapshot_and_fire_for_new_questions_and_approvals() {
+    let mut loaded = loaded(None);
+    // Startup never replays what was already waiting.
+    assert!(loaded.state.toasts.is_empty());
+    assert!(loaded.state.take_desktop_notices().is_empty());
+    assert!(loaded.state.notifications_enabled);
+    loaded.refresh();
+    assert!(loaded.state.toasts.is_empty(), "nothing new, nothing shown");
+
+    let question = new_question("alpha", 2, 20);
+    let failure = AttentionItem {
+        kind: "hook_failed".to_owned(),
+        thread: None,
+        created_at_ms: 21,
+        ..new_question("alpha", 2, 21)
+    };
+    let approval = new_approval("nightly", 22);
+    loaded.mock.extra_attention.lock().unwrap().extend([
+        question.clone(),
+        failure,
+        approval.clone(),
+    ]);
+    loaded.refresh();
+    let keys: Vec<&str> = loaded
+        .state
+        .toasts
+        .iter()
+        .map(|toast| toast.key.as_str())
+        .collect();
+    assert_eq!(keys, [attention_key(&question), attention_key(&approval)]);
+    assert!(!loaded.state.toasts[0].is_approval());
+    assert!(loaded.state.toasts[1].is_approval());
+    let notices = loaded.state.take_desktop_notices();
+    let titles: Vec<&str> = notices.iter().map(|notice| notice.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["t3-agent asks on alpha#2", "Approve schedule on workspace?"]
+    );
+    assert!(loaded.state.take_desktop_notices().is_empty(), "taken once");
+
+    // The same items never notify twice.
+    loaded.refresh();
+    assert_eq!(loaded.state.toasts.len(), 2);
+    assert!(loaded.state.take_desktop_notices().is_empty());
+
+    // With desktop notifications off, toasts still show but nothing is queued.
+    loaded.state.set_notifications(false);
+    loaded
+        .mock
+        .extra_attention
+        .lock()
+        .unwrap()
+        .push(new_question("beta", 7, 30));
+    loaded.refresh();
+    assert_eq!(loaded.state.toasts.len(), 3);
+    assert!(loaded.state.take_desktop_notices().is_empty());
+
+    // Dismissing closes one toast; an answered item closes its own; at most MAX_TOASTS stay.
+    loaded.state.dismiss_toast(&attention_key(&approval));
+    assert_eq!(loaded.state.toasts.len(), 2);
+    loaded
+        .mock
+        .extra_attention
+        .lock()
+        .unwrap()
+        .retain(|item| item != &question);
+    loaded.refresh();
+    assert_eq!(loaded.state.toasts.len(), 1);
+    loaded
+        .mock
+        .extra_attention
+        .lock()
+        .unwrap()
+        .extend((40..45).map(|at| new_question("beta", 8, at)));
+    loaded.refresh();
+    assert_eq!(loaded.state.toasts.len(), MAX_TOASTS);
+    assert_eq!(
+        loaded
+            .state
+            .toasts
+            .last()
+            .map(|toast| toast.item.created_at_ms),
+        Some(44),
+        "the newest toasts stay"
+    );
+}
+
+#[test]
+fn quick_respond_popup_builds_note_replies_and_forwards_to_t3_sessions() {
+    let mut loaded = loaded(None);
+    let attention = loaded.state.snapshot.attention.clone();
+    let question = attention
+        .iter()
+        .find(|item| item.kind == "question")
+        .unwrap();
+    let approval = attention
+        .iter()
+        .find(|item| item.kind == "approval_pending")
+        .unwrap();
+    assert!(
+        !loaded.state.open_respond(approval),
+        "approvals have no thread"
+    );
+    assert!(loaded.state.respond.is_none());
+    assert!(loaded.state.open_respond(question));
+    let popup = loaded.state.respond.clone().unwrap();
+    assert_eq!(popup.label(), "beta#7");
+    assert_eq!(popup.actor.as_deref(), Some("claude-1"));
+    assert_eq!(popup.choices, ["v1", "v2"]);
+    assert!(popup.draft.is_empty() && !popup.sending && popup.error.is_none());
+
+    // beta#7 runs in tmux, so nothing is forwarded.
+    let state = &loaded.state;
+    let choice = state
+        .quick_reply(
+            "beta",
+            number(7),
+            Some("claude-1"),
+            &ReplyAction::Choice(" v2 ".to_owned()),
+        )
+        .unwrap();
+    assert_eq!(
+        choice.data,
+        json!({"text": "v2", "to": "claude-1", "reaction": "v2"})
+    );
+    assert_eq!(choice.forward, None);
+    let labels: Vec<&str> = Reaction::ALL.iter().map(|r| r.label()).collect();
+    assert_eq!(
+        labels,
+        ["👍 Approved", "👎 Not approved", "✅ Go ahead", "⏸ Hold"]
+    );
+    let held = state
+        .quick_reply(
+            "beta",
+            number(7),
+            Some("claude-1"),
+            &ReplyAction::Reaction(Reaction::Hold),
+        )
+        .unwrap();
+    assert_eq!(held.data["reaction"], "hold");
+    assert_eq!(held.data["to"], "claude-1");
+    assert_eq!(
+        state.quick_reply(
+            "beta",
+            number(7),
+            None,
+            &ReplyAction::Custom("  ".to_owned())
+        ),
+        Err("Write a reply first.".to_owned())
+    );
+
+    // alpha#2 is held by a T3 Code session, which gets the reply too.
+    assert!(state.has_t3_session("alpha", number(2)));
+    assert!(!state.has_t3_session("alpha", number(3)));
+    let custom = state
+        .quick_reply(
+            "alpha",
+            number(2),
+            None,
+            &ReplyAction::Custom("Use the staging cluster.".to_owned()),
+        )
+        .unwrap();
+    assert_eq!(custom.data, json!({"text": "Use the staging cluster."}));
+    assert_eq!(
+        custom.forward.as_deref(),
+        Some("Reply on Slateyard thread alpha#2: Use the staging cluster.")
+    );
+    let approved = state
+        .quick_reply(
+            "alpha",
+            number(2),
+            Some("t3-agent"),
+            &ReplyAction::Reaction(Reaction::Approved),
+        )
+        .unwrap();
+    assert_eq!(
+        approved.data,
+        json!({"text": "Approved.", "to": "t3-agent", "reaction": "approved"})
+    );
+    assert_eq!(
+        approved.forward.as_deref(),
+        Some("Reply on Slateyard thread alpha#2: Approved.")
+    );
+}
+
+#[test]
+fn opening_the_popup_from_a_toast_closes_it() {
+    let mut loaded = loaded(None);
+    loaded
+        .mock
+        .extra_attention
+        .lock()
+        .unwrap()
+        .push(new_question("alpha", 2, 50));
+    loaded.refresh();
+    let toast = loaded.state.toasts[0].clone();
+    assert!(loaded.state.open_respond(&toast.item));
+    assert!(loaded.state.toasts.is_empty());
+    assert_eq!(
+        loaded.state.respond.as_ref().unwrap().choices,
+        ["Deploy", "Wait"]
+    );
+}
+
+#[test]
+fn attention_items_carry_actor_choices_and_approval_targets() {
+    let loaded = loaded(None);
+    let approval = loaded
+        .state
+        .visible_attention()
+        .into_iter()
+        .find(|item| item.kind == "approval_pending")
+        .cloned()
+        .unwrap();
+    assert_eq!(approval.target_kind.as_deref(), Some("hook"));
+    assert_eq!(approval.target_name.as_deref(), Some("std-review_flag"));
+    assert_eq!(approval.actor.as_deref(), Some("codex-2"));
+    // The additive fields stay off the wire when absent.
+    let plain = serde_json::to_value(AttentionItem::default()).unwrap();
+    assert!(plain.get("choices").is_none() && plain.get("target_kind").is_none());
+    let old: AttentionItem = serde_json::from_value(json!({
+        "board": "beta", "thread": 7, "kind": "question", "summary": "x", "created_at_ms": 1
+    }))
+    .unwrap();
+    assert_eq!(old.choices, None);
+}
+
+#[test]
+fn doc_comments_lead_the_inspected_script() {
+    let source = "\n-- Finish a thread: post a result and release the lease.\n--\n--- Args: { thread = n }\nlocal x = 1\n-- not part of it\nreturn x\n";
+    assert_eq!(
+        doc_summary(source).as_deref(),
+        Some("Finish a thread: post a result and release the lease.\n\nArgs: { thread = n }")
+    );
+    assert_eq!(doc_summary("return function() end"), None);
+    assert_eq!(doc_summary("--[[ block ]]\nreturn 1"), None);
+    assert_eq!(doc_summary("--\n--\nreturn 1"), None);
+}
+
+#[test]
+fn question_and_note_cards_show_choices_mentions_and_reactions() {
+    let question = cards::card_view(
+        "question",
+        &json!({"text": "Port?", "to": "human", "context": "8080 is busy", "choices": ["8081", "9090"]}),
+    );
+    let CardView::Question {
+        to,
+        context,
+        choices,
+        ..
+    } = &question
+    else {
+        panic!("questions render as questions");
+    };
+    assert_eq!(to.as_deref(), Some("human"));
+    assert_eq!(context.as_deref(), Some("8080 is busy"));
+    assert_eq!(choices, &["8081", "9090"]);
+    assert_eq!(cards::addressee(&question), Some("human"));
+    let note = cards::card_view(
+        "note",
+        &json!({"text": "8081", "to": "claude-1", "reaction": "8081"}),
+    );
+    assert_eq!(cards::addressee(&note), Some("claude-1"));
+    assert_eq!(cards::summary(&note), "[8081] 8081");
 }

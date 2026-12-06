@@ -15,7 +15,7 @@ use slateyard_core::{
     ScheduleTrigger, WriteContext,
 };
 use slateyard_lua::{ScriptContext, TriggerContext};
-use slateyard_model::{ErrorCode, ScheduleMode, ThreadState};
+use slateyard_model::{DEFAULT_STATS_DAYS, ErrorCode, ScheduleMode, ThreadState};
 
 use super::Service;
 use super::scripts::{HOOK_CONFLICT_ATTEMPTS, Prepared, prepare};
@@ -100,6 +100,20 @@ impl Service {
             total: list.total,
             cursor: list.cursor,
         })
+    }
+
+    /// Workspace statistics of the named projects (every project when empty).
+    pub(super) async fn workspace_stats(
+        &self,
+        boards: Vec<String>,
+        days: Option<u32>,
+    ) -> Result<Response, ApiError> {
+        let days = days.unwrap_or(DEFAULT_STATS_DAYS);
+        let stats = self
+            .store
+            .run(move |store| store.workspace_stats(&boards, days))
+            .await?;
+        Ok(Response::WorkspaceStats { stats })
     }
 
     /// Recent events across the fleet.

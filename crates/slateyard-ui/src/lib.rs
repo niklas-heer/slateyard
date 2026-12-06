@@ -3,7 +3,8 @@
 //! The crate splits into a display-independent layer and a thin Dioxus layer:
 //!
 //! - [`state`], [`activity`], [`automations`], [`lease`], [`cards`], [`format`], [`attach`],
-//!   and [`live`] hold all data loading, filtering, countdown, and formatting logic. They are plain Rust and are unit
+//!   [`notify`], [`stats`], and [`live`] hold all data loading, filtering, countdown,
+//!   notification, and formatting logic. They are plain Rust and are unit
 //!   tested without a display server.
 //! - [`views`] renders that state with Dioxus `rsx!` and wires user actions back to the
 //!   daemon through [`slateyard_client::SlateyardClient`].
@@ -21,7 +22,9 @@ pub mod cards;
 pub mod format;
 pub mod lease;
 pub mod live;
+pub mod notify;
 pub mod state;
+pub mod stats;
 pub mod styles;
 pub mod views;
 

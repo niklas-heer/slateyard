@@ -10,7 +10,8 @@ use slateyard_model::{
     APPROVAL_PENDING, Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, EventSeq, Hook,
     HookRun, LatchrunAliasRecord, LatchrunExecResult, LatchrunSessionInfo, LeaseAttempt,
     LeaseProof, RunnerKind, Schedule, ScheduleMode, ScheduleRun, ScheduleSpec, ScriptPackage,
-    ScriptPlan, ScriptRevision, SessionHandle, SessionState, Thread, ThreadNumber, WorktreeBinding,
+    ScriptPlan, ScriptRevision, SessionHandle, SessionState, Thread, ThreadNumber, WorkspaceStats,
+    WorktreeBinding,
 };
 
 use crate::duration::format_millis;
@@ -222,6 +223,7 @@ pub fn response_text(response: &Response) -> String {
         | Response::Schedules { .. }
         | Response::FleetThreads { .. }
         | Response::Events { .. } => fleet_response_text(response),
+        Response::WorkspaceStats { stats } => stats_text(stats),
     }
 }
 
@@ -1172,6 +1174,157 @@ fn schedules_text(schedules: &[Schedule], runs: &[ScheduleRun]) -> String {
             utc_text(run.tick_slot_ms),
             serde_json::to_string_pretty(output)
                 .map_or_else(|_| compact(output), |text| clean_block(&text, ""))
+        );
+    }
+    text
+}
+
+/// `part` as a whole percentage of `whole`, or `-` when `whole` is zero.
+fn percent(part: u64, whole: u64) -> String {
+    part.saturating_mul(100)
+        .checked_div(whole)
+        .map_or_else(|| "-".to_owned(), |value| format!("{value}%"))
+}
+
+fn stats_text(stats: &WorkspaceStats) -> String {
+    let totals = &stats.totals;
+    let threads = totals
+        .threads_open
+        .saturating_add(totals.threads_done)
+        .saturating_add(totals.threads_cancelled);
+    let finished = totals
+        .leases_completed
+        .saturating_add(totals.leases_expired);
+    let ok = totals
+        .hook_runs_succeeded
+        .saturating_add(totals.schedule_runs_succeeded);
+    let failed = totals
+        .hook_runs_failed
+        .saturating_add(totals.schedule_runs_failed);
+    let skipped = totals
+        .hook_runs_skipped
+        .saturating_add(totals.schedule_runs_skipped);
+    let mut text = format!(
+        "threads: {threads} ({} open, {} done, {} cancelled)\n\
+         cards: {}\n\
+         leases: {} active, {} completed, {} expired, {} released, {} invalidated \
+         (completion {})\n\
+         automations: {} hooks and {} schedules active; runs {ok} succeeded, {failed} failed, \
+         {skipped} skipped (success {}); {} mutations applied; {} script revisions published",
+        totals.threads_open,
+        totals.threads_done,
+        totals.threads_cancelled,
+        totals.cards_total,
+        totals.leases_active,
+        totals.leases_completed,
+        totals.leases_expired,
+        totals.leases_released,
+        totals.leases_invalidated,
+        percent(totals.leases_completed, finished),
+        totals.hooks_active,
+        totals.schedules_active,
+        percent(ok, ok.saturating_add(failed)),
+        totals.automation_mutations_applied,
+        totals.scripts_published,
+    );
+    let _ = write!(text, "\n\n{}", stats_tables(stats));
+    text
+}
+
+/// The project, actor, card type, daily, and script sections of [`stats_text`].
+fn stats_tables(stats: &WorkspaceStats) -> String {
+    let projects: Vec<_> = stats
+        .projects
+        .iter()
+        .map(|project| {
+            vec![
+                clean(&project.board),
+                project.threads_open.to_string(),
+                project.threads_done.to_string(),
+                project.cards_total.to_string(),
+                project.leases_completed.to_string(),
+                project.leases_expired.to_string(),
+            ]
+        })
+        .collect();
+    let mut text = table_or(
+        "no projects",
+        &["PROJECT", "OPEN", "DONE", "CARDS", "COMPLETED", "EXPIRED"],
+        &projects,
+    );
+    let actors: Vec<_> = stats
+        .actors
+        .iter()
+        .map(|actor| {
+            vec![
+                clean(&actor.actor),
+                actor.leases_completed.to_string(),
+                actor.leases_expired.to_string(),
+                actor.cards_posted.to_string(),
+                dash(
+                    actor
+                        .avg_lease_secs
+                        .map(|secs| format_millis(secs.saturating_mul(1_000))),
+                ),
+            ]
+        })
+        .collect();
+    let _ = write!(
+        text,
+        "\n\n{}",
+        table_or(
+            "no actors",
+            &["ACTOR", "COMPLETED", "EXPIRED", "CARDS", "AVG LEASE"],
+            &actors,
+        )
+    );
+    if !stats.card_types.is_empty() {
+        let types: Vec<String> = stats
+            .card_types
+            .iter()
+            .map(|named| format!("{} {}", clean(&named.name), named.count))
+            .collect();
+        let _ = write!(text, "\n\ncard types: {}", types.join(", "));
+    }
+    let daily: Vec<_> = stats
+        .daily
+        .iter()
+        .map(|day| {
+            vec![
+                clean(&day.date),
+                day.threads_opened.to_string(),
+                day.cards_posted.to_string(),
+                day.leases_completed.to_string(),
+                day.automation_runs.to_string(),
+            ]
+        })
+        .collect();
+    let _ = write!(
+        text,
+        "\n\nlast {} days\n{}",
+        stats.days,
+        table(
+            &["DATE", "THREADS", "CARDS", "COMPLETED", "AUTOMATION"],
+            &daily,
+        )
+    );
+    if !stats.top_scripts.is_empty() {
+        let scripts: Vec<_> = stats
+            .top_scripts
+            .iter()
+            .map(|script| {
+                vec![
+                    clean(&script.script_name),
+                    script.runs_succeeded.to_string(),
+                    script.runs_failed.to_string(),
+                    script.mutations_applied.to_string(),
+                ]
+            })
+            .collect();
+        let _ = write!(
+            text,
+            "\n\n{}",
+            table(&["SCRIPT", "SUCCEEDED", "FAILED", "MUTATIONS"], &scripts)
         );
     }
     text

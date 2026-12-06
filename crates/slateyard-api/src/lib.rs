@@ -9,7 +9,10 @@ use slateyard_model::{
     SessionState, Thread, ThreadNumber, ThreadState, WorktreeBinding,
 };
 
-pub use slateyard_model::FleetThread;
+pub use slateyard_model::{
+    ActorStats, DailyActivity, FleetThread, NamedCount, ProjectStats, ScriptStats, StatsTotals,
+    WorkspaceStats,
+};
 
 /// Wire protocol version.
 pub const PROTOCOL_VERSION: u32 = 2;
@@ -569,6 +572,16 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
+    /// Workspace statistics: totals, projects, actors, card types, daily activity, and the
+    /// scripts automations run most.
+    WorkspaceStats {
+        /// Projects to cover (empty covers the whole workspace).
+        #[serde(default)]
+        boards: Vec<String>,
+        /// Days of daily activity (default 14, clamped to `1..=90`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days: Option<u32>,
+    },
 }
 
 /// An event together with the name of its board.
@@ -582,7 +595,7 @@ pub struct FleetEvent {
 }
 
 /// Summary of an item requiring human attention.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionItem {
     /// Board name, or `None` for a workspace-wide item (for example, a failed workspace
     /// schedule or a pending workspace hook).
@@ -597,6 +610,18 @@ pub struct AttentionItem {
     pub summary: String,
     /// Creation timestamp (UTC epoch milliseconds).
     pub created_at_ms: i64,
+    /// Who asked the question, proposed the automation, or was refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// Answers the asker offered (`choices` of a `question` card), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<String>>,
+    /// Name of the hook or schedule the item concerns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_name: Option<String>,
+    /// `hook` or `schedule`, when the item concerns one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<String>,
 }
 
 /// Single diagnostic check reported by `doctor`.
@@ -891,6 +916,11 @@ pub enum Response {
         events: Vec<FleetEvent>,
         /// Snapshot event cursor.
         cursor: EventSeq,
+    },
+    /// Workspace statistics.
+    WorkspaceStats {
+        /// The statistics.
+        stats: WorkspaceStats,
     },
 }
 

@@ -1169,6 +1169,178 @@ pub struct FleetThread {
     pub thread: Thread,
 }
 
+/// Days of daily activity [`WorkspaceStats`] covers when the caller names none.
+pub const DEFAULT_STATS_DAYS: u32 = 14;
+
+/// Most days of daily activity [`WorkspaceStats`] covers.
+pub const MAX_STATS_DAYS: u32 = 90;
+
+/// Most actors listed in [`WorkspaceStats::actors`].
+pub const MAX_STATS_ACTORS: usize = 20;
+
+/// Most scripts listed in [`WorkspaceStats::top_scripts`].
+pub const MAX_STATS_SCRIPTS: usize = 15;
+
+/// Workspace statistics, read from one snapshot.
+///
+/// Every count covers the whole history of the selected projects except
+/// [`Self::daily`], which covers the last [`Self::days`] UTC days (today included).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceStats {
+    /// Days covered by [`Self::daily`] (clamped to `1..=90`).
+    pub days: u32,
+    /// Workspace totals.
+    pub totals: StatsTotals,
+    /// One row per selected project, most recently active first.
+    #[serde(default)]
+    pub projects: Vec<ProjectStats>,
+    /// Most active actors (at most 20), by completed leases plus posted cards.
+    #[serde(default)]
+    pub actors: Vec<ActorStats>,
+    /// Cards per card type, most used first.
+    #[serde(default)]
+    pub card_types: Vec<NamedCount>,
+    /// Daily activity, oldest day first, one entry per day (zero-filled).
+    #[serde(default)]
+    pub daily: Vec<DailyActivity>,
+    /// Scripts run most by hooks and schedules (at most 15).
+    #[serde(default)]
+    pub top_scripts: Vec<ScriptStats>,
+}
+
+/// Totals of [`WorkspaceStats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsTotals {
+    /// Open threads.
+    pub threads_open: u64,
+    /// Done threads.
+    pub threads_done: u64,
+    /// Cancelled threads.
+    pub threads_cancelled: u64,
+    /// Cards posted.
+    pub cards_total: u64,
+    /// Leases still active.
+    pub leases_active: u64,
+    /// Leases that completed their thread.
+    pub leases_completed: u64,
+    /// Leases that expired.
+    pub leases_expired: u64,
+    /// Leases released without completing.
+    pub leases_released: u64,
+    /// Leases invalidated (for example, by a reboot).
+    pub leases_invalidated: u64,
+    /// Hook runs that succeeded.
+    pub hook_runs_succeeded: u64,
+    /// Hook runs that failed.
+    pub hook_runs_failed: u64,
+    /// Hook runs that were skipped.
+    pub hook_runs_skipped: u64,
+    /// Schedule runs whose script succeeded.
+    pub schedule_runs_succeeded: u64,
+    /// Schedule runs whose script failed.
+    pub schedule_runs_failed: u64,
+    /// Schedule runs skipped because their schedule was paused.
+    pub schedule_runs_skipped: u64,
+    /// Mutations committed by hook and schedule runs.
+    pub automation_mutations_applied: u64,
+    /// Script revisions published (built-in seeds excluded).
+    pub scripts_published: u64,
+    /// Enabled, approved hooks.
+    pub hooks_active: u64,
+    /// Enabled, approved schedules.
+    pub schedules_active: u64,
+}
+
+/// Per-project row of [`WorkspaceStats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectStats {
+    /// Project (board) name.
+    pub board: String,
+    /// Open threads.
+    pub threads_open: u64,
+    /// Done threads.
+    pub threads_done: u64,
+    /// Cancelled threads.
+    pub threads_cancelled: u64,
+    /// Cards posted.
+    pub cards_total: u64,
+    /// Leases still active.
+    pub leases_active: u64,
+    /// Leases that completed their thread.
+    pub leases_completed: u64,
+    /// Leases that expired.
+    pub leases_expired: u64,
+    /// Time of the project's newest event (UTC epoch milliseconds), if it has any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_ms: Option<i64>,
+}
+
+/// Per-actor row of [`WorkspaceStats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorStats {
+    /// Actor label.
+    pub actor: String,
+    /// Cards the actor posted.
+    pub cards_posted: u64,
+    /// Leases the actor claimed.
+    pub leases_claimed: u64,
+    /// Leases the actor completed.
+    pub leases_completed: u64,
+    /// Leases of the actor that expired.
+    pub leases_expired: u64,
+    /// Average time from claim to close of the actor's closed leases, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_lease_secs: Option<u64>,
+}
+
+/// A name with a count, such as a card type and its number of cards.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedCount {
+    /// Name.
+    pub name: String,
+    /// Count.
+    pub count: u64,
+}
+
+/// Activity on one UTC day.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyActivity {
+    /// UTC date (`YYYY-MM-DD`).
+    pub date: String,
+    /// Threads opened that day.
+    pub threads_opened: u64,
+    /// Cards posted that day.
+    pub cards_posted: u64,
+    /// Leases completed that day.
+    pub leases_completed: u64,
+    /// Hook and schedule runs that succeeded or failed that day.
+    pub automation_runs: u64,
+}
+
+impl DailyActivity {
+    /// Sum of the day's counts, for scaling a chart.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.threads_opened
+            .saturating_add(self.cards_posted)
+            .saturating_add(self.leases_completed)
+            .saturating_add(self.automation_runs)
+    }
+}
+
+/// Runs of one script by hooks and schedules.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptStats {
+    /// Package address the hooks and schedules pin.
+    pub script_name: String,
+    /// Runs that succeeded.
+    pub runs_succeeded: u64,
+    /// Runs that failed.
+    pub runs_failed: u64,
+    /// Mutations the runs committed.
+    pub mutations_applied: u64,
+}
+
 /// What a starter automation is: a script to run by hand, a hook, or a schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
