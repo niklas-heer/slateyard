@@ -85,7 +85,7 @@ fn publish(
         .publish_script_revision(
             &ctx("agent-a"),
             &PublishScript {
-                board: BOARD.into(),
+                board: None,
                 name: name.into(),
                 kind,
                 source: source.into(),
@@ -101,6 +101,7 @@ fn locked(revision: &ScriptRevision) -> LockedDependency {
         name: revision.name.clone(),
         revision: revision.revision,
         digest: revision.digest.clone(),
+        revision_id: Some(revision.id.clone()),
     }
 }
 
@@ -131,6 +132,7 @@ fn plan(
         args: json!({}),
         proof,
         script_revision: script.revision,
+        script_revision_id: Some(script.id.clone()),
         script_digest: script.digest.clone(),
         result: json!({ "ok": true }),
         mutations,
@@ -228,6 +230,7 @@ fn publish_numbers_revisions_and_locks_only_published_libraries() {
     );
     let mut missing = locked(&v1);
     missing.name = "lib.missing".into();
+    missing.revision_id = None;
     assert_eq!(
         publish(
             &mut store,
@@ -251,7 +254,7 @@ fn publish_numbers_revisions_and_locks_only_published_libraries() {
     let wrong_digest = store.publish_script_revision(
         &ctx("agent-a"),
         &PublishScript {
-            board: BOARD.into(),
+            board: None,
             name: "lib.bad".into(),
             kind: ScriptKind::Library,
             source: "return {}\n".into(),
@@ -261,21 +264,23 @@ fn publish_numbers_revisions_and_locks_only_published_libraries() {
     );
     assert_eq!(wrong_digest.unwrap_err().code(), ErrorCode::InvalidInput);
 
-    let scripts = store.list_scripts(BOARD).unwrap();
+    let scripts = store.list_scripts(Some(BOARD)).unwrap();
     let names: Vec<(&str, u32)> = scripts
         .iter()
         .map(|package| (package.name.as_str(), package.latest_revision))
         .collect();
     assert_eq!(names, vec![("lib.cards", 2), ("review.handoff", 1)]);
-    let latest = store.get_script_revision(BOARD, "lib.cards", None).unwrap();
+    let latest = store
+        .get_script_revision(Some(BOARD), "lib.cards", None)
+        .unwrap();
     assert_eq!(latest.revision, v2);
     let first = store
-        .get_script_revision(BOARD, "lib.cards", Some(1))
+        .get_script_revision(Some(BOARD), "lib.cards", Some(1))
         .unwrap();
     assert_eq!(first.revision, v1);
     assert_eq!(
         store
-            .get_script_revision(BOARD, "lib.cards", Some(3))
+            .get_script_revision(Some(BOARD), "lib.cards", Some(3))
             .unwrap_err()
             .code(),
         ErrorCode::NotFound
@@ -283,10 +288,10 @@ fn publish_numbers_revisions_and_locks_only_published_libraries() {
 
     // A run loads the exact locked library revision, not the latest one.
     let bundle = store
-        .load_script_bundle(BOARD, "review.handoff", None)
+        .load_script_bundle(Some(BOARD), "review.handoff", None)
         .unwrap();
     assert_eq!(bundle.libraries, vec![v1]);
-    let latest_revisions = store.latest_script_revisions(BOARD).unwrap();
+    let latest_revisions = store.latest_script_revisions(Some(BOARD)).unwrap();
     assert_eq!(latest_revisions.len(), 2);
 
     let published = store
@@ -473,12 +478,13 @@ fn add_hook(store: &mut BoardStore, name: &str, event_kind: &str) -> Hook {
         .add_hook(
             &ctx("operator"),
             &AddHook {
-                board: BOARD.into(),
+                board: Some(BOARD.into()),
                 name: name.into(),
                 script_name: "review.handoff".into(),
                 script_revision: None,
                 event_kind: event_kind.into(),
                 channel_filter: None,
+                ..AddHook::default()
             },
         )
         .unwrap()
@@ -538,6 +544,7 @@ fn hooks_are_pinned_non_holders_that_run_once_per_event() {
             "card.posted",
             Some("general"),
             trigger.seq,
+            &json!({}),
         )
         .unwrap();
     assert_eq!(matching, vec![hook.clone()]);
@@ -661,8 +668,15 @@ fn hooks_are_pinned_non_holders_that_run_once_per_event() {
     assert_eq!(failed[0].thread, Some(n(2)));
     assert!(failed[0].summary.contains("boom"), "{}", failed[0].summary);
 
-    let listed = store.list_hooks(BOARD).unwrap();
-    assert_eq!(listed.hooks, vec![hook.clone()]);
+    let listed = store.list_hooks(Some(BOARD)).unwrap();
+    // The failed run counts towards the circuit breaker.
+    assert_eq!(
+        listed.hooks,
+        vec![Hook {
+            consecutive_failures: 1,
+            ..hook.clone()
+        }]
+    );
     let statuses: Vec<&str> = listed
         .recent_runs
         .iter()
@@ -671,7 +685,9 @@ fn hooks_are_pinned_non_holders_that_run_once_per_event() {
     assert_eq!(statuses, vec!["failed", "succeeded"]);
 
     // Removing the hook clears its attention item and stops it matching.
-    let removed = store.remove_hook(&ctx("operator"), BOARD, "echo").unwrap();
+    let removed = store
+        .remove_hook(&ctx("operator"), Some(BOARD), "echo")
+        .unwrap();
     assert!(!removed.enabled);
     assert!(
         store
@@ -679,7 +695,8 @@ fn hooks_are_pinned_non_holders_that_run_once_per_event() {
                 trigger.board_id.as_ref().unwrap(),
                 "card.posted",
                 Some("general"),
-                trigger.seq
+                trigger.seq,
+                &json!({})
             )
             .unwrap()
             .is_empty()
@@ -718,12 +735,13 @@ fn hook_names_kinds_and_channels_are_checked() {
     .unwrap();
     add_hook(&mut store, "echo", "card.posted");
     let mut input = AddHook {
-        board: BOARD.into(),
+        board: Some(BOARD.into()),
         name: "echo".into(),
         script_name: "review.handoff".into(),
         script_revision: None,
         event_kind: "card.posted".into(),
         channel_filter: None,
+        ..AddHook::default()
     };
     let code = |store: &mut BoardStore, input: &AddHook| {
         store.add_hook(&ctx("operator"), input).unwrap_err().code()
@@ -742,11 +760,13 @@ fn hook_names_kinds_and_channels_are_checked() {
     store.add_hook(&ctx("operator"), &input).unwrap();
 
     // A removed hook's name can be reused.
-    store.remove_hook(&ctx("operator"), BOARD, "echo").unwrap();
+    store
+        .remove_hook(&ctx("operator"), Some(BOARD), "echo")
+        .unwrap();
     add_hook(&mut store, "echo", "lease.expired");
     assert_eq!(
         store
-            .remove_hook(&ctx("operator"), BOARD, "nope")
+            .remove_hook(&ctx("operator"), Some(BOARD), "nope")
             .unwrap_err()
             .code(),
         ErrorCode::NotFound
@@ -803,7 +823,8 @@ fn read_snapshots_stay_pinned_while_the_writer_moves_on() {
     let ids: Arc<SimIds> = SimIds::new();
     let mut store = BoardStore::open(&path, clock.clone(), ids).unwrap();
     seed(&mut store);
-    let snapshot = ReadSnapshot::open(&path, BOARD, slateyard_model::Clock::now(&*clock)).unwrap();
+    let snapshot =
+        ReadSnapshot::open(&path, Some(BOARD), slateyard_model::Clock::now(&*clock)).unwrap();
     let pinned = snapshot.cursor();
     assert_eq!(pinned, store.cursor().unwrap());
 
@@ -831,11 +852,12 @@ fn read_snapshots_stay_pinned_while_the_writer_moves_on() {
     assert_eq!(snapshot.card_schema("note").unwrap().revision, 1);
     drop(snapshot);
 
-    let fresh = ReadSnapshot::open(&path, BOARD, slateyard_model::Clock::now(&*clock)).unwrap();
+    let fresh =
+        ReadSnapshot::open(&path, Some(BOARD), slateyard_model::Clock::now(&*clock)).unwrap();
     let cards = fresh.cards(n(1), Some("note"), true, Some(1)).unwrap();
     assert_eq!(cards.len(), 1);
     assert_eq!(
-        ReadSnapshot::open(&path, "missing", slateyard_model::Clock::now(&*clock))
+        ReadSnapshot::open(&path, Some("missing"), slateyard_model::Clock::now(&*clock))
             .unwrap_err()
             .code(),
         ErrorCode::NotFound
@@ -969,7 +991,7 @@ fn an_identical_publish_retry_ignores_newly_resolved_dependencies() {
     .unwrap();
     let source = "local util = require(\"lib.util\")\n\nreturn function()\n\treturn util\nend\n";
     let request = |dependencies| PublishScript {
-        board: BOARD.into(),
+        board: None,
         name: "app.main".into(),
         kind: ScriptKind::Runnable,
         source: source.into(),
@@ -1071,7 +1093,13 @@ fn a_new_hook_never_matches_events_from_before_its_approval() {
     // A dispatcher backlog still holding the older event must not run the new hook on it.
     assert!(
         store
-            .list_matching_hooks(&board_id, "card.posted", Some("general"), before)
+            .list_matching_hooks(
+                &board_id,
+                "card.posted",
+                Some("general"),
+                before,
+                &json!({})
+            )
             .unwrap()
             .is_empty()
     );
@@ -1079,7 +1107,7 @@ fn a_new_hook_never_matches_events_from_before_its_approval() {
     let after = store.cursor().unwrap();
     assert_eq!(
         store
-            .list_matching_hooks(&board_id, "card.posted", Some("general"), after)
+            .list_matching_hooks(&board_id, "card.posted", Some("general"), after, &json!({}))
             .unwrap(),
         vec![hook]
     );
@@ -1107,7 +1135,8 @@ fn snapshot_card_queries_filter_order_and_limit_in_sql() {
             )
             .unwrap();
     }
-    let snapshot = ReadSnapshot::open(&path, BOARD, slateyard_model::Clock::now(&*clock)).unwrap();
+    let snapshot =
+        ReadSnapshot::open(&path, Some(BOARD), slateyard_model::Clock::now(&*clock)).unwrap();
     let texts = |cards: Vec<slateyard_model::Card>| -> Vec<String> {
         cards
             .into_iter()

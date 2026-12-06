@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
 use slateyard_api::{Request, Response};
@@ -10,7 +10,7 @@ use slateyard_client::SlateyardClient;
 use slateyard_client::paths::REPO_CONFIG_FILE;
 use slateyard_model::{
     AttachSpec, ErrorCode, EventSeq, LatchrunExecResult, LeaseProof, PROGRESS_CARD_TYPES,
-    RunnerOptions, ScriptKind, ThreadNumber,
+    RunnerOptions, ScheduleMode, ScriptKind, ThreadNumber,
 };
 
 use crate::cli::{
@@ -82,7 +82,7 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Command::Channel(command) => channel(&context, command),
         Command::Thread(command) => thread(&context, command),
         Command::Schema(command) => schema(&context, command),
-        Command::Run(args) => run_script(&context, args),
+        Command::Run(args) => run_script(&context, &args),
         Command::Script(command) => script(&context, command),
         Command::Hook(command) => hook(&context, command),
         Command::Schedule(command) => schedule(&context, command),
@@ -746,39 +746,107 @@ fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, CliError> {
     Ok(bytes)
 }
 
+fn read_script(context: &Context, file: &Path) -> Result<(PathBuf, String), CliError> {
+    let path = context.cwd.join(file);
+    let source = String::from_utf8(read_capped(&path, MAX_SCRIPT_FILE_BYTES)?)
+        .map_err(|_| CliError::invalid(format!("{} is not UTF-8", path.display())))?;
+    Ok((path, source))
+}
+
 fn script(context: &Context, command: ScriptCommand) -> Result<Outcome, CliError> {
     match command {
+        ScriptCommand::Check { name, file, format } => check_script(context, &name, &file, format),
         ScriptCommand::Publish {
-            file,
             name,
+            file,
             library,
+            format,
+            project_only,
         } => {
-            let path = context.cwd.join(file);
-            let source = String::from_utf8(read_capped(&path, MAX_SCRIPT_FILE_BYTES)?)
-                .map_err(|_| CliError::invalid(format!("{} is not UTF-8", path.display())))?;
+            let (_, source) = read_script(context, &file)?;
             let kind = if library {
                 ScriptKind::Library
             } else {
                 ScriptKind::Runnable
             };
-            on_board(context, |board| {
-                Ok(Request::PublishScript {
+            let client = context.client(context.explicit_agent()?);
+            let board = if project_only {
+                Some(context.board(&client, None)?)
+            } else {
+                None
+            };
+            send(
+                context,
+                &client,
+                Request::PublishScript {
                     board,
                     name,
                     kind,
                     source,
-                })
-            })
+                    format,
+                },
+            )
         }
-        ScriptCommand::List => on_board(context, |board| Ok(Request::ListScripts { board })),
-        ScriptCommand::Show { name, revision } => on_board(context, |board| {
-            Ok(Request::GetScript {
-                board,
-                name,
-                revision,
-            })
-        }),
+        ScriptCommand::Run(args) => run_script(context, &args),
+        ScriptCommand::List { project_only } => {
+            let client = context.client(context.explicit_agent()?);
+            let board = if project_only {
+                Some(context.board(&client, None)?)
+            } else {
+                context.optional_board(&client, None)?
+            };
+            let mut response = client.call(Request::ListScripts { board })?;
+            if project_only && let Response::Scripts { scripts } = &mut response {
+                scripts.retain(|package| package.board_id.is_some());
+            }
+            render(context, &response)
+        }
+        ScriptCommand::Show { name, revision } => {
+            let client = context.client(context.explicit_agent()?);
+            let board = context.optional_board(&client, None)?;
+            send(
+                context,
+                &client,
+                Request::GetScript {
+                    board,
+                    name,
+                    revision,
+                },
+            )
+        }
     }
+}
+
+/// `script check`: run the publish checks in the daemon; with `--format`, rewrite the file
+/// with the formatted source first.
+fn check_script(
+    context: &Context,
+    name: &str,
+    file: &Path,
+    format: bool,
+) -> Result<Outcome, CliError> {
+    let (path, source) = read_script(context, file)?;
+    let client = context.client(context.explicit_agent()?);
+    let response = client.call(Request::CheckScript {
+        name: name.to_owned(),
+        source: source.clone(),
+        format,
+    })?;
+    let mut outcome = render(context, &response)?;
+    if let Response::ScriptChecked {
+        formatted: Some(formatted),
+        ..
+    } = &response
+        && formatted != &source
+    {
+        std::fs::write(&path, formatted).map_err(|error| {
+            CliError::invalid(format!("cannot write {}: {error}", path.display()))
+        })?;
+        if !context.global.json {
+            outcome.stdout = format!("formatted {}\n{}", path.display(), outcome.stdout);
+        }
+    }
+    Ok(outcome)
 }
 
 /// The script argument: `--data` as the base object, then every `--arg` on top.
@@ -828,48 +896,96 @@ fn run_proof(
     Ok(applies.then_some(found.proof))
 }
 
-fn run_script(context: &Context, args: RunArgs) -> Result<Outcome, CliError> {
-    let input = script_args(&args)?;
+fn run_script(context: &Context, args: &RunArgs) -> Result<Outcome, CliError> {
+    let input = script_args(args)?;
     let agent = context.explicit_agent()?;
     let lookup = context.client(agent.clone());
-    let proof = run_proof(context, &lookup, &args, agent.as_deref())?;
+    let proof = run_proof(context, &lookup, args, agent.as_deref())?;
     let actor = agent.or_else(|| proof.as_ref().map(|proof| proof.actor.clone()));
     let client = context.client(actor);
     let board = context.board(&client, proof.as_ref())?;
+    let (name, pinned) = args.script.clone();
+    let revision = match (pinned, args.revision) {
+        (Some(_), Some(_)) => {
+            return Err(CliError::invalid(
+                "pin the revision once: use NAME@REV or --revision, not both",
+            ));
+        }
+        (pinned, flag) => pinned.or(flag),
+    };
     send(
         context,
         &client,
         Request::RunScript {
             board,
-            name: args.name,
-            revision: args.revision,
+            name,
+            revision,
             args: input,
             proof,
+            dry_run: args.dry_run,
         },
     )
 }
 
 fn hook(context: &Context, command: HookCommand) -> Result<Outcome, CliError> {
-    on_board(context, |board| {
-        Ok(match command {
-            HookCommand::Add {
-                script_name,
-                event_kind,
-                name,
-                revision,
-                channel,
-            } => Request::AddHook {
-                board,
-                name: name.unwrap_or_else(|| format!("{script_name}-{event_kind}")),
-                script_name,
-                script_revision: revision,
-                event_kind,
-                channel_filter: channel,
-            },
-            HookCommand::List => Request::ListHooks { board },
-            HookCommand::Remove { name } => Request::RemoveHook { board, name },
-        })
-    })
+    let client = context.client(context.explicit_agent()?);
+    // Workspace hooks are addressed without a project; --project-only names the current one.
+    let scope = |project_only: bool| -> Result<Option<String>, CliError> {
+        if project_only {
+            context.board(&client, None).map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+    let request = match command {
+        HookCommand::Add {
+            name,
+            event_kind,
+            script: (script_name, script_revision),
+            card_type,
+            label,
+            channel,
+            only,
+            project_only,
+        } => Request::AddHook {
+            board: scope(project_only)?,
+            name,
+            script_name,
+            script_revision,
+            event_kind,
+            channel_filter: channel,
+            board_filter: only,
+            card_type_filter: card_type,
+            label_filter: label,
+        },
+        HookCommand::List { project_only } => {
+            let board = if project_only {
+                scope(true)?
+            } else {
+                context.optional_board(&client, None)?
+            };
+            let mut response = client.call(Request::ListHooks { board })?;
+            if project_only && let Response::Hooks { hooks, .. } = &mut response {
+                hooks.retain(|hook| hook.board_id.is_some());
+            }
+            return render(context, &response);
+        }
+        HookCommand::Enable(args) => Request::SetHookEnabled {
+            board: scope(args.project_only)?,
+            name: args.name,
+            enabled: true,
+        },
+        HookCommand::Disable(args) => Request::SetHookEnabled {
+            board: scope(args.project_only)?,
+            name: args.name,
+            enabled: false,
+        },
+        HookCommand::Remove(args) => Request::RemoveHook {
+            board: scope(args.project_only)?,
+            name: args.name,
+        },
+    };
+    send(context, &client, request)
 }
 
 fn schedule(context: &Context, command: ScheduleCommand) -> Result<Outcome, CliError> {
@@ -883,6 +999,7 @@ fn schedule(context: &Context, command: ScheduleCommand) -> Result<Outcome, CliE
     if fleet && context.global.board.is_some() {
         return Err(CliError::invalid("--all and --board cannot be combined"));
     }
+
     let client = context.client(context.explicit_agent()?);
     let request = if let ScheduleCommand::List { all } = command {
         // Outside any board context, list every schedule.
@@ -904,6 +1021,13 @@ fn schedule(context: &Context, command: ScheduleCommand) -> Result<Outcome, CliE
         match command {
             ScheduleCommand::Add(args) => {
                 let (script_name, script_revision) = args.script.unzip();
+                let mode = if args.digest {
+                    Some(ScheduleMode::WorkspaceDigest)
+                } else if args.fanout {
+                    Some(ScheduleMode::ProjectFanout)
+                } else {
+                    None
+                };
                 Request::AddSchedule {
                     board,
                     name: args.name,
@@ -912,6 +1036,7 @@ fn schedule(context: &Context, command: ScheduleCommand) -> Result<Outcome, CliE
                     timezone: args.timezone,
                     script_name,
                     script_revision: script_revision.flatten(),
+                    mode,
                 }
             }
             ScheduleCommand::Pause(args) => Request::SetScheduleEnabled {

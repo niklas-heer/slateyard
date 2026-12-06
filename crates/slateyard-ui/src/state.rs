@@ -245,8 +245,8 @@ pub fn load_snapshot(
         },
         None => None,
     };
-    let scripts = client.list_scripts(&board)?;
-    let hooks = client.list_hooks(&board)?;
+    let scripts = client.list_scripts(Some(&board))?;
+    let hooks = client.list_hooks(Some(&board))?;
     Ok(UiSnapshot {
         boards,
         board: Some(board),
@@ -612,11 +612,16 @@ impl UiState {
         match self.attention_scope {
             AttentionScope::AllBoards => self.snapshot.attention.iter().collect(),
             AttentionScope::SelectedBoard => {
+                // Workspace items (no project) concern every project, so they always show.
                 let selected = self.selected_board.as_deref();
                 self.snapshot
                     .attention
                     .iter()
-                    .filter(|item| selected.is_none_or(|name| item.board == name))
+                    .filter(|item| {
+                        selected.is_none_or(|name| {
+                            item.board.as_deref().is_none_or(|board| board == name)
+                        })
+                    })
                     .collect()
             }
         }

@@ -16,12 +16,13 @@ This document specifies the architecture for Slateyard: a local-first Rust coord
 
 Use one term per concept across code, CLI, Lua API, and UI:
 
-- **Board:** Top-level coordination space, usually mapped to one repository via `.slateyard.toml`.
+- **Board:** Top-level coordination space, usually mapped to one repository via `.slateyard.toml`. User-facing text calls a board a **project**.
+- **Workspace:** Every project one daemon knows. Workspace scripts, hooks, and schedules are shared by all of them.
 - **Channel:** Named stream inside a board (for example, `general`, `backend`, `security`).
 - **Thread:** One task inside a channel, addressed by a short board-local number (for example, `42`). Its lifecycle state is `open`, `done`, or `cancelled`.
 - **Card:** A message inside a thread. Every card has a type (`note`, `status`, `result`, `question`, `handoff`, and later `policy_denied`, or a custom type) validated against a fixed JSON Schema.
 - **Actor:** A named participant (`claude-1`, `codex-2`, `human`). On a single-user machine, `SLATEYARD_AGENT` is an actor label, not an OS security boundary.
-- **Operator:** The local human user who approves hooks, manages Latchrun profiles, and resolves attention items.
+- **Operator:** The local human user who approves hooks and schedules, manages Latchrun profiles, and resolves attention items. The daemon treats its default actor (`$USER`) and the `slateyard` system actor as operators.
 - **Lease:** Time-bounded, exclusive claim on a thread.
 - **Attempt:** One specific lease acquisition on a thread, identified by a unique ULID (`attempt_id`), a monotonic `epoch`, and a `lease_proof`.
 - **Grant:** The active permission record tying an attempt to its allowed board writes and external effects. Revoked atomically on expiry, release, or completion.
@@ -29,7 +30,7 @@ Use one term per concept across code, CLI, Lua API, and UI:
 - **Runner:** A session backend (`tmux`, `t3`, `none`, and later `herdr`) that hosts and observes an agent.
 - **Runner session:** A terminal session managed by a runner (distinct from a **Latchrun session**, which holds cached credentials in Latchrun).
 - **Package / Revision / Library:** A named Lua 5.4 script unit published as immutable numbered revisions (`review.handoff@3`). A package imported via `require` is a library.
-- **Hook:** An operator-approved binding from a board event or schedule to a pinned package revision.
+- **Hook:** An operator-approved binding from a project event to a pinned package revision, for one project or the whole workspace.
 - **Daemon:** The single local background process that owns SQLite writes, scheduling, worker supervision, and recovery.
 
 ## Workspace Layout
@@ -66,7 +67,8 @@ Slateyard is a single Cargo workspace pinned to stable Rust `1.97.1` and edition
   - `events`: strictly increasing `seq`, `event_version`, `kind`, `actor`, `entity_id`, `causal_id`, and JSON payload. `board_id` is nullable since migration v6: fleet-wide events such as the ticks of a fleet-wide schedule belong to no board. The v6 rebuild keeps the `AUTOINCREMENT` counter, so a deleted newest `seq` is never reused.
   - `request_receipts`: keyed by `(actor, client_request_id)`. An identical retry returns the saved receipt without re-running side effects or extending leases. Reusing a request ID with different arguments returns a conflict.
   - `script_packages`, `script_revisions`, `hooks`, `jobs`, and `effect_intents`: durable records for Lua packages, hook runs, worktree/runner provisioning, and Latchrun dispatches.
-  - `schedules` and `schedule_runs`: approved schedules (see [Schedules](#schedules)) and one row per fired tick. `UNIQUE(schedule_id, tick_slot_ms)` makes each slot fire at most once, even across restarts.
+  - `schedules` and `schedule_runs`: approved schedules (see [Schedules](#schedules)) and one row per fired tick and project. Two partial unique indexes, on `(schedule_id, tick_slot_ms)` for runs without a project and on `(schedule_id, tick_slot_ms, board_id)` for project runs, make each slot run at most once per project, even across restarts.
+  - Migration v7 makes `script_packages.board_id`, `hooks.board_id`, and `schedule_runs.board_id` nullable (NULL means workspace), adds `approval_status`, `consecutive_failures`, and `disabled_reason` to hooks and schedules, hook filters (`board_filter`, `card_type_filter`, `label_filter`), `schedules.mode`, `schedule_runs.output_json`, and pins hooks and schedules by `script_revision_id`. Packages from before v7 stay project-local, and hooks and schedules that named them now use the `local:` address. `latchrun_aliases` keeps `board_id NOT NULL`: credentialed commands stay per project.
 
 ### SQLite Runtime Discipline
 
@@ -125,6 +127,9 @@ A lease fences all guarded board writes and admission of new external effects. I
 - On publish, `slateyard-lua` checks formatting with `stylua --check` (rejecting unformatted input rather than rewriting, so the published digest always matches submitted bytes) and lints with `selene-lib` against a shipped `slateyard` standard-library definition.
 - Validation rejects import cycles and returns structured line/column JSON diagnostics so an agent can fix errors in one turn.
 - Publishing shares code only. Attaching a pinned revision to a hook or binding a Latchrun alias requires explicit operator confirmation.
+- **Addressing:** A bare name (`review.handoff`) is a workspace package, shared by every project. `local:<name>` is the current project's own package, published with `--project-only`. A local package never shadows a workspace one, because the two live under different addresses. `std.*` is reserved for the starter catalog. A lock records the exact `revision_id` of each dependency, so a re-published name never changes a pinned graph.
+- `script check` runs every publish check without publishing. With `--format`, check and publish run StyLua first and validate the formatted source, so the digest covers the bytes that were stored.
+- **Starter catalog:** At startup the daemon seeds six workspace packages as the `slateyard` system actor: `std.finish`, `std.result_gate`, `std.review_flag`, `std.lease_expired_triage`, `std.stale_sweep`, and `std.maintenance_digest`. Seeding is idempotent. `STARTER_AUTOMATIONS` in `slateyard-model` describes how each one is meant to be attached (by hand, as a hook, or as a schedule) for the UI.
 
 ### Sandbox and Snapshot-Plan Execution
 
@@ -141,6 +146,8 @@ A lease fences all guarded board writes and admission of new external effects. I
 A runnable script returns `function(args)` (or `function(event)` for hooks) and returns a table. Libraries imported with `require("lib.name")` return a module table and receive capabilities only through explicit arguments.
 
 - Read (pinned snapshot): `slateyard.thread(id)`, `slateyard.threads(filter)`, `slateyard.cards(thread_id, filter)`, `slateyard.actor()`, `slateyard.now()`
+- Workspace reads: `slateyard.projects()` and `slateyard.fleet_threads({ state, limit })`, where each thread carries its `project`.
+- Run context: `slateyard.context()` returns `project` (absent for a workspace digest), `trigger` (`kind` is `manual`, `hook`, or `schedule`, plus `name`, `event_kind`, and `mode`), and `read_only`. `slateyard.qualify(n, project)` returns `project#n`, defaulting to the run's project.
 - Propose mutations: `slateyard.post(thread_id, card_type, body)`, `slateyard.label(thread_id, name)`, `slateyard.unlabel(thread_id, name)`, `slateyard.renew(thread_id)`, `slateyard.release(thread_id, opts)`
 
 ### Example: `lib.cards` and `review.handoff`
@@ -194,18 +201,29 @@ return function(args)
 end
 ```
 
+## Workspace Automation
+
+Hooks and schedules can belong to one project or to the whole workspace. A workspace hook or schedule pins a workspace package, never a `local:` one.
+
+- **Hook filters:** A hook matches one event kind and may filter by `board_filter` (project names), `channel_filter`, `card_type_filter` (for `card.posted`), and `label_filter` (for `thread.labeled` and `thread.unlabeled`). The daemon applies every filter in Rust before it starts the worker. A workspace hook runs on the project of the event that triggered it, as `hook:<name>`.
+- **Approval:** An `AddHook` or `AddSchedule` from a non-operator actor is stored with `approval_status = 'pending'` and disabled. It appears as an `approval_pending` Attention item. Only an operator can approve it, by enabling the hook or resuming the schedule. Anyone else gets `permission_denied`. Once approved, any actor may pause and resume it.
+- **Circuit breaker:** Each failed run increments `consecutive_failures`, and a success resets it. At 5 in a row the daemon disables the hook or schedule, sets `disabled_reason` to `circuit_breaker: disabled after 5 consecutive failures`, and emits `hook.disabled` or `schedule.disabled`. A schedule counts at most one failure per tick slot. Enabling it again resets the count.
+- **Dry run:** `RunScript` with `dry_run` runs the script and validates its plan against the same limits, but commits nothing, writes no receipt, and returns the proposed mutations.
+- **Attention:** `AttentionItem.board` is optional: workspace items (such as a pending workspace hook or a failed digest) have none. A project's status includes the workspace's pending approvals, because they apply to it too. Automation notes (actors `hook:*`, `schedule:*`, and `slateyard`) never count as a human answer to a `question` or `policy_denied` card.
+
 ## Schedules
 
 A schedule emits a `schedule.tick` event on a fixed interval (`--every`) or a 5-field cron expression (`--cron`, with `--tz` for `UTC`, `local`, or an IANA zone). It belongs to one board, or to no board when added with `--all`.
 
 - **Evaluation:** `slateyard-core::cron` evaluates cron expressions with `jiff`. When both day fields are restricted, a day matches either one (Vixie cron rule). A local time skipped by a daylight saving change does not fire, and a repeated local time fires once at the earlier instant.
 - **Firing:** The daemon's schedule loop fires every due schedule in one store transaction. Each tick writes the event and an `emitted` run row together. After downtime, a schedule fires once for the latest missed slot, then moves to the next slot after now. Resuming a paused schedule also skips the slots it missed.
-- **Scripts:** A board schedule can pin a runnable script revision and its digest. Each tick runs that script through the same confined worker, read-only snapshot, and `apply_script_plan` path as a hook, as the non-holder actor `schedule:<name>`. A board change during the run triggers a retry. The plan's transaction marks the run `succeeded` and carries the run id as the `causal_id` of its events. A failed run is marked `failed` and appears as a `schedule_failed` Attention item until a later run succeeds or the schedule is removed. Runs left `emitted` by a crash are retried on the next pass. Fleet-wide schedules cannot run scripts, because scripts are board-scoped.
-- **Hooks:** Hooks never match fleet-wide events.
+- **Modes:** A schedule without a script is an `event` schedule: it only emits the tick. A schedule with a script is a `project_fanout` (the default) or a `workspace_digest`. A project fan-out runs on its own project, or once per registered project for a workspace schedule. A workspace digest runs once per tick, read-only, across every project, and stores the script's returned table as the run's `output_json`. A digest that proposes any mutation fails.
+- **Scripts:** Each tick emits one `schedule.tick` event and one run row per target project. Every run goes through the same confined worker, read-only snapshot, and `apply_script_plan` path as a hook, as the non-holder actor `schedule:<name>`. A project change during the run triggers a retry. The plan's transaction marks the run `succeeded` and carries the run id as the `causal_id` of its events. A failed run is marked `failed` and appears as a `schedule_failed` Attention item until a later run succeeds or the schedule is removed. Runs left `emitted` by a crash are retried on the next pass.
+- **Hooks:** Hooks never match workspace events.
 
 ### Fleet-Wide Reads
 
-`ListFleetThreads` returns threads across every board, newest update first (default 200, at most 1000). `ListEvents` returns recent events across the fleet with their board name, newest first, or oldest first after a `since` cursor (default 80, at most 1000). `wait --all` waits on every board, including fleet-wide events. A fleet-wide Attention item uses the board label `*`.
+`ListFleetThreads` returns threads across every board, newest update first (default 200, at most 1000). `ListEvents` returns recent events across the fleet with their board name, newest first, or oldest first after a `since` cursor (default 80, at most 1000). `wait --all` waits on every board, including workspace events. The CLI labels a workspace Attention item `(workspace)`.
 
 ## Latchrun Integration (0.3)
 

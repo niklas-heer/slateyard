@@ -14,11 +14,13 @@ pub mod worker;
 
 pub use error::LuaRuntimeError;
 pub use sandbox::{
-    ExecutionContext, ExecutionLimits, SnapshotQuery, SnapshotReader, SnapshotReply, run_script,
+    ExecutionContext, ExecutionLimits, ScriptContext, SnapshotQuery, SnapshotReader, SnapshotReply,
+    TriggerContext, run_script,
 };
 pub use validate::{
-    LockedGraph, ModuleRequest, ResolvedModule, ValidatedPackage, ValidationError, source_digest,
-    validate_package, validate_package_name, verify_dependency_graph,
+    LOCAL_PREFIX, LockedGraph, ModuleRequest, ResolvedModule, ValidatedPackage, ValidationError,
+    format_lua, source_digest, validate_package, validate_package_address, validate_package_name,
+    verify_dependency_graph,
 };
 pub use worker::{WorkerError, WorkerInit, WorkerMessage, WorkerSupervisor};
 

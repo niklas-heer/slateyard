@@ -17,17 +17,18 @@ pub use clock::SystemClock;
 pub use error::{CoreError, CoreResult};
 pub use store::{
     BoardStore, DEFAULT_FLEET_EVENTS, DEFAULT_FLEET_THREADS, MAX_BUNDLE_SOURCE_BYTES,
-    MAX_FLEET_THREADS, MAX_HOOK_RUN_PAGE, MAX_SCHEDULE_EVERY_SECS, MAX_SCHEDULE_RUN_PAGE,
-    ReadSnapshot, SCHEMA_VERSION,
+    MAX_FLEET_THREADS, MAX_HOOK_RUN_PAGE, MAX_PLAN_MUTATIONS, MAX_SCHEDULE_EVERY_SECS,
+    MAX_SCHEDULE_RUN_PAGE, ReadSnapshot, SCHEMA_VERSION,
 };
 pub use types::{
     ActiveLease, AddHook, AddLatchrunAlias, AddSchedule, AddSchema, Admission, AdmitLatchrunExec,
-    ApplyScriptPlan, AttemptRecord, AttentionItem, AttentionKind, BoardInit, CardPosted,
-    CausalAncestry, ClaimThread, Claimed, CompleteLatchrunExec, CreateChannel, CreateThread,
-    CreateThreadResult, DueScheduleTick, EventQuery, FLEET_BOARD_LABEL, FleetEvent, FleetEventList,
-    FleetThread, FleetThreadList, HookEvent, HookList, HookTrigger, InitBoard, LabelThread,
-    LatchrunAdmission, LatchrunCompleted, LatchrunCompletion, PlanApplied, PostCard, PublishScript,
-    ReconcileReport, ReleaseLease, Released, RenewLease, Renewed, RestoreReport, SYSTEM_ACTOR,
-    ScheduleList, ScheduleTrigger, ScriptBundle, ScriptDetail, StatusSnapshot, SweepReport,
-    ThreadDetail, ThreadFilter, ThreadList, WriteContext,
+    ApplyScriptPlan, AttemptRecord, AttentionItem, AttentionKind, BoardInit,
+    CIRCUIT_BREAKER_THRESHOLD, CardPosted, CausalAncestry, ClaimThread, Claimed,
+    CompleteLatchrunExec, CreateChannel, CreateThread, CreateThreadResult, DueScheduleTick,
+    EventQuery, FleetEvent, FleetEventList, FleetThread, FleetThreadList, HookEvent, HookList,
+    HookTrigger, InitBoard, LabelThread, LatchrunAdmission, LatchrunCompleted, LatchrunCompletion,
+    PlanApplied, PostCard, PublishScript, ReconcileReport, ReleaseLease, Released, RenewLease,
+    Renewed, RestoreReport, SYSTEM_ACTOR, ScheduleList, ScheduleTrigger, ScriptBundle,
+    ScriptDetail, SeededScript, StatusSnapshot, SweepReport, ThreadDetail, ThreadFilter,
+    ThreadList, WriteContext,
 };

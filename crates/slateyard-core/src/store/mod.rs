@@ -30,6 +30,7 @@ use rows::TxEnv;
 
 pub use hooks::MAX_HOOK_RUN_PAGE;
 pub use migrations::SCHEMA_VERSION;
+pub use plan::MAX_PLAN_MUTATIONS;
 pub use schedules::{MAX_SCHEDULE_EVERY_SECS, MAX_SCHEDULE_RUN_PAGE};
 pub use scripts::MAX_BUNDLE_SOURCE_BYTES;
 pub use snapshot::ReadSnapshot;

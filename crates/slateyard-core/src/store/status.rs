@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, params};
 use serde_json::Value;
-use slateyard_model::{BoardEvent, BoardId, ThreadState};
+use slateyard_model::{BoardEvent, BoardId, ClockReading, ThreadState};
 
 use super::BoardStore;
 use super::rows::{
@@ -10,11 +10,18 @@ use super::rows::{
     board_by_name, build_thread, current_cursor, event_from_raw, event_from_row, thread_from_raw,
     thread_from_row, thread_number, to_i64,
 };
+
 use crate::error::CoreResult;
 use crate::types::{
-    ActiveLease, AttentionItem, AttentionKind, EventQuery, FLEET_BOARD_LABEL, FleetEvent,
-    FleetEventList, FleetThread, FleetThreadList, StatusSnapshot,
+    ActiveLease, AttentionItem, AttentionKind, EventQuery, FleetEvent, FleetEventList, FleetThread,
+    FleetThreadList, SYSTEM_ACTOR, StatusSnapshot,
 };
+
+/// SQL condition that is true when the card aliased `r` counts as a reply: a card from a
+/// different actor that is not automation. Notes from hooks (`hook:*`), schedules
+/// (`schedule:*`), and the daemon itself never answer a question or a policy denial.
+const HUMAN_REPLY: &str = "r.actor NOT LIKE 'hook:%' AND r.actor NOT LIKE 'schedule:%' \
+     AND r.actor != ?2";
 
 /// Largest event page returned by [`BoardStore::list_events_since`].
 pub const MAX_EVENT_PAGE: usize = 1_000;
@@ -32,12 +39,14 @@ fn truncate(text: &str) -> String {
 impl BoardStore {
     /// Live leases, attention items, and the event cursor from one read snapshot.
     ///
-    /// Attention items are `question` cards with no later card from a different actor in
-    /// the same thread, `unresolved` effect intents, failed runs of live hooks that have
-    /// not succeeded since, and `policy_denied` cards on open threads with no later card from
-    /// a different actor (someone other than the refused agent has to look at them), and
-    /// live schedules whose last finished run failed. Without a board filter, fleet-wide
-    /// schedules are included under the board label [`FLEET_BOARD_LABEL`].
+    /// Attention items are `question` cards with no later reply in the same thread,
+    /// `unresolved` effect intents, failed runs of live hooks that have not succeeded since,
+    /// `policy_denied` cards on open threads with no later reply (someone other than the
+    /// refused agent has to look at them), live schedules whose last finished run failed,
+    /// and hooks or schedules waiting for an operator's approval. A reply is a card from a
+    /// different actor that is not a hook, a schedule, or the daemon itself. Items that
+    /// belong to no project (workspace hooks and schedules) have `board: None` and only
+    /// appear without a board filter.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] for an unknown board filter.
@@ -70,40 +79,7 @@ impl BoardStore {
                 }
             }
 
-            let mut attention = Vec::new();
-            let mut questions = conn.prepare(
-                "SELECT b.name, t.number, q.actor, q.data_json, q.created_at_ms
-                 FROM cards q
-                 JOIN threads t ON t.id = q.thread_id
-                 JOIN boards b ON b.id = q.board_id
-                 WHERE q.card_type = 'question' AND (?1 IS NULL OR q.board_id = ?1)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM cards r
-                       WHERE r.thread_id = q.thread_id AND r.rowid > q.rowid AND r.actor != q.actor)
-                 ORDER BY q.rowid",
-            )?;
-            let open_questions = questions
-                .query_map([board_param], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            for (board_name, number, actor, data, created_at_ms) in open_questions {
-                let data: Value = serde_json::from_str(&data)?;
-                let text = data.get("text").and_then(Value::as_str).unwrap_or_default();
-                attention.push(AttentionItem {
-                    board: board_name,
-                    thread: Some(thread_number(number)?),
-                    kind: AttentionKind::Question,
-                    summary: truncate(&format!("question from {actor}: {text}")),
-                    created_at_ms,
-                });
-            }
+            let mut attention = open_questions(conn, board_param)?;
 
             let mut unresolved = conn.prepare(
                 "SELECT b.name, t.number, e.kind, e.id, e.attempt_id, e.updated_at_ms
@@ -127,7 +103,7 @@ impl BoardStore {
                 .collect::<Result<Vec<_>, _>>()?;
             for (board_name, number, kind, id, attempt_id, updated_at_ms) in unresolved_effects {
                 attention.push(AttentionItem {
-                    board: board_name,
+                    board: Some(board_name),
                     thread: Some(thread_number(number)?),
                     kind: AttentionKind::UnresolvedEffect,
                     summary: format!(
@@ -140,6 +116,7 @@ impl BoardStore {
             attention.extend(failed_hook_runs(conn, board_param)?);
             attention.extend(policy_denials(conn, board_param)?);
             attention.extend(failed_schedules(conn, board_param)?);
+            attention.extend(pending_approvals(conn, board_param)?);
 
             Ok(StatusSnapshot {
                 cursor: current_cursor(conn)?,
@@ -265,36 +242,48 @@ impl BoardStore {
                 .clamp(1, MAX_FLEET_THREADS),
         );
         self.read(|conn, now| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {THREAD_COLUMNS}, b.name FROM {THREAD_FROM}
-                 JOIN boards b ON b.id = t.board_id
-                 WHERE (?1 IS NULL OR t.state = ?1)
-                 ORDER BY t.updated_at_ms DESC, b.name ASC, t.number DESC
-                 LIMIT ?2"
-            ))?;
-            let rows = stmt
-                .query_map(params![state.map(ThreadState::as_str), limit], |row| {
-                    Ok((
-                        thread_from_row(row)?,
-                        row.get::<_, String>(THREAD_COLUMN_COUNT)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let threads = rows
-                .into_iter()
-                .map(|(raw, board)| {
-                    Ok(FleetThread {
-                        board,
-                        thread: build_thread(conn, &thread_from_raw(raw)?, now)?,
-                    })
-                })
-                .collect::<CoreResult<_>>()?;
             Ok(FleetThreadList {
-                threads,
+                threads: fleet_threads(conn, now, state, limit)?,
                 cursor: current_cursor(conn)?,
             })
         })
     }
+}
+
+/// Threads across every board, most recently updated first (ties by board name, then
+/// newest thread number), at most `limit`.
+///
+/// # Errors
+/// Returns a storage error.
+pub fn fleet_threads(
+    conn: &Connection,
+    now: &ClockReading,
+    state: Option<ThreadState>,
+    limit: i64,
+) -> CoreResult<Vec<FleetThread>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {THREAD_COLUMNS}, b.name FROM {THREAD_FROM}
+         JOIN boards b ON b.id = t.board_id
+         WHERE (?1 IS NULL OR t.state = ?1)
+         ORDER BY t.updated_at_ms DESC, b.name ASC, t.number DESC
+         LIMIT ?2"
+    ))?;
+    let rows = stmt
+        .query_map(params![state.map(ThreadState::as_str), limit], |row| {
+            Ok((
+                thread_from_row(row)?,
+                row.get::<_, String>(THREAD_COLUMN_COUNT)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(raw, board)| {
+            Ok(FleetThread {
+                board,
+                thread: build_thread(conn, &thread_from_raw(raw)?, now)?,
+            })
+        })
+        .collect()
 }
 
 /// Default page of [`BoardStore::list_fleet_events`] callers use when they name no limit.
@@ -328,10 +317,10 @@ fn failed_hook_runs(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<At
         "SELECT b.name, e.thread_number, h.name, r.event_seq, e.kind, r.error, r.created_at_ms
          FROM hook_runs r
          JOIN hooks h ON h.id = r.hook_id
-         JOIN boards b ON b.id = h.board_id
          JOIN events e ON e.seq = r.event_seq
+         LEFT JOIN boards b ON b.id = ifnull(h.board_id, e.board_id)
          WHERE r.status = 'failed' AND h.removed_at_ms IS NULL
-           AND (?1 IS NULL OR h.board_id = ?1)
+           AND (?1 IS NULL OR ifnull(h.board_id, e.board_id) = ?1)
            AND NOT EXISTS (
                SELECT 1 FROM hook_runs s
                WHERE s.hook_id = r.hook_id AND s.status = 'succeeded' AND s.rowid > r.rowid)
@@ -340,7 +329,7 @@ fn failed_hook_runs(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<At
     let rows = stmt
         .query_map([board], |row| {
             Ok((
-                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(0)?,
                 row.get::<_, Option<i64>>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, i64>(3)?,
@@ -373,19 +362,21 @@ fn failed_schedules(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<At
     let mut stmt = conn.prepare(
         "SELECT b.name, s.name, r.tick_slot_ms, r.event_seq, r.error, r.created_at_ms,
                 (SELECT count(*) FROM schedule_runs f
-                 WHERE f.schedule_id = r.schedule_id AND f.status = 'failed'
+                 WHERE f.schedule_id = r.schedule_id AND f.board_id IS r.board_id
+                   AND f.status = 'failed'
                    AND f.rowid > ifnull((SELECT max(rowid) FROM schedule_runs g
                                          WHERE g.schedule_id = r.schedule_id
+                                           AND g.board_id IS r.board_id
                                            AND g.status = 'succeeded'), 0))
          FROM schedule_runs r
          JOIN schedules s ON s.id = r.schedule_id
-         LEFT JOIN boards b ON b.id = s.board_id
+         LEFT JOIN boards b ON b.id = ifnull(r.board_id, s.board_id)
          WHERE r.status = 'failed' AND s.removed_at_ms IS NULL
-           AND (?1 IS NULL OR s.board_id = ?1)
+           AND (?1 IS NULL OR ifnull(r.board_id, s.board_id) = ?1)
            AND NOT EXISTS (
                SELECT 1 FROM schedule_runs x
-               WHERE x.schedule_id = r.schedule_id AND x.status IN ('succeeded', 'failed')
-                 AND x.rowid > r.rowid)
+               WHERE x.schedule_id = r.schedule_id AND x.board_id IS r.board_id
+                 AND x.status IN ('succeeded', 'failed') AND x.rowid > r.rowid)
          ORDER BY r.rowid",
     )?;
     let rows = stmt
@@ -405,7 +396,7 @@ fn failed_schedules(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<At
         .into_iter()
         .map(
             |(board_name, schedule, slot, seq, error, created_at_ms, failures)| AttentionItem {
-                board: board_name.unwrap_or_else(|| FLEET_BOARD_LABEL.to_owned()),
+                board: board_name,
                 thread: None,
                 kind: AttentionKind::ScheduleFailed,
                 summary: truncate(&format!(
@@ -422,7 +413,7 @@ fn failed_schedules(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<At
 
 /// `policy_denied` cards on open threads that nobody but the refused actor has answered.
 fn policy_denials(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<AttentionItem>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT b.name, t.number, d.actor, d.data_json, d.created_at_ms
          FROM cards d
          JOIN threads t ON t.id = d.thread_id
@@ -431,11 +422,12 @@ fn policy_denials(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<Atte
            AND (?1 IS NULL OR d.board_id = ?1)
            AND NOT EXISTS (
                SELECT 1 FROM cards r
-               WHERE r.thread_id = d.thread_id AND r.rowid > d.rowid AND r.actor != d.actor)
+               WHERE r.thread_id = d.thread_id AND r.rowid > d.rowid AND r.actor != d.actor
+                 AND {HUMAN_REPLY})
          ORDER BY d.rowid",
-    )?;
+    ))?;
     let rows = stmt
-        .query_map([board], |row| {
+        .query_map(params![board, SYSTEM_ACTOR], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
@@ -450,7 +442,7 @@ fn policy_denials(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<Atte
             let data: Value = serde_json::from_str(&data)?;
             let text = |name: &str| data.get(name).and_then(Value::as_str).unwrap_or_default();
             Ok(AttentionItem {
-                board: board_name,
+                board: Some(board_name),
                 thread: Some(thread_number(number)?),
                 kind: AttentionKind::PolicyDenied,
                 summary: truncate(&format!(
@@ -463,4 +455,88 @@ fn policy_denials(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<Atte
             })
         })
         .collect()
+}
+
+/// Questions that nobody but their author or automation has answered yet.
+fn open_questions(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<AttentionItem>> {
+    let mut items = Vec::new();
+    let mut questions = conn.prepare(&format!(
+        "SELECT b.name, t.number, q.actor, q.data_json, q.created_at_ms
+         FROM cards q
+         JOIN threads t ON t.id = q.thread_id
+         JOIN boards b ON b.id = q.board_id
+         WHERE q.card_type = 'question' AND (?1 IS NULL OR q.board_id = ?1)
+           AND NOT EXISTS (
+               SELECT 1 FROM cards r
+               WHERE r.thread_id = q.thread_id AND r.rowid > q.rowid AND r.actor != q.actor
+                 AND {HUMAN_REPLY})
+         ORDER BY q.rowid",
+    ))?;
+    let open_questions = questions
+        .query_map(params![board, SYSTEM_ACTOR], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (board_name, number, actor, data, created_at_ms) in open_questions {
+        let data: Value = serde_json::from_str(&data)?;
+        let text = data.get("text").and_then(Value::as_str).unwrap_or_default();
+        items.push(AttentionItem {
+            board: Some(board_name),
+            thread: Some(thread_number(number)?),
+            kind: AttentionKind::Question,
+            summary: truncate(&format!("question from {actor}: {text}")),
+            created_at_ms,
+        });
+    }
+    Ok(items)
+}
+
+/// Live hooks and schedules that an agent proposed and an operator has not approved yet.
+/// A project's view includes the workspace's own proposals, which apply to it too.
+fn pending_approvals(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<AttentionItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT 'hook', b.name, h.name, h.script_name, h.approved_by, h.created_at_ms, h.rowid
+         FROM hooks h LEFT JOIN boards b ON b.id = h.board_id
+         WHERE h.approval_status = 'pending' AND h.removed_at_ms IS NULL
+           AND (?1 IS NULL OR h.board_id = ?1 OR h.board_id IS NULL)
+         UNION ALL
+         SELECT 'schedule', b.name, s.name, s.script_name, s.approved_by, s.created_at_ms, s.rowid
+         FROM schedules s LEFT JOIN boards b ON b.id = s.board_id
+         WHERE s.approval_status = 'pending' AND s.removed_at_ms IS NULL
+           AND (?1 IS NULL OR s.board_id = ?1 OR s.board_id IS NULL)
+         ORDER BY 6, 7",
+    )?;
+    let rows = stmt
+        .query_map([board], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(what, board_name, name, script, proposer, created_at_ms)| AttentionItem {
+                board: board_name,
+                thread: None,
+                kind: AttentionKind::ApprovalPending,
+                summary: truncate(&format!(
+                    "{what} {name} ({}) proposed by {proposer} waits for an operator's approval",
+                    script.as_deref().unwrap_or("no script")
+                )),
+                created_at_ms,
+            },
+        )
+        .collect())
 }

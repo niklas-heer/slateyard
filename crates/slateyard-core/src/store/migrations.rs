@@ -379,6 +379,147 @@ CREATE TABLE schedule_runs (
 ) STRICT;
 CREATE INDEX schedule_runs_failed ON schedule_runs(status) WHERE status = 'failed';
 ",
+    // Workspace-shared scripts, hooks, and schedules. A NULL `board_id` now means
+    // "workspace": shared packages, hooks that listen on every project, and fleet schedules
+    // that run a workspace script. Hooks and schedules pin the exact revision row; the
+    // packages that existed before stay project-local, so the scripts they pinned are now
+    // addressed as `local:<name>`. Approval and circuit breaker state start out approved and
+    // healthy. Each table is rebuilt because `SQLite` cannot relax NOT NULL or add
+    // constraints in place.
+    r"
+CREATE TABLE script_packages_v7 (
+    id TEXT PRIMARY KEY NOT NULL,
+    board_id TEXT REFERENCES boards(id),
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('runnable', 'library')),
+    latest_revision INTEGER NOT NULL DEFAULT 0 CHECK (latest_revision >= 0),
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+INSERT INTO script_packages_v7 (id, board_id, name, kind, latest_revision, created_at_ms)
+SELECT id, board_id, name, kind, latest_revision, created_at_ms FROM script_packages;
+DROP TABLE script_packages;
+ALTER TABLE script_packages_v7 RENAME TO script_packages;
+CREATE UNIQUE INDEX script_packages_workspace_name
+    ON script_packages(name) WHERE board_id IS NULL;
+CREATE UNIQUE INDEX script_packages_board_name
+    ON script_packages(board_id, name) WHERE board_id IS NOT NULL;
+
+CREATE TABLE hooks_v7 (
+    id TEXT PRIMARY KEY NOT NULL,
+    board_id TEXT REFERENCES boards(id),
+    name TEXT NOT NULL,
+    board_filter_json TEXT,
+    script_name TEXT NOT NULL,
+    script_revision INTEGER NOT NULL CHECK (script_revision > 0),
+    script_revision_id TEXT NOT NULL REFERENCES script_revisions(id),
+    script_digest TEXT NOT NULL,
+    event_kind TEXT NOT NULL,
+    channel_filter TEXT,
+    card_type_filter TEXT,
+    label_filter TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    approval_status TEXT NOT NULL DEFAULT 'approved'
+        CHECK (approval_status IN ('approved', 'pending')),
+    consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+    disabled_reason TEXT,
+    approved_by TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    removed_at_ms INTEGER,
+    activated_at_seq INTEGER NOT NULL DEFAULT 0 CHECK (activated_at_seq >= 0)
+) STRICT;
+INSERT INTO hooks_v7 (id, board_id, name, script_name, script_revision, script_revision_id,
+    script_digest, event_kind, channel_filter, enabled, approved_by, created_at_ms,
+    removed_at_ms, activated_at_seq)
+SELECT h.id, h.board_id, h.name, 'local:' || h.script_name, h.script_revision, r.id,
+    h.script_digest, h.event_kind, h.channel_filter, h.enabled, h.approved_by,
+    h.created_at_ms, h.removed_at_ms, h.activated_at_seq
+FROM hooks h
+LEFT JOIN script_packages p ON p.board_id = h.board_id AND p.name = h.script_name
+LEFT JOIN script_revisions r ON r.script_id = p.id AND r.revision = h.script_revision;
+DROP TABLE hooks;
+ALTER TABLE hooks_v7 RENAME TO hooks;
+CREATE UNIQUE INDEX hooks_live_workspace_name
+    ON hooks(name) WHERE board_id IS NULL AND removed_at_ms IS NULL;
+CREATE UNIQUE INDEX hooks_live_board_name
+    ON hooks(board_id, name) WHERE board_id IS NOT NULL AND removed_at_ms IS NULL;
+CREATE INDEX hooks_trigger ON hooks(event_kind, board_id) WHERE removed_at_ms IS NULL;
+CREATE INDEX hooks_pending ON hooks(approval_status)
+    WHERE approval_status = 'pending' AND removed_at_ms IS NULL;
+
+CREATE TABLE schedules_v7 (
+    id TEXT PRIMARY KEY NOT NULL,
+    board_id TEXT REFERENCES boards(id),
+    name TEXT NOT NULL,
+    spec_kind TEXT NOT NULL CHECK (spec_kind IN ('every', 'cron')),
+    every_secs INTEGER CHECK (every_secs IS NULL OR every_secs > 0),
+    cron_expr TEXT,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    schedule_mode TEXT NOT NULL DEFAULT 'event'
+        CHECK (schedule_mode IN ('event', 'project_fanout', 'workspace_digest')),
+    script_name TEXT,
+    script_revision INTEGER CHECK (script_revision IS NULL OR script_revision > 0),
+    script_revision_id TEXT REFERENCES script_revisions(id),
+    script_digest TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    approval_status TEXT NOT NULL DEFAULT 'approved'
+        CHECK (approval_status IN ('approved', 'pending')),
+    consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+    disabled_reason TEXT,
+    next_run_at_ms INTEGER NOT NULL,
+    last_tick_at_ms INTEGER,
+    last_run_status TEXT
+        CHECK (last_run_status IS NULL OR last_run_status IN ('emitted', 'succeeded', 'failed')),
+    last_error TEXT,
+    approved_by TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    removed_at_ms INTEGER,
+    CHECK ((script_name IS NULL) = (script_revision_id IS NULL))
+) STRICT;
+INSERT INTO schedules_v7 (id, board_id, name, spec_kind, every_secs, cron_expr, timezone,
+    schedule_mode, script_name, script_revision, script_revision_id, script_digest, enabled,
+    next_run_at_ms, last_tick_at_ms, last_run_status, last_error, approved_by, created_at_ms,
+    removed_at_ms)
+SELECT s.id, s.board_id, s.name, s.spec_kind, s.every_secs, s.cron_expr, s.timezone,
+    CASE WHEN s.script_name IS NULL THEN 'event' ELSE 'project_fanout' END,
+    CASE WHEN s.script_name IS NULL THEN NULL ELSE 'local:' || s.script_name END,
+    s.script_revision, r.id, s.script_digest, s.enabled, s.next_run_at_ms, s.last_tick_at_ms,
+    s.last_run_status, s.last_error, s.approved_by, s.created_at_ms, s.removed_at_ms
+FROM schedules s
+LEFT JOIN script_packages p ON p.board_id = s.board_id AND p.name = s.script_name
+LEFT JOIN script_revisions r ON r.script_id = p.id AND r.revision = s.script_revision;
+DROP TABLE schedules;
+ALTER TABLE schedules_v7 RENAME TO schedules;
+CREATE UNIQUE INDEX schedules_live_name
+    ON schedules(ifnull(board_id, ''), name) WHERE removed_at_ms IS NULL;
+CREATE INDEX schedules_due
+    ON schedules(next_run_at_ms) WHERE enabled = 1 AND removed_at_ms IS NULL;
+
+CREATE TABLE schedule_runs_v7 (
+    id TEXT PRIMARY KEY NOT NULL,
+    schedule_id TEXT NOT NULL REFERENCES schedules(id),
+    board_id TEXT REFERENCES boards(id),
+    tick_slot_ms INTEGER NOT NULL,
+    event_seq INTEGER NOT NULL REFERENCES events(seq),
+    status TEXT NOT NULL CHECK (status IN ('emitted', 'succeeded', 'failed')),
+    error TEXT,
+    mutations_applied INTEGER NOT NULL DEFAULT 0 CHECK (mutations_applied >= 0),
+    output_json TEXT,
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+INSERT INTO schedule_runs_v7 (id, schedule_id, board_id, tick_slot_ms, event_seq, status, error,
+    mutations_applied, created_at_ms)
+SELECT r.id, r.schedule_id,
+    CASE WHEN s.script_name IS NULL THEN NULL ELSE s.board_id END,
+    r.tick_slot_ms, r.event_seq, r.status, r.error, r.mutations_applied, r.created_at_ms
+FROM schedule_runs r JOIN schedules s ON s.id = r.schedule_id;
+DROP TABLE schedule_runs;
+ALTER TABLE schedule_runs_v7 RENAME TO schedule_runs;
+CREATE INDEX schedule_runs_failed ON schedule_runs(status) WHERE status = 'failed';
+CREATE UNIQUE INDEX schedule_runs_slot_global
+    ON schedule_runs(schedule_id, tick_slot_ms) WHERE board_id IS NULL;
+CREATE UNIQUE INDEX schedule_runs_slot_board
+    ON schedule_runs(schedule_id, tick_slot_ms, board_id) WHERE board_id IS NOT NULL;
+",
 ];
 
 /// Number of migrations shipped with this build.
@@ -569,6 +710,9 @@ mod tests {
              INSERT INTO script_packages (id, board_id, name, kind, latest_revision,
                                           created_at_ms)
              VALUES ('p', 'b', 'tidy', 'runnable', 1, 1);
+             INSERT INTO script_revisions (id, script_id, revision, kind, digest, source,
+                                           dependencies_json, author, created_at_ms)
+             VALUES ('rv', 'p', 1, 'runnable', 'd', '', '[]', 'ada', 1);
              INSERT INTO hooks (id, board_id, name, script_name, script_revision, script_digest,
                                 event_kind, approved_by, created_at_ms)
              VALUES ('h', 'b', 'tidy', 'tidy', 1, 'd', 'thread.opened', 'ada', 1);
@@ -692,6 +836,177 @@ mod tests {
         assert!(run("r2", 60, 4, "emitted").is_err(), "duplicate slot");
         assert!(run("r3", 120, 4, "running").is_err(), "unknown status");
         assert!(run("r4", 180, 999, "emitted").is_err(), "missing event");
+        migrate(&mut conn).unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn version_six_databases_gain_workspace_scripts_approval_and_fanout_runs() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for script in &MIGRATIONS[..6] {
+            conn.execute_batch(script).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 6).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "INSERT INTO boards (id, name, created_at_ms) VALUES ('b', 'app', 1);
+             INSERT INTO events (event_version, kind, board_id, actor, entity_id, payload_json,
+                                 created_at_ms)
+             VALUES (1, 'board.created', 'b', 'ada', 'b', '{}', 1),
+                    (1, 'schedule.tick', 'b', 'ada', 's', '{}', 2);
+             INSERT INTO script_packages (id, board_id, name, kind, latest_revision,
+                                          created_at_ms)
+             VALUES ('p', 'b', 'tidy', 'runnable', 2, 1);
+             INSERT INTO script_revisions (id, script_id, revision, kind, digest, source,
+                                           dependencies_json, author, created_at_ms)
+             VALUES ('rv1', 'p', 1, 'runnable', 'd1', '', '[]', 'ada', 1),
+                    ('rv2', 'p', 2, 'runnable', 'd2', '', '[]', 'ada', 1);
+             INSERT INTO hooks (id, board_id, name, script_name, script_revision, script_digest,
+                                event_kind, approved_by, created_at_ms, activated_at_seq)
+             VALUES ('h', 'b', 'tidy', 'tidy', 1, 'd1', 'thread.opened', 'ada', 1, 1);
+             INSERT INTO hook_runs (id, hook_id, event_seq, status, created_at_ms)
+             VALUES ('hr', 'h', 2, 'failed', 2);
+             INSERT INTO schedules (id, board_id, name, spec_kind, every_secs, script_name,
+                                    script_revision, script_digest, next_run_at_ms,
+                                    approved_by, created_at_ms)
+             VALUES ('s1', 'b', 'sweep', 'every', 60, 'tidy', 2, 'd2', 0, 'ada', 1);
+             INSERT INTO schedules (id, board_id, name, spec_kind, every_secs, next_run_at_ms,
+                                    approved_by, created_at_ms)
+             VALUES ('s2', NULL, 'pulse', 'every', 60, 0, 'ada', 1);
+             INSERT INTO schedule_runs (id, schedule_id, tick_slot_ms, event_seq, status,
+                                        created_at_ms)
+             VALUES ('r1', 's1', 60, 2, 'failed', 2), ('r2', 's2', 60, 2, 'emitted', 2);",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, i64::try_from(SCHEMA_VERSION).unwrap());
+        let enforced: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(enforced, 1, "foreign key enforcement is restored");
+        assert!(
+            conn.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .query([])
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_none(),
+            "every reference survives the table rebuilds"
+        );
+        // Existing packages stay project-local; hooks and schedules address them with
+        // `local:` and pin the exact revision.
+        let hook: (String, String, String, i64, i64) = conn
+            .query_row(
+                "SELECT script_name, script_revision_id, approval_status, consecutive_failures,
+                        activated_at_seq
+                 FROM hooks WHERE id = 'h'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            hook,
+            (
+                "local:tidy".to_owned(),
+                "rv1".to_owned(),
+                "approved".to_owned(),
+                0,
+                1
+            )
+        );
+        let schedules: Vec<(String, String, Option<String>, Option<String>)> = conn
+            .prepare(
+                "SELECT id, schedule_mode, script_name, script_revision_id FROM schedules
+                 ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            schedules,
+            [
+                (
+                    "s1".to_owned(),
+                    "project_fanout".to_owned(),
+                    Some("local:tidy".to_owned()),
+                    Some("rv2".to_owned())
+                ),
+                ("s2".to_owned(), "event".to_owned(), None, None),
+            ]
+        );
+        let runs: Vec<(String, Option<String>)> = conn
+            .prepare("SELECT id, board_id FROM schedule_runs ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            runs,
+            [
+                ("r1".to_owned(), Some("b".to_owned())),
+                ("r2".to_owned(), None)
+            ]
+        );
+
+        // A workspace package may share a name with a project-local one; two workspace
+        // packages may not.
+        let package = |id: &str, board: Option<&str>| {
+            conn.execute(
+                "INSERT INTO script_packages (id, board_id, name, kind, created_at_ms)
+                 VALUES (?1, ?2, 'tidy', 'runnable', 1)",
+                rusqlite::params![id, board],
+            )
+        };
+        package("w1", None).unwrap();
+        assert!(package("w2", None).is_err(), "duplicate workspace name");
+        assert!(package("w3", Some("b")).is_err(), "duplicate project name");
+        // Fan-out runs: one per project and slot; global runs: one per slot.
+        conn.execute_batch("INSERT INTO boards (id, name, created_at_ms) VALUES ('b2', 'web', 1);")
+            .unwrap();
+        let run = |id: &str, board: Option<&str>| {
+            conn.execute(
+                "INSERT INTO schedule_runs (id, schedule_id, board_id, tick_slot_ms, event_seq,
+                                            status, created_at_ms)
+                 VALUES (?1, 's1', ?2, 120, 2, 'emitted', 1)",
+                rusqlite::params![id, board],
+            )
+        };
+        run("f1", Some("b")).unwrap();
+        run("f2", Some("b2")).unwrap();
+        assert!(run("f3", Some("b")).is_err(), "duplicate project slot");
+        run("g1", None).unwrap();
+        assert!(run("g2", None).is_err(), "duplicate global slot");
+        // A pinned script always names its exact revision.
+        assert!(
+            conn.execute_batch(
+                "INSERT INTO schedules (id, name, spec_kind, every_secs, script_name,
+                                        next_run_at_ms, approved_by, created_at_ms)
+                 VALUES ('s3', 'broken', 'every', 60, 'tidy', 0, 'ada', 1);"
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute_batch("UPDATE hooks SET approval_status = 'maybe' WHERE id = 'h';")
+                .is_err()
+        );
         migrate(&mut conn).unwrap();
     }
 

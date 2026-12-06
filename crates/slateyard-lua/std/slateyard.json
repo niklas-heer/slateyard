@@ -8,6 +8,13 @@
   },
   "slateyard.actor": { "args": [], "must_use": true },
   "slateyard.now": { "args": [], "must_use": true },
+  "slateyard.context": { "args": [], "must_use": true },
+  "slateyard.qualify": {
+    "args": [{ "type": "number" }, { "type": "string", "required": false }],
+    "must_use": true
+  },
+  "slateyard.projects": { "args": [], "must_use": true },
+  "slateyard.fleet_threads": { "args": [{ "type": "table", "required": false }], "must_use": true },
   "slateyard.post": { "args": [{ "type": "number" }, { "type": "string" }, { "type": "table" }] },
   "slateyard.label": { "args": [{ "type": "number" }, { "type": "string" }] },
   "slateyard.unlabel": { "args": [{ "type": "number" }, { "type": "string" }] },

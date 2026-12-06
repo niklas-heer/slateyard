@@ -107,7 +107,7 @@ pub fn attention_badge(kind: &str) -> (String, &'static str) {
     let class = match kind {
         "question" => "badge-question",
         "policy_denied" | "hook_failed" | "schedule_failed" => "badge-danger",
-        "unresolved_effect" | "expired_dirty" => "badge-warn",
+        "unresolved_effect" | "expired_dirty" | "approval_pending" => "badge-warn",
         _ => "badge-muted",
     };
     (kind.replace('_', " "), class)

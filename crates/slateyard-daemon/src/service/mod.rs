@@ -45,7 +45,7 @@ mod scripts;
 use latchrun::ExecRequest;
 pub use latchrun::LatchrunHandle;
 use schedules::fleet_event_query;
-use scripts::RunRequest;
+use scripts::{PublishRequest, RunRequest};
 
 /// Everything a request handler needs. Shared by all connections.
 #[derive(Debug)]
@@ -512,19 +512,32 @@ impl Service {
                 Ok(Response::BackupComplete { destination })
             }
             Request::Shutdown => Ok(Response::ShuttingDown),
+            Request::CheckScript {
+                name,
+                source,
+                format,
+            } => self.check_script(name, source, format).await,
             Request::PublishScript {
                 board,
                 name,
                 kind,
                 source,
+                format,
             } => {
                 let ctx = self.context(actor, request_id, None)?;
-                self.publish_script(ctx, board, name, kind, source).await
+                let request = PublishRequest {
+                    board,
+                    name,
+                    kind,
+                    source,
+                    format,
+                };
+                self.publish_script(ctx, request).await
             }
             Request::ListScripts { board } => {
                 let scripts = self
                     .store
-                    .run(move |store| store.list_scripts(&board))
+                    .run(move |store| store.list_scripts(board.as_deref()))
                     .await?;
                 Ok(Response::Scripts { scripts })
             }
@@ -535,7 +548,7 @@ impl Service {
             } => {
                 let detail = self
                     .store
-                    .run(move |store| store.get_script_revision(&board, &name, revision))
+                    .run(move |store| store.get_script_revision(board.as_deref(), &name, revision))
                     .await?;
                 Ok(Response::ScriptDetail {
                     package: detail.package,
@@ -548,6 +561,7 @@ impl Service {
                 revision,
                 args,
                 proof,
+                dry_run,
             } => {
                 let ctx = self.context(actor, request_id, proof.as_ref())?;
                 let request = RunRequest {
@@ -556,6 +570,7 @@ impl Service {
                     revision,
                     args,
                     proof,
+                    dry_run,
                 };
                 self.run_script(ctx, request).await
             }
@@ -566,6 +581,9 @@ impl Service {
                 script_revision,
                 event_kind,
                 channel_filter,
+                board_filter,
+                card_type_filter,
+                label_filter,
             } => {
                 let ctx = self.context(actor, request_id, None)?;
                 let input = AddHook {
@@ -575,13 +593,17 @@ impl Service {
                     script_revision,
                     event_kind,
                     channel_filter,
+                    board_filter,
+                    card_type_filter,
+                    label_filter,
+                    pending_approval: !self.is_operator(ctx.actor()),
                 };
                 self.add_hook(ctx, input).await
             }
             Request::ListHooks { board } => {
                 let list = self
                     .store
-                    .run(move |store| store.list_hooks(&board))
+                    .run(move |store| store.list_hooks(board.as_deref()))
                     .await?;
                 Ok(Response::Hooks {
                     hooks: list.hooks,
@@ -592,9 +614,30 @@ impl Service {
                 let ctx = self.context(actor, request_id, None)?;
                 let hook = self
                     .store
-                    .run(move |store| store.remove_hook(&ctx, &board, &name))
+                    .run(move |store| store.remove_hook(&ctx, board.as_deref(), &name))
                     .await?;
                 Ok(Response::HookRemoved { name: hook.name })
+            }
+            Request::SetHookEnabled {
+                board,
+                name,
+                enabled,
+            } => {
+                let ctx = self.context(actor, request_id, None)?;
+                let allow_approval = self.is_operator(ctx.actor());
+                let hook = self
+                    .store
+                    .run(move |store| {
+                        store.set_hook_enabled(
+                            &ctx,
+                            board.as_deref(),
+                            &name,
+                            enabled,
+                            allow_approval,
+                        )
+                    })
+                    .await?;
+                Ok(Response::Hook { hook })
             }
             Request::AddLatchrunAlias {
                 board,
@@ -642,6 +685,7 @@ impl Service {
                 timezone,
                 script_name,
                 script_revision,
+                mode,
             } => {
                 let ctx = self.context(actor, request_id, None)?;
                 let input = AddSchedule {
@@ -652,6 +696,8 @@ impl Service {
                     timezone,
                     script_name,
                     script_revision,
+                    mode,
+                    pending_approval: !self.is_operator(ctx.actor()),
                 };
                 self.add_schedule(ctx, input).await
             }
@@ -699,6 +745,13 @@ impl Service {
             Some(id) => ctx.with_request_id(id),
             None => ctx,
         })
+    }
+
+    /// Whether `actor` may approve hooks and schedules: the daemon's own operator (the
+    /// default actor, which requests without an explicit agent identity act as) or the
+    /// daemon itself. Agents propose; operators approve.
+    pub(super) fn is_operator(&self, actor: &str) -> bool {
+        actor == self.default_actor || actor == SYSTEM_ACTOR
     }
 
     /// Startup recovery: invalidate attempts from an earlier boot, finish runner stops, and

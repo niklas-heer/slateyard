@@ -116,13 +116,14 @@ pub enum Command {
     Schema(SchemaCommand),
     /// Run a published Lua script and commit its changes atomically
     Run(RunArgs),
-    /// Publish and inspect Lua scripts
+    /// Check, publish, run, and inspect Lua scripts shared across projects
     #[command(subcommand)]
     Script(ScriptCommand),
-    /// Run approved scripts automatically on board events
+    /// Run approved scripts automatically on project events
     #[command(subcommand)]
     Hook(HookCommand),
-    /// Emit `schedule.tick` events on an interval or cron, optionally running a script
+    /// Emit `schedule.tick` events on an interval or cron, optionally running a script on
+    /// every project or as a read-only workspace digest
     #[command(subcommand)]
     Schedule(ScheduleCommand),
     /// Run an approved Latchrun alias as the lease holder (status only, never output)
@@ -341,14 +342,18 @@ pub struct WaitArgs {
     pub all: bool,
 }
 
-/// Arguments of `run`.
+/// Arguments of `run` and `script run`.
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// Runnable script name, for example review.handoff
-    pub name: String,
+    /// Runnable script, optionally pinned: std.finish, review.handoff@3, local:tidy
+    #[arg(value_name = "NAME[@REV]", value_parser = parse_script_ref)]
+    pub script: (String, Option<u32>),
     /// Revision to run (defaults to the latest)
     #[arg(long, value_name = "N")]
     pub revision: Option<u32>,
+    /// Only show the plan the script proposes; change nothing
+    #[arg(long)]
+    pub dry_run: bool,
     /// Script argument; integers and true/false are typed, anything else is a string
     /// (repeatable)
     #[arg(long = "arg", value_name = "KEY=VALUE", value_parser = parse_script_arg)]
@@ -367,22 +372,43 @@ pub struct RunArgs {
 /// `script` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum ScriptCommand {
-    /// Check and publish a Lua file as the next revision of a script
+    /// Run every publish check (`StyLua` formatting, selene, requires) without publishing
+    Check {
+        /// Script name, for example review.handoff
+        name: String,
+        /// Lua 5.4 source file
+        file: PathBuf,
+        /// Rewrite the file with `StyLua` formatting first
+        #[arg(long)]
+        format: bool,
+    },
+    /// Check and publish a Lua file as the next revision of a workspace script
     Publish {
+        /// Script name, for example review.handoff (`std.*` is reserved)
+        name: String,
         /// Lua 5.4 source file (must be StyLua-formatted and pass selene)
         file: PathBuf,
-        /// Script name, for example review.handoff
-        #[arg(long, value_name = "NAME")]
-        name: String,
         /// Publish a library other scripts `require` instead of a runnable script
         #[arg(long)]
         library: bool,
+        /// Format the source with `StyLua` before publishing (the file is left as is)
+        #[arg(long)]
+        format: bool,
+        /// Publish only for the current project, addressed as local:<name>
+        #[arg(long)]
+        project_only: bool,
     },
-    /// List published scripts
-    List,
+    /// Run a published script on the current project and commit its changes atomically
+    Run(RunArgs),
+    /// List the scripts the current project can run (every script outside a project)
+    List {
+        /// Only the current project's own local:<name> scripts
+        #[arg(long)]
+        project_only: bool,
+    },
     /// Show a script revision and its source
     Show {
-        /// Script name
+        /// Script address: a workspace name or local:<name>
         name: String,
         /// Revision (defaults to the latest)
         #[arg(long, value_name = "N")]
@@ -393,36 +419,61 @@ pub enum ScriptCommand {
 /// `hook` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum HookCommand {
-    /// Run a script whenever a board event of one kind happens
+    /// Run a script whenever a project event of one kind happens (on every project unless
+    /// --project-only or --only)
     Add {
-        /// Runnable script to run
-        script_name: String,
+        /// Hook name
+        name: String,
         /// Triggering event kind, for example card.posted or lease.expired
         #[arg(long = "on", value_name = "EVENT_KIND")]
         event_kind: String,
-        /// Hook name (defaults to <script>-<event>)
-        #[arg(long, value_name = "NAME")]
-        name: Option<String>,
-        /// Script revision to pin (defaults to the latest)
-        #[arg(long, value_name = "N")]
-        revision: Option<u32>,
+        /// Runnable script to run, optionally pinned as NAME@REVISION
+        #[arg(long, value_name = "NAME[@REV]", value_parser = parse_script_ref)]
+        script: (String, Option<u32>),
+        /// Only card.posted events of this card type
+        #[arg(long, value_name = "TYPE")]
+        card_type: Option<String>,
+        /// Only thread.labeled and thread.unlabeled events for this label
+        #[arg(long, value_name = "LABEL")]
+        label: Option<String>,
         /// Only events in this channel
         #[arg(long, value_name = "NAME")]
         channel: Option<String>,
+        /// Only events of this project (repeatable; workspace hooks only)
+        #[arg(long = "only", value_name = "PROJECT", conflicts_with = "project_only")]
+        only: Vec<String>,
+        /// Add the hook to the current project instead of the workspace
+        #[arg(long)]
+        project_only: bool,
     },
-    /// List hooks and their recent runs
-    List,
-    /// Stop a hook from running
-    Remove {
-        /// Hook name
-        name: String,
+    /// List the hooks that apply to the current project (every hook outside a project)
+    List {
+        /// Only the current project's own hooks
+        #[arg(long)]
+        project_only: bool,
     },
+    /// Enable a hook; enabling a proposed hook approves it (operators only)
+    Enable(HookNameArgs),
+    /// Disable a hook until it is enabled again
+    Disable(HookNameArgs),
+    /// Stop a hook from running for good (its run history is kept)
+    Remove(HookNameArgs),
+}
+
+/// The hook a `hook enable|disable|remove` command names.
+#[derive(Debug, Args)]
+pub struct HookNameArgs {
+    /// Hook name
+    pub name: String,
+    /// The hook belongs to the current project (added with --project-only)
+    #[arg(long)]
+    pub project_only: bool,
 }
 
 /// `schedule` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum ScheduleCommand {
-    /// Add a schedule to the board (or fleet-wide with --all)
+    /// Add a schedule to the project (or the workspace with --all)
     Add(ScheduleAddArgs),
     /// List schedules and their recent runs (every schedule with --all)
     List {
@@ -461,7 +512,14 @@ pub struct ScheduleAddArgs {
     /// Runnable script to run on every tick, optionally pinned as NAME@REVISION
     #[arg(long, value_name = "NAME[@REV]", value_parser = parse_script_ref)]
     pub script: Option<(String, Option<u32>)>,
-    /// Fleet-wide: belong to no board (cannot run a script)
+    /// Run the script once per project on every tick (the default with --script)
+    #[arg(long, requires = "script", conflicts_with = "digest")]
+    pub fanout: bool,
+    /// Run the script once, read-only, across every project and keep its result (needs
+    /// --all)
+    #[arg(long, requires_all = ["script", "all"])]
+    pub digest: bool,
+    /// Workspace schedule: belong to no project; with --script it runs on every project
     #[arg(long)]
     pub all: bool,
 }
@@ -471,7 +529,7 @@ pub struct ScheduleAddArgs {
 pub struct ScheduleNameArgs {
     /// Schedule name
     pub name: String,
-    /// The schedule is fleet-wide (added with --all)
+    /// The schedule is a workspace schedule (added with --all)
     #[arg(long)]
     pub all: bool,
 }
@@ -648,10 +706,15 @@ pub fn parse_script_arg(text: &str) -> Result<(String, serde_json::Value), Strin
     let typed = match value {
         "true" => serde_json::Value::Bool(true),
         "false" => serde_json::Value::Bool(false),
-        _ => value.parse::<i64>().map_or_else(
-            |_| serde_json::Value::String(value.to_owned()),
-            serde_json::Value::from,
-        ),
+        // Only a canonical integer is typed, so `commit=0123456` keeps its leading zero.
+        _ => value
+            .parse::<i64>()
+            .ok()
+            .filter(|number| number.to_string() == value)
+            .map_or_else(
+                || serde_json::Value::String(value.to_owned()),
+                serde_json::Value::from,
+            ),
     };
     Ok((key.to_owned(), typed))
 }
@@ -688,6 +751,9 @@ mod tests {
         );
         assert_eq!(parsed("expr=a=b"), Ok(serde_json::json!("a=b")));
         assert_eq!(parsed("empty="), Ok(serde_json::json!("")));
+        // Leading zeros and plus signs stay strings, so short SHAs survive intact.
+        assert_eq!(parsed("commit=0123456"), Ok(serde_json::json!("0123456")));
+        assert_eq!(parsed("n=+3"), Ok(serde_json::json!("+3")));
         assert_eq!(
             parse_script_arg("thread=1").map(|(key, _)| key),
             Ok("thread".to_owned())

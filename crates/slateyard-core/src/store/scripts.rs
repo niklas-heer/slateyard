@@ -7,15 +7,15 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use slateyard_model::{
-    BoardId, LockedDependency, ScriptId, ScriptKind, ScriptPackage, ScriptRevision,
-    ScriptRevisionId,
+    Board, BoardId, LOCAL_SCRIPT_PREFIX, LockedDependency, STD_SCRIPT_PREFIX, ScriptId, ScriptKind,
+    ScriptPackage, ScriptRevision, ScriptRevisionId,
 };
 
 use super::BoardStore;
 use super::boards::validate_name;
 use super::rows::{NewEvent, TxEnv, board_by_name, insert_event};
 use crate::error::{CoreError, CoreResult};
-use crate::types::{PublishScript, ScriptBundle, ScriptDetail, WriteContext};
+use crate::types::{PublishScript, ScriptBundle, ScriptDetail, SeededScript, WriteContext};
 
 /// Largest accepted package source in bytes.
 pub const MAX_SCRIPT_SOURCE_BYTES: usize = 256 * 1024;
@@ -33,7 +33,7 @@ const MAX_DEPENDENCIES: usize = 64;
 /// an identical retry after a library update must still return the first revision.
 #[derive(Serialize)]
 struct PublishKey<'a> {
-    board: &'a str,
+    board: Option<&'a str>,
     name: &'a str,
     kind: ScriptKind,
     source: &'a str,
@@ -42,7 +42,7 @@ struct PublishKey<'a> {
 impl<'a> From<&'a PublishScript> for PublishKey<'a> {
     fn from(input: &'a PublishScript) -> Self {
         Self {
-            board: &input.board,
+            board: input.board.as_deref(),
             name: &input.name,
             kind: input.kind,
             source: &input.source,
@@ -76,10 +76,47 @@ fn to_revision(value: i64) -> CoreResult<u32> {
     u32::try_from(value).map_err(|_| CoreError::internal("script revision out of range"))
 }
 
-const PACKAGE_COLUMNS: &str =
-    "p.id, p.board_id, p.name, p.kind, p.latest_revision, p.created_at_ms";
+/// How a script is addressed: a bare workspace name or `local:<name>` in a project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Address<'a> {
+    /// A workspace-shared package.
+    Workspace(&'a str),
+    /// A package local to the project the caller runs in.
+    Local(&'a str),
+}
 
-type PackageRaw = (String, String, String, String, i64, i64);
+impl<'a> Address<'a> {
+    /// Parse an address.
+    pub fn parse(address: &'a str) -> Self {
+        address
+            .strip_prefix(LOCAL_SCRIPT_PREFIX)
+            .map_or(Self::Workspace(address), Self::Local)
+    }
+}
+
+/// Address of a package named `name` in `scope` (`None` for the workspace).
+fn address_of(scope: Option<&BoardId>, name: &str) -> String {
+    if scope.is_some() {
+        format!("{LOCAL_SCRIPT_PREFIX}{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
+const PACKAGE_COLUMNS: &str =
+    "p.id, p.board_id, b.name, p.name, p.kind, p.latest_revision, p.created_at_ms";
+
+const PACKAGE_FROM: &str = "script_packages p LEFT JOIN boards b ON b.id = p.board_id";
+
+type PackageRaw = (
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    i64,
+    i64,
+);
 
 fn package_from_row(row: &Row<'_>) -> rusqlite::Result<PackageRaw> {
     Ok((
@@ -89,14 +126,16 @@ fn package_from_row(row: &Row<'_>) -> rusqlite::Result<PackageRaw> {
         row.get(3)?,
         row.get(4)?,
         row.get(5)?,
+        row.get(6)?,
     ))
 }
 
 fn package_from_raw(raw: PackageRaw) -> CoreResult<ScriptPackage> {
-    let (id, board_id, name, kind, latest, created_at_ms) = raw;
+    let (id, board_id, board, name, kind, latest, created_at_ms) = raw;
     Ok(ScriptPackage {
         id: ScriptId::new(id)?,
-        board_id: BoardId::new(board_id)?,
+        board_id: board_id.map(BoardId::new).transpose()?,
+        board,
         name,
         kind: parse_script_kind(&kind)?,
         latest_revision: to_revision(latest)?,
@@ -104,30 +143,72 @@ fn package_from_raw(raw: PackageRaw) -> CoreResult<ScriptPackage> {
     })
 }
 
-/// The package named `name` on a board, if published.
+fn query_packages(
+    conn: &Connection,
+    where_clause: &str,
+    params: impl rusqlite::Params,
+) -> CoreResult<Vec<ScriptPackage>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PACKAGE_COLUMNS} FROM {PACKAGE_FROM} WHERE {where_clause}"
+    ))?;
+    let raws = stmt
+        .query_map(params, package_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    raws.into_iter().map(package_from_raw).collect()
+}
+
+/// The package named `name` in exactly one scope (`None` for the workspace), if published.
 pub fn find_package(
     conn: &Connection,
-    board_id: &BoardId,
+    scope: Option<&BoardId>,
     name: &str,
 ) -> CoreResult<Option<ScriptPackage>> {
-    conn.query_row(
-        &format!(
-            "SELECT {PACKAGE_COLUMNS} FROM script_packages p WHERE p.board_id = ?1 AND p.name = ?2"
-        ),
-        params![board_id.as_str(), name],
-        package_from_row,
-    )
-    .optional()?
-    .map(package_from_raw)
-    .transpose()
+    Ok(query_packages(
+        conn,
+        "p.board_id IS ?1 AND p.name = ?2",
+        params![scope.map(BoardId::as_str), name],
+    )?
+    .into_iter()
+    .next())
 }
 
-fn package_by_name(conn: &Connection, board_id: &BoardId, name: &str) -> CoreResult<ScriptPackage> {
-    find_package(conn, board_id, name)?.ok_or_else(|| CoreError::not_found("script", name))
+/// The package an address names from a project context (`board`, or `None` outside any
+/// project). A bare name only ever means a workspace package, and `local:<name>` only ever
+/// means the project's own package, so neither can shadow the other.
+pub fn resolve_package(
+    conn: &Connection,
+    board: Option<&BoardId>,
+    address: &str,
+) -> CoreResult<ScriptPackage> {
+    match Address::parse(address) {
+        Address::Workspace(name) => {
+            if let Some(package) = find_package(conn, None, name)? {
+                return Ok(package);
+            }
+            let hint = match board {
+                Some(board) if find_package(conn, Some(board), name)?.is_some() => format!(
+                    "{name} (no workspace package has this name; the project-local package is \
+                     addressed as `{LOCAL_SCRIPT_PREFIX}{name}`)"
+                ),
+                _ => name.to_owned(),
+            };
+            Err(CoreError::not_found("script", hint))
+        }
+        Address::Local(name) => {
+            let board = board.ok_or_else(|| {
+                CoreError::invalid(format!(
+                    "`{address}` names a project-local package; select a project to use it"
+                ))
+            })?;
+            find_package(conn, Some(board), name)?
+                .ok_or_else(|| CoreError::not_found("script", address))
+        }
+    }
 }
 
-const REVISION_COLUMNS: &str = "r.id, r.script_id, p.name, r.revision, r.kind, r.digest, \
-     r.source, r.dependencies_json, r.author, r.created_at_ms";
+const REVISION_COLUMNS: &str = "r.id, r.script_id, \
+     CASE WHEN p.board_id IS NULL THEN p.name ELSE 'local:' || p.name END, r.revision, r.kind, \
+     r.digest, r.source, r.dependencies_json, r.author, r.created_at_ms";
 
 const REVISION_FROM: &str = "script_revisions r JOIN script_packages p ON p.id = r.script_id";
 
@@ -189,23 +270,96 @@ pub fn package_revision(
     .optional()?
     .map(revision_from_raw)
     .transpose()?
-    .ok_or_else(|| CoreError::not_found("script revision", format!("{}@{number}", package.name)))
+    .ok_or_else(|| {
+        CoreError::not_found("script revision", format!("{}@{number}", package.address()))
+    })
 }
 
-/// A package and one of its revisions on a board.
+/// A package and its revision, looked up by the exact revision ID.
+pub fn revision_by_id(conn: &Connection, id: &ScriptRevisionId) -> CoreResult<ScriptDetail> {
+    let revision = conn
+        .query_row(
+            &format!("SELECT {REVISION_COLUMNS} FROM {REVISION_FROM} WHERE r.id = ?1"),
+            [id.as_str()],
+            revision_from_row,
+        )
+        .optional()?
+        .map(revision_from_raw)
+        .transpose()?
+        .ok_or_else(|| CoreError::not_found("script revision", id.as_str()))?;
+    let package = query_packages(conn, "p.id = ?1", [revision.script_id.as_str()])?
+        .into_iter()
+        .next()
+        .ok_or_else(|| CoreError::not_found("script", revision.script_id.as_str()))?;
+    Ok(ScriptDetail { package, revision })
+}
+
+/// A package and one of its revisions, addressed from a project context.
 pub fn script_detail(
     conn: &Connection,
-    board_id: &BoardId,
-    name: &str,
+    board: Option<&BoardId>,
+    address: &str,
     revision: Option<u32>,
 ) -> CoreResult<ScriptDetail> {
-    let package = package_by_name(conn, board_id, name)?;
+    let package = resolve_package(conn, board, address)?;
     let revision = package_revision(conn, &package, revision)?;
     Ok(ScriptDetail { package, revision })
 }
 
-fn check_publish(input: &PublishScript) -> CoreResult<()> {
+/// The library revision a lock names, for a package owned by `scope`.
+///
+/// Locks carry the exact revision ID. Locks written before workspace packages existed have
+/// none: they were always project-local, so they resolve inside the owner's project first.
+pub fn resolve_lock(
+    conn: &Connection,
+    scope: Option<&BoardId>,
+    lock: &LockedDependency,
+) -> CoreResult<ScriptDetail> {
+    let detail = if let Some(id) = &lock.revision_id {
+        let detail = revision_by_id(conn, id)?;
+        if detail.revision.name != lock.name {
+            return Err(CoreError::invalid(format!(
+                "locked revision {id} is `{}`, not `{}`",
+                detail.revision.name, lock.name
+            )));
+        }
+        detail
+    } else {
+        let legacy = match (scope, Address::parse(&lock.name)) {
+            (Some(board), Address::Workspace(name)) => find_package(conn, Some(board), name)?,
+            _ => None,
+        };
+        let package = match legacy {
+            Some(package) => package,
+            None => resolve_package(conn, scope, &lock.name)?,
+        };
+        let revision = package_revision(conn, &package, Some(lock.revision))?;
+        ScriptDetail { package, revision }
+    };
+    if detail.revision.revision != lock.revision || detail.revision.digest != lock.digest {
+        return Err(CoreError::invalid(format!(
+            "locked digest of `{}@{}` does not match the published revision",
+            lock.name, lock.revision
+        )));
+    }
+    Ok(detail)
+}
+
+fn check_publish(input: &PublishScript, allow_reserved: bool) -> CoreResult<()> {
     validate_name("script", &input.name)?;
+    if input.name.starts_with(STD_SCRIPT_PREFIX) != allow_reserved {
+        return Err(CoreError::invalid(if allow_reserved {
+            format!("built-in packages are named `{STD_SCRIPT_PREFIX}*`")
+        } else {
+            format!(
+                "`{STD_SCRIPT_PREFIX}*` is reserved for the built-in starter packages; choose \
+                 another name"
+            )
+        }));
+    }
+    if allow_reserved && input.board.is_some() {
+        return Err(CoreError::invalid("built-in packages are workspace-shared"));
+    }
     if input.source.len() > MAX_SCRIPT_SOURCE_BYTES {
         return Err(CoreError::invalid(format!(
             "script source is {} bytes; the limit is {MAX_SCRIPT_SOURCE_BYTES} bytes",
@@ -240,7 +394,7 @@ fn check_publish(input: &PublishScript) -> CoreResult<()> {
 /// return that revision's source size in bytes.
 fn check_dependency(
     tx: &Transaction<'_>,
-    board_id: &BoardId,
+    scope: Option<&BoardId>,
     owner: &str,
     dependency: &LockedDependency,
 ) -> CoreResult<usize> {
@@ -249,42 +403,83 @@ fn check_dependency(
             "script `{owner}` cannot depend on itself"
         )));
     }
-    let package = package_by_name(tx, board_id, &dependency.name)?;
-    if package.kind != ScriptKind::Library {
+    if scope.is_none() && matches!(Address::parse(&dependency.name), Address::Local(_)) {
+        return Err(CoreError::invalid(format!(
+            "workspace package `{owner}` cannot require the project-local package `{}`",
+            dependency.name
+        )));
+    }
+    let locked = resolve_lock(tx, scope, dependency)?;
+    if locked.package.kind != ScriptKind::Library {
         return Err(CoreError::invalid(format!(
             "`{owner}` requires `{}`, which is a runnable script; only libraries can be required",
             dependency.name
         )));
     }
-    let locked = package_revision(tx, &package, Some(dependency.revision))?;
-    if locked.digest != dependency.digest {
-        return Err(CoreError::invalid(format!(
-            "locked digest of `{}@{}` does not match the published revision",
-            dependency.name, dependency.revision
-        )));
-    }
-    Ok(locked.source.len())
+    Ok(locked.revision.source.len())
 }
 
 /// Check every locked dependency and cap the source of the whole bundle.
 fn check_dependencies(
     tx: &Transaction<'_>,
-    board_id: &BoardId,
+    scope: Option<&BoardId>,
     input: &PublishScript,
 ) -> CoreResult<()> {
+    let owner = address_of(scope, &input.name);
     let mut bundle_bytes = input.source.len();
     for dependency in &input.dependencies {
-        let bytes = check_dependency(tx, board_id, &input.name, dependency)?;
+        let bytes = check_dependency(tx, scope, &owner, dependency)?;
         bundle_bytes = bundle_bytes.saturating_add(bytes);
     }
     if bundle_bytes > MAX_BUNDLE_SOURCE_BYTES {
         return Err(CoreError::invalid(format!(
-            "`{}` and its locked libraries total {bundle_bytes} bytes of source; the limit is \
-             {MAX_BUNDLE_SOURCE_BYTES} bytes",
-            input.name
+            "`{owner}` and its locked libraries total {bundle_bytes} bytes of source; the limit \
+             is {MAX_BUNDLE_SOURCE_BYTES} bytes"
         )));
     }
     Ok(())
+}
+
+/// The package a publish adds a revision to: the existing one in that scope (whose kind must
+/// match), or a new, empty one.
+fn package_for_publish(
+    tx: &Transaction<'_>,
+    env: &TxEnv<'_>,
+    board: Option<&Board>,
+    input: &PublishScript,
+) -> CoreResult<ScriptPackage> {
+    let scope = board.map(|board| &board.id);
+    if let Some(package) = find_package(tx, scope, &input.name)? {
+        if package.kind != input.kind {
+            return Err(CoreError::invalid(format!(
+                "script `{}` is published as a {}; a new revision cannot change its kind",
+                package.address(),
+                package.kind.as_str()
+            )));
+        }
+        return Ok(package);
+    }
+    let package = ScriptPackage {
+        id: ScriptId::new(env.ids.next_ulid())?,
+        board_id: scope.cloned(),
+        board: board.map(|board| board.name.clone()),
+        name: input.name.clone(),
+        kind: input.kind,
+        latest_revision: 0,
+        created_at_ms: env.now.utc_ms,
+    };
+    tx.execute(
+        "INSERT INTO script_packages (id, board_id, name, kind, latest_revision, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+        params![
+            package.id.as_str(),
+            scope.map(BoardId::as_str),
+            package.name,
+            package.kind.as_str(),
+            package.created_at_ms,
+        ],
+    )?;
+    Ok(package)
 }
 
 fn publish_in_tx(
@@ -292,39 +487,20 @@ fn publish_in_tx(
     env: &TxEnv<'_>,
     input: &PublishScript,
 ) -> CoreResult<ScriptRevision> {
-    let board = board_by_name(tx, &input.board)?;
-    check_dependencies(tx, &board.id, input)?;
-    let package = if let Some(package) = find_package(tx, &board.id, &input.name)? {
-        if package.kind != input.kind {
-            return Err(CoreError::invalid(format!(
-                "script `{}` is published as a {}; a new revision cannot change its kind",
-                input.name,
-                package.kind.as_str()
-            )));
-        }
-        package
-    } else {
-        let package = ScriptPackage {
-            id: ScriptId::new(env.ids.next_ulid())?,
-            board_id: board.id.clone(),
-            name: input.name.clone(),
-            kind: input.kind,
-            latest_revision: 0,
-            created_at_ms: env.now.utc_ms,
-        };
-        tx.execute(
-            "INSERT INTO script_packages (id, board_id, name, kind, latest_revision, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-            params![
-                package.id.as_str(),
-                board.id.as_str(),
-                package.name,
-                package.kind.as_str(),
-                package.created_at_ms,
-            ],
-        )?;
-        package
-    };
+    let board = input
+        .board
+        .as_deref()
+        .map(|name| board_by_name(tx, name))
+        .transpose()?;
+    let scope = board.as_ref().map(|board| &board.id);
+    if scope.is_some() && find_package(tx, None, &input.name)?.is_some() {
+        return Err(CoreError::AlreadyExists {
+            entity: "workspace script (a project-local package cannot reuse its name)",
+            key: input.name.clone(),
+        });
+    }
+    check_dependencies(tx, scope, input)?;
+    let package = package_for_publish(tx, env, board.as_ref(), input)?;
     let number = package
         .latest_revision
         .checked_add(1)
@@ -332,7 +508,7 @@ fn publish_in_tx(
     let revision = ScriptRevision {
         id: ScriptRevisionId::new(env.ids.next_ulid())?,
         script_id: package.id.clone(),
-        name: package.name.clone(),
+        name: package.address(),
         revision: number,
         kind: package.kind,
         digest: input.digest.clone(),
@@ -366,7 +542,7 @@ fn publish_in_tx(
         &env.now,
         &NewEvent {
             kind: "script.published",
-            board_id: Some(&board.id),
+            board_id: scope,
             channel_name: None,
             thread_number: None,
             actor: env.actor,
@@ -379,33 +555,64 @@ fn publish_in_tx(
                 "kind": revision.kind,
                 "digest": revision.digest,
                 "dependencies": revision.dependencies,
+                "workspace": scope.is_none(),
             }),
         },
     )?;
     Ok(revision)
 }
 
+/// A revision with its locked libraries, in the order of its dependencies.
+fn bundle_of(conn: &Connection, detail: ScriptDetail) -> CoreResult<ScriptBundle> {
+    let libraries = detail
+        .revision
+        .dependencies
+        .iter()
+        .map(|lock| resolve_lock(conn, detail.package.board_id.as_ref(), lock).map(|d| d.revision))
+        .collect::<CoreResult<Vec<_>>>()?;
+    Ok(ScriptBundle {
+        package: detail.package,
+        revision: detail.revision,
+        libraries,
+    })
+}
+
+/// The board ID a project name selects, if any.
+fn scope_of(conn: &Connection, board: Option<&str>) -> CoreResult<Option<BoardId>> {
+    board
+        .map(|name| board_by_name(conn, name).map(|board| board.id))
+        .transpose()
+}
+
 impl BoardStore {
     /// Publish the next immutable revision of a package (`1`, `2`, ...).
     ///
-    /// The store re-verifies the source digest and every locked dependency (it must be a
-    /// published library revision with the recorded digest), caps the source of the
-    /// revision and all its locked libraries at [`MAX_BUNDLE_SOURCE_BYTES`], and refuses to
-    /// change a package's kind. Emits `script.published`.
+    /// `input.board: None` publishes a workspace-shared package; `Some(project)` publishes a
+    /// package local to that project, addressed as `local:<name>`. A project-local package
+    /// may not reuse the name of a workspace package, and `std.*` names are reserved for the
+    /// built-in starter packages.
     ///
-    /// The idempotency fingerprint covers the board, name, kind, and source but not the
+    /// The store re-verifies the source digest and every locked dependency (it must be a
+    /// published library revision with the recorded digest; a workspace package can never
+    /// lock a project-local one), caps the source of the revision and all its locked
+    /// libraries at [`MAX_BUNDLE_SOURCE_BYTES`], and refuses to change a package's kind.
+    /// Emits `script.published`.
+    ///
+    /// The idempotency fingerprint covers the scope, name, kind, and source but not the
     /// resolved dependencies, so an identical retry returns the first revision even if a
     /// library was updated in between.
     ///
     /// # Errors
-    /// Returns [`CoreError::InvalidInput`] for a bad name, digest, kind change, dependency,
-    /// or oversized bundle, and [`CoreError::NotFound`] for an unknown board or dependency.
+    /// Returns [`CoreError::InvalidInput`] for a bad or reserved name, digest, kind change,
+    /// dependency, or oversized bundle, [`CoreError::AlreadyExists`] when a project-local
+    /// package would reuse a workspace name, and [`CoreError::NotFound`] for an unknown
+    /// board or dependency.
     pub fn publish_script_revision(
         &mut self,
         ctx: &WriteContext,
         input: &PublishScript,
     ) -> CoreResult<ScriptRevision> {
-        check_publish(input)?;
+        check_publish(input, false)?;
         self.write(
             ctx,
             "publish_script",
@@ -414,9 +621,38 @@ impl BoardStore {
         )
     }
 
+    /// Seed one built-in `std.*` workspace package as the system actor.
+    ///
+    /// Idempotent by digest: when the package's latest revision already has this exact
+    /// source, nothing is written, so restarting the daemon never duplicates revisions.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::InvalidInput`] unless the package is a workspace `std.*` package
+    /// with a matching digest, or the error of publishing it.
+    pub fn seed_builtin_script(&mut self, input: &PublishScript) -> CoreResult<SeededScript> {
+        check_publish(input, true)?;
+        self.system_write(|tx, env| {
+            if let Some(package) = find_package(tx, None, &input.name)?
+                && package.latest_revision > 0
+            {
+                let latest = package_revision(tx, &package, None)?;
+                if latest.digest == input.digest && package.kind == input.kind {
+                    return Ok(SeededScript {
+                        revision: latest,
+                        published: false,
+                    });
+                }
+            }
+            Ok(SeededScript {
+                revision: publish_in_tx(tx, env, input)?,
+                published: true,
+            })
+        })
+    }
+
     /// The revision an earlier publish with `ctx`'s request ID created, if any.
     ///
-    /// Only the board, name, kind, and source of `input` are compared, matching
+    /// Only the scope, name, kind, and source of `input` are compared, matching
     /// [`BoardStore::publish_script_revision`].
     ///
     /// # Errors
@@ -430,53 +666,65 @@ impl BoardStore {
         self.lookup_receipt(ctx, "publish_script", &PublishKey::from(input))
     }
 
-    /// Packages published on a board, ordered by name.
+    /// Packages visible from one project (workspace-shared plus its project-local ones), or
+    /// every package when `board` is `None`. Workspace packages come first, then project
+    /// packages by project name, each ordered by name.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] for an unknown board.
-    pub fn list_scripts(&self, board: &str) -> CoreResult<Vec<ScriptPackage>> {
+    pub fn list_scripts(&self, board: Option<&str>) -> CoreResult<Vec<ScriptPackage>> {
         self.read(|conn, _| {
-            let board = board_by_name(conn, board)?;
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {PACKAGE_COLUMNS} FROM script_packages p WHERE p.board_id = ?1 ORDER BY p.name"
-            ))?;
-            let raws = stmt
-                .query_map([board.id.as_str()], package_from_row)?
-                .collect::<Result<Vec<_>, _>>()?;
-            raws.into_iter().map(package_from_raw).collect()
+            let scope = scope_of(conn, board)?;
+            query_packages(
+                conn,
+                "(?1 IS NULL OR p.board_id IS NULL OR p.board_id = ?1)
+                 ORDER BY p.board_id IS NOT NULL, ifnull(b.name, ''), p.name",
+                [scope.as_ref().map(BoardId::as_str)],
+            )
         })
     }
 
-    /// One revision of a package (its latest when `revision` is `None`).
+    /// One revision of a package (its latest when `revision` is `None`), addressed from a
+    /// project context (`board`) or from outside any project.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] for an unknown board, package, or revision.
     pub fn get_script_revision(
         &self,
-        board: &str,
-        name: &str,
+        board: Option<&str>,
+        address: &str,
         revision: Option<u32>,
     ) -> CoreResult<ScriptDetail> {
         self.read(|conn, _| {
-            let board = board_by_name(conn, board)?;
-            script_detail(conn, &board.id, name, revision)
+            let scope = scope_of(conn, board)?;
+            script_detail(conn, scope.as_ref(), address, revision)
         })
     }
 
-    /// The latest revision of every package on a board, for resolving `require` at
-    /// publish time.
+    /// One revision by its exact ID.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] for an unknown revision.
+    pub fn script_revision_by_id(&self, id: &ScriptRevisionId) -> CoreResult<ScriptDetail> {
+        self.read(|conn, _| revision_by_id(conn, id))
+    }
+
+    /// The latest revision of every package visible from a project (or every package), for
+    /// resolving `require` at publish time.
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] for an unknown board.
-    pub fn latest_script_revisions(&self, board: &str) -> CoreResult<Vec<ScriptRevision>> {
+    pub fn latest_script_revisions(&self, board: Option<&str>) -> CoreResult<Vec<ScriptRevision>> {
         self.read(|conn, _| {
-            let board = board_by_name(conn, board)?;
+            let scope = scope_of(conn, board)?;
             let mut stmt = conn.prepare(&format!(
                 "SELECT {REVISION_COLUMNS} FROM {REVISION_FROM}
-                 WHERE p.board_id = ?1 AND r.revision = p.latest_revision ORDER BY p.name"
+                 WHERE (?1 IS NULL OR p.board_id IS NULL OR p.board_id = ?1)
+                   AND r.revision = p.latest_revision
+                 ORDER BY p.board_id IS NOT NULL, p.name"
             ))?;
             let raws = stmt
-                .query_map([board.id.as_str()], revision_from_row)?
+                .query_map([scope.as_ref().map(BoardId::as_str)], revision_from_row)?
                 .collect::<Result<Vec<_>, _>>()?;
             raws.into_iter().map(revision_from_raw).collect()
         })
@@ -490,27 +738,24 @@ impl BoardStore {
     /// library.
     pub fn load_script_bundle(
         &self,
-        board: &str,
-        name: &str,
+        board: Option<&str>,
+        address: &str,
         revision: Option<u32>,
     ) -> CoreResult<ScriptBundle> {
         self.read(|conn, _| {
-            let board = board_by_name(conn, board)?;
-            let detail = script_detail(conn, &board.id, name, revision)?;
-            let libraries = detail
-                .revision
-                .dependencies
-                .iter()
-                .map(|dependency| {
-                    let package = package_by_name(conn, &board.id, &dependency.name)?;
-                    package_revision(conn, &package, Some(dependency.revision))
-                })
-                .collect::<CoreResult<Vec<_>>>()?;
-            Ok(ScriptBundle {
-                package: detail.package,
-                revision: detail.revision,
-                libraries,
-            })
+            let scope = scope_of(conn, board)?;
+            bundle_of(
+                conn,
+                script_detail(conn, scope.as_ref(), address, revision)?,
+            )
         })
+    }
+
+    /// The bundle of an exact revision, as hooks and schedules pin it.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] for an unknown revision or locked library.
+    pub fn load_script_bundle_by_id(&self, id: &ScriptRevisionId) -> CoreResult<ScriptBundle> {
+        self.read(|conn, _| bundle_of(conn, revision_by_id(conn, id)?))
     }
 }

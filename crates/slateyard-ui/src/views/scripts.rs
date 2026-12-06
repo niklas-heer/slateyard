@@ -132,7 +132,7 @@ fn inspect_script(mut state: Signal<UiState>, name: String) {
     spawn(async move {
         let lookup = name.clone();
         let result = live::fetch(client, move |client| {
-            client.get_script(&board, &lookup, None)
+            client.get_script(Some(&board), &lookup, None)
         })
         .await;
         let mut ui = state.write();

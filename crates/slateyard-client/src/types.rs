@@ -250,6 +250,19 @@ pub struct ScriptDetail {
     pub revision: ScriptRevision,
 }
 
+/// Outcome of `check_script`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptCheck {
+    /// Package name.
+    pub name: String,
+    /// SHA-256 digest of the (formatted) source.
+    pub digest: String,
+    /// Statically required package addresses.
+    pub dependencies: Vec<String>,
+    /// The formatted source, when formatting was requested.
+    pub formatted: Option<String>,
+}
+
 /// Parameters for `run_script`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunScriptParams {
@@ -263,6 +276,8 @@ pub struct RunScriptParams {
     pub args: serde_json::Value,
     /// Lease proof for lease-guarded mutations on the proof's thread.
     pub proof: Option<LeaseProof>,
+    /// Only return the proposed plan; write nothing.
+    pub dry_run: bool,
 }
 
 /// Result of a committed script run.
@@ -276,13 +291,17 @@ pub struct ScriptRun {
     pub plan: ScriptPlan,
     /// Cards the plan posted.
     pub cards_posted: Vec<Card>,
+    /// Mutations committed (zero for a dry run).
+    pub mutations_applied: u32,
+    /// Whether this was a dry run that wrote nothing.
+    pub dry_run: bool,
 }
 
 /// Parameters for `add_hook`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddHookParams {
-    /// Board name.
-    pub board: String,
+    /// Project name, or `None` for a workspace hook.
+    pub board: Option<String>,
     /// Unique hook name on the board.
     pub name: String,
     /// Runnable package to run.
@@ -293,6 +312,12 @@ pub struct AddHookParams {
     pub event_kind: String,
     /// Channel the triggering event must belong to.
     pub channel_filter: Option<String>,
+    /// Workspace hooks only: limit the hook to these projects (empty for every project).
+    pub board_filter: Vec<String>,
+    /// Only trigger on `card.posted` events of this card type.
+    pub card_type_filter: Option<String>,
+    /// Only trigger on label events for this label.
+    pub label_filter: Option<String>,
 }
 
 /// Hooks on a board and their most recent runs.
@@ -362,6 +387,8 @@ pub struct AddScheduleParams {
     pub script_name: Option<String>,
     /// Revision to pin, or `None` for the latest.
     pub script_revision: Option<u32>,
+    /// How the script runs: project fan-out (the default with a script) or workspace digest.
+    pub mode: Option<slateyard_model::ScheduleMode>,
 }
 
 /// Schedules and their most recent runs.

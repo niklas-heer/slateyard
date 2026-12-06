@@ -120,6 +120,16 @@ impl Daemon {
                     error.message
                 )),
             })?;
+        service
+            .seed_catalog()
+            .await
+            .map_err(|error| DaemonError::Store {
+                path: config.db_path.clone(),
+                source: slateyard_core::CoreError::Internal(format!(
+                    "seeding the built-in scripts failed: {}",
+                    error.message
+                )),
+            })?;
 
         let listener = UnixListener::bind(&config.socket_path)
             .map_err(|source| DaemonError::io("bind", &config.socket_path, source))?;

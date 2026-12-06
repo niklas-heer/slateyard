@@ -54,7 +54,9 @@ pub fn AttentionView(state: Signal<UiState>) -> Element {
 fn AttentionRow(state: Signal<UiState>, item: AttentionItem, now_ms: i64) -> Element {
     let (kind, class) = format::attention_badge(&item.kind);
     let age = format::age(item.created_at_ms, now_ms);
-    let board = item.board.clone();
+    let scope = item.board.clone().unwrap_or_else(|| "workspace".to_owned());
+    // A thread link needs the project the thread lives on.
+    let link = item.board.clone().zip(item.thread);
     rsx! {
         div { class: "attention-item",
             div {
@@ -63,8 +65,8 @@ fn AttentionRow(state: Signal<UiState>, item: AttentionItem, now_ms: i64) -> Ele
             div {
                 div { "{item.summary}" }
                 div { class: "meta",
-                    span { class: "badge neutral", "{item.board}" }
-                    if let Some(number) = item.thread {
+                    span { class: "badge neutral", "{scope}" }
+                    if let Some((board, number)) = link {
                         button {
                             class: "link",
                             onclick: move |_| {

@@ -94,6 +94,10 @@ pub enum CoreError {
     /// Filesystem I/O failed.
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+    /// The caller may not perform this operation (for example, approving a pending hook
+    /// without being an operator).
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
     /// An internal invariant was violated.
     #[error("internal error: {0}")]
     Internal(String),
@@ -113,6 +117,7 @@ impl CoreError {
             Self::RequestConflict { .. } | Self::Conflict(_) => ErrorCode::RequestConflict,
             Self::AlreadyExists { .. } => ErrorCode::AlreadyExists,
             Self::Busy(_) => ErrorCode::Unavailable,
+            Self::PermissionDenied(_) => ErrorCode::PermissionDenied,
             Self::Io(_) => ErrorCode::Io,
             Self::Sqlite(_) | Self::Json(_) | Self::Internal(_) => ErrorCode::Internal,
         }
@@ -155,6 +160,7 @@ impl CoreError {
                 Some(json!({ "actor": actor, "request_id": request_id }))
             }
             Self::InvalidInput(_)
+            | Self::PermissionDenied(_)
             | Self::Conflict(_)
             | Self::Busy(_)
             | Self::Sqlite(_)

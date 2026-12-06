@@ -1,6 +1,6 @@
 //! Atomic commit of Lua script plans.
 
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction};
 use slateyard_model::{
     Board, Card, EffectIntent, HookRunId, LeaseAttempt, LeaseProof, PROGRESS_CARD_TYPES,
     ProposedMutation, ScheduleRun, ScriptPlan, ThreadNumber,
@@ -10,8 +10,10 @@ use super::BoardStore;
 use super::boards::{validate_label, validate_name};
 use super::hooks::{NewHookRun, extend_ancestry, insert_hook_run, live_hook, stamp_events};
 use super::leases::{release_in_tx, renew_in_tx, ttl_ms, verify_live_proof};
-use super::rows::{TxEnv, board_by_name, board_cursor, current_cursor, resolve_schema, thread_row};
-use super::schedules::{finish_run_in_tx, live_schedule};
+use super::rows::{
+    ThreadRow, TxEnv, board_by_name, board_cursor, current_cursor, resolve_schema, thread_row,
+};
+use super::schedules::{finish_run_in_tx, live_schedule, schedule_run_board};
 use super::threads::{label_in_tx, post_in_tx};
 use crate::error::{CoreError, CoreResult};
 use crate::schemas::validate_payload;
@@ -31,15 +33,17 @@ struct Applied {
     effects: Vec<EffectIntent>,
 }
 
-/// The caller's proof, if it guards `thread`. Hooks never carry one.
-fn proof_for(input: &ApplyScriptPlan, thread: ThreadNumber) -> Option<&LeaseProof> {
+/// The caller's proof, if it guards exactly this thread: same board, thread ID, and number.
+/// A proof for thread #1 of another project never guards thread #1 here. Hooks never carry
+/// one.
+fn proof_for<'a>(input: &'a ApplyScriptPlan, row: &ThreadRow) -> Option<&'a LeaseProof> {
     if input.is_hook() {
         return None;
     }
-    input
-        .proof
-        .as_ref()
-        .filter(|proof| proof.thread_number == thread)
+    input.proof.as_ref().filter(|proof| {
+        (&proof.board_id, &proof.thread_id, proof.thread_number)
+            == (&row.board_id, &row.id, row.number)
+    })
 }
 
 fn needs_proof(input: &ApplyScriptPlan, thread: ThreadNumber, what: &str) -> CoreError {
@@ -84,7 +88,8 @@ fn apply_mutation(
                 )));
             }
             validate_payload(card_type, &schema.schema, data)?;
-            let proof = proof_for(input, *thread);
+            let row = thread_row(tx, &board.id, *thread)?;
+            let proof = proof_for(input, &row);
             if PROGRESS_CARD_TYPES.contains(&card_type.as_str()) && proof.is_none() {
                 return Err(needs_proof(
                     input,
@@ -119,10 +124,10 @@ fn apply_mutation(
             )?;
         }
         ProposedMutation::RenewLease { thread, ttl_secs } => {
-            let proof = proof_for(input, *thread)
+            let row = thread_row(tx, &board.id, *thread)?;
+            let proof = proof_for(input, &row)
                 .ok_or_else(|| needs_proof(input, *thread, "renew the lease"))?;
             let requested = ttl_secs.map(|secs| ttl_ms(Some(secs))).transpose()?;
-            let row = thread_row(tx, &board.id, *thread)?;
             if proof.actor != env.actor {
                 return Err(CoreError::stale(
                     row.number,
@@ -138,7 +143,8 @@ fn apply_mutation(
             done,
             keep_session,
         } => {
-            let proof = proof_for(input, *thread)
+            let row = thread_row(tx, &board.id, *thread)?;
+            let proof = proof_for(input, &row)
                 .ok_or_else(|| needs_proof(input, *thread, "release the lease"))?;
             let released = release_in_tx(
                 tx,
@@ -158,7 +164,8 @@ fn apply_mutation(
     Ok(())
 }
 
-/// Check that a schedule's plan ran its pinned revision, then mark the run `succeeded`.
+/// Check that a schedule's plan ran its pinned revision on the run's project, then mark the
+/// run `succeeded` and keep the script's result as its output.
 fn finish_scheduled_run(
     tx: &Transaction<'_>,
     env: &TxEnv<'_>,
@@ -169,8 +176,9 @@ fn finish_scheduled_run(
 ) -> CoreResult<ScheduleRun> {
     let schedule = live_schedule(tx, &trigger.schedule_id)?
         .ok_or_else(|| CoreError::not_found("schedule", trigger.schedule_id.as_str()))?;
+    let run_board = schedule_run_board(tx, &trigger.run_id)?;
     let pinned = (
-        schedule.board_id.as_ref(),
+        run_board.as_ref(),
         schedule.script_name.as_deref(),
         schedule.script_revision,
         schedule.script_digest.as_deref(),
@@ -181,7 +189,11 @@ fn finish_scheduled_run(
         Some(input.script_revision),
         Some(input.script_digest.as_str()),
     );
-    if pinned != ran {
+    let same_revision = input
+        .script_revision_id
+        .as_ref()
+        .is_none_or(|id| schedule.script_revision_id.as_ref() == Some(id));
+    if pinned != ran || !same_revision {
         return Err(CoreError::invalid(format!(
             "schedule `{}` is not pinned to {}@{} on board `{}`",
             schedule.name, input.script_name, input.script_revision, board.name
@@ -194,7 +206,29 @@ fn finish_scheduled_run(
         "succeeded",
         None,
         mutations_applied,
+        Some(&input.result),
     )
+}
+
+/// Whether a hook may commit a plan on `board` for the event `trigger_seq`: a project hook
+/// only on its own project, a workspace hook only on the triggering event's project.
+fn hook_runs_on(
+    tx: &Transaction<'_>,
+    hook: &slateyard_model::Hook,
+    board: &Board,
+    trigger_seq: slateyard_model::EventSeq,
+) -> CoreResult<bool> {
+    if let Some(owner) = &hook.board_id {
+        return Ok(owner == &board.id);
+    }
+    let event_board: Option<Option<String>> = tx
+        .query_row(
+            "SELECT board_id FROM events WHERE seq = ?1",
+            [super::rows::to_i64(trigger_seq.get(), "event seq")?],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(event_board.flatten().as_deref() == Some(board.id.as_str()))
 }
 
 fn apply_in_tx(
@@ -241,19 +275,23 @@ fn apply_in_tx(
         Some(trigger) => {
             let hook = live_hook(tx, &trigger.hook_id)?
                 .ok_or_else(|| CoreError::not_found("hook", trigger.hook_id.as_str()))?;
-            let pinned = (
-                &hook.board_id,
-                &hook.script_name,
-                hook.script_revision,
-                &hook.script_digest,
-            );
+            let pinned = (&hook.script_name, hook.script_revision, &hook.script_digest);
             let ran = (
-                &board.id,
                 &input.script_name,
                 input.script_revision,
                 &input.script_digest,
             );
-            if pinned != ran {
+            let same_revision = input
+                .script_revision_id
+                .as_ref()
+                .is_none_or(|id| id == &hook.script_revision_id);
+            if !hook_runs_on(tx, &hook, &board, trigger.event_seq)? {
+                return Err(CoreError::invalid(format!(
+                    "hook `{}` does not run on board `{}` for event {}",
+                    hook.name, board.name, trigger.event_seq
+                )));
+            }
+            if pinned != ran || !same_revision {
                 return Err(CoreError::invalid(format!(
                     "hook `{}` is pinned to {}@{}, not {}@{}",
                     hook.name,

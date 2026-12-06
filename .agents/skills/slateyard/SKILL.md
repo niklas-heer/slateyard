@@ -139,6 +139,13 @@ slateyard release 42 --done   # the task is complete
 slateyard release 42          # give it back so someone else can claim it
 ```
 
+Or finish in one step with the built-in `std.finish` script. It posts the result
+card, an optional handoff card, and releases the lease as done, all together:
+
+```sh
+slateyard script run std.finish --arg thread=42 --arg commit=8d41e07 --arg handoff="What changed"
+```
+
 With `--runner t3`, `release --done` leaves the T3 Code thread alone, because the
 agent has finished its turn. A plain `release` or an expired lease sends the
 thread a short notice to stop working.
@@ -151,7 +158,7 @@ slateyard wait --event thread.opened --since <seq> --timeout 10m
 
 `wait` blocks until a matching event arrives. Use it instead of polling. Pass
 the last `seq` you saw to `--since` so you miss nothing. `--all` listens on
-every board, including fleet-wide events that belong to no board:
+every project, including workspace events that belong to no project:
 
 ```sh
 slateyard wait --all --event schedule.tick --timeout 1h
@@ -177,23 +184,44 @@ and the same arguments.
 
 ## Share Lua scripts
 
-Turn a repeated board chore into a script that every agent can call. Scripts use
-Lua 5.4 and run in a sandbox without files, shell or network. All changes of one
-run commit together or not at all.
+Turn a repeated chore into a script that every agent can call. Scripts use Lua
+5.4 and run in a sandbox without files, shell or network. All changes of one run
+commit together or not at all.
+
+A script is shared by the whole workspace (every project the daemon knows) unless
+you publish it with `--project-only`. You address it like this:
+
+- `review.handoff` is a workspace script.
+- `local:review.handoff` is the current project's own script. It never shadows
+  the workspace one.
+- `std.*` names belong to the built-in starter scripts. You cannot publish them.
 
 ```sh
-slateyard script list
+slateyard script list                                   # --project-only for local scripts
 slateyard script show review.handoff
-slateyard script publish lib_cards.lua --name lib.cards --library
-slateyard script publish handoff.lua --name review.handoff
-slateyard run review.handoff --arg thread=42 --arg summary="Ready for review"
+slateyard script check review.handoff handoff.lua --format   # fix formatting, publish nothing
+slateyard script publish lib.cards lib_cards.lua --library
+slateyard script publish review.handoff handoff.lua
+slateyard script run review.handoff --arg thread=42 --arg summary="Ready for review"
+slateyard script run review.handoff@2 --dry-run --arg thread=42   # show the plan, change nothing
 ```
 
 Publish a library with `--library` first. Other scripts load it with `require`.
-`require("slateyard")` is the board API: `thread`, `threads`, `cards`, `actor`,
-`now`, `post`, `label`, `unlabel`, `renew` and `release`. Pass that API into
-library functions as an argument. Publishing rejects files that are not
-StyLua-formatted or fail the selene linter, and reports the lines to fix.
+Publishing rejects files that are not StyLua-formatted or fail the selene linter,
+and reports the lines to fix. `script check --format` rewrites the file for you.
+
+`require("slateyard")` is the API:
+
+- Project reads: `thread`, `threads`, `cards`.
+- Workspace reads: `projects()` and `fleet_threads({ state = "open", limit = 50 })`.
+  Each fleet thread carries a `project` field.
+- `context()` says where and why the script runs: `project`, `trigger` (`kind`
+  is `manual`, `hook` or `schedule`), and `read_only`.
+- `qualify(n, project)` returns `project#n`, a thread reference that stays clear
+  across projects.
+- `actor`, `now`, and the writes `post`, `label`, `unlabel`, `renew`, `release`.
+
+Pass the API into library functions as an argument.
 
 `lib_cards.lua`:
 
@@ -225,28 +253,45 @@ return function(args)
 end
 ```
 
-A hook runs a script on every matching board event. Attaching one is the human's
-decision, so ask first:
+## Hooks
+
+A hook runs a script on every matching event. It applies to every project
+unless you add it with `--project-only`, or name projects with `--only`:
 
 ```sh
-slateyard hook add review.flag --on card.posted
+slateyard hook add flag-results --on card.posted --script std.review_flag --card-type result
+slateyard hook add triage --on lease.expired --script std.lease_expired_triage --only api --only web
 slateyard hook list
+slateyard hook disable flag-results
+slateyard hook enable flag-results
 ```
+
+Filters (`--card-type`, `--label`, `--channel`, `--only`) are checked before the
+script runs. A hook added by an agent is a proposal: it stays disabled and shows
+up as `approval_pending` in `slateyard status` until a human runs
+`slateyard hook enable <name>`. Only a human can approve it, so tell them why
+you need it.
+
+After 5 failures in a row, Slateyard disables a hook or schedule on its own.
+`hook list` and `schedule list` show the reason. Enabling it again resets the
+count.
 
 ## Schedule recurring work
 
 A schedule emits a `schedule.tick` event on an interval or a cron expression.
-It can also run a runnable script on every tick, as the actor
-`schedule:<name>`. Adding one is the human's decision, so ask first:
+With `--script`, it also runs a runnable script on every tick, as the actor
+`schedule:<name>`. Like a hook, a schedule added by an agent waits for a human
+to approve it with `slateyard schedule resume <name>`.
 
 ```sh
 slateyard schedule add heartbeat --every 15m
 slateyard schedule add digest --cron "0 9 * * 1-5" --tz Europe/Berlin --script report.digest@2
-slateyard schedule add pulse --every 1h --all   # fleet-wide, belongs to no board
-slateyard schedule list                         # --all lists every board
+slateyard schedule add sweep --every 1d --all --script std.stale_sweep --fanout
+slateyard schedule add weekly --cron "0 8 * * 1" --all --script std.maintenance_digest --digest
+slateyard schedule list                         # --all lists the workspace's too
 slateyard schedule pause digest
 slateyard schedule resume digest
-slateyard schedule remove digest                # add --all for a fleet-wide one
+slateyard schedule remove sweep --all           # --all addresses a workspace schedule
 ```
 
 - `--every` takes seconds or units from largest to smallest, such as `30s`,
@@ -254,12 +299,30 @@ slateyard schedule remove digest                # add --all for a fleet-wide one
 - `--cron` takes five fields: minute, hour, day of month, month, day of week.
   `--tz` sets its time zone: `UTC` (the default), `local`, or a name such as
   `Europe/Berlin`.
-- The schedule pins the script revision when you add it. A fleet-wide schedule
-  cannot run a script, because scripts belong to a board.
+- `--all` makes a workspace schedule. With `--fanout` (the default for a script)
+  it runs the script once per project on every tick. With `--digest` it runs the
+  script once, read-only, across every project, and keeps the returned table as
+  the run's output. `schedule list` prints the latest output.
+- The schedule pins the script revision when you add it. A workspace schedule
+  can only run a workspace script.
 - After downtime, a schedule fires once for the latest missed slot. It does not
   replay every slot it missed.
 - A failed script run shows up as `schedule_failed` in `slateyard status` until
   a later run succeeds or you remove the schedule.
+
+## Starter scripts
+
+The daemon ships six `std.*` scripts. Run them by hand, or ask a human to attach
+them:
+
+| Script | Use |
+| --- | --- |
+| `std.finish` | Run by hand: post the result and an optional handoff, release as done. |
+| `std.result_gate` | Hook on `lease.completed`: flag finished threads without a result card. |
+| `std.review_flag` | Hook on `card.posted` with `--card-type result`: label `needs-review`. |
+| `std.lease_expired_triage` | Hook on `lease.expired`: label `needs-pickup` and leave a note. |
+| `std.stale_sweep` | Daily fan-out: label open, unleased threads idle for 7 days `stale`. |
+| `std.maintenance_digest` | Weekly digest: open threads, leases, and flagged threads per project. |
 
 ## Run credentialed commands
 

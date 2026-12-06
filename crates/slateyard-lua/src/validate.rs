@@ -147,6 +147,42 @@ pub fn validate_package_name(name: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// Prefix of a project-local package address (`local:<name>`).
+pub const LOCAL_PREFIX: &str = "local:";
+
+/// Check a package address as written in `require(...)`: a workspace package name, or
+/// `local:` followed by a project-local package name.
+///
+/// # Errors
+/// Returns [`ValidationError::InvalidName`] naming the broken rule.
+pub fn validate_package_address(address: &str) -> Result<(), ValidationError> {
+    validate_package_name(address.strip_prefix(LOCAL_PREFIX).unwrap_or(address))
+}
+
+/// Format `source` with `StyLua` (Lua 5.4, default settings), as publish checks expect.
+///
+/// # Errors
+/// Returns [`ValidationError::LintFailed`] with one diagnostic when `StyLua` cannot parse
+/// the source.
+pub fn format_lua(source: &str) -> Result<String, ValidationError> {
+    stylua_lib::format_code(
+        source,
+        stylua_config(),
+        None,
+        stylua_lib::OutputVerification::None,
+    )
+    .map_err(|error| ValidationError::LintFailed {
+        diagnostics: vec![diagnostic(1, 1, "stylua", "error", error.to_string())],
+    })
+}
+
+fn stylua_config() -> stylua_lib::Config {
+    stylua_lib::Config {
+        syntax: stylua_lib::LuaVersion::Lua54,
+        ..stylua_lib::Config::default()
+    }
+}
+
 /// SHA-256 hex digest of the exact UTF-8 source bytes.
 #[must_use]
 pub fn source_digest(source: &str) -> String {
@@ -188,15 +224,15 @@ pub fn validate_package(name: &str, source: &str) -> Result<ValidatedPackage, Va
 /// Returns no diagnostics when the source is already formatted.
 #[must_use]
 pub fn check_format(source: &str) -> Vec<ScriptDiagnostic> {
-    let config = stylua_lib::Config {
-        syntax: stylua_lib::LuaVersion::Lua54,
-        ..stylua_lib::Config::default()
+    let formatted = match stylua_lib::format_code(
+        source,
+        stylua_config(),
+        None,
+        stylua_lib::OutputVerification::None,
+    ) {
+        Ok(formatted) => formatted,
+        Err(error) => return vec![diagnostic(1, 1, "stylua", "error", error.to_string())],
     };
-    let formatted =
-        match stylua_lib::format_code(source, config, None, stylua_lib::OutputVerification::None) {
-            Ok(formatted) => formatted,
-            Err(error) => return vec![diagnostic(1, 1, "stylua", "error", error.to_string())],
-        };
     if formatted == source {
         return Vec::new();
     }
@@ -216,7 +252,7 @@ pub fn check_format(source: &str) -> Vec<ScriptDiagnostic> {
                     .count()
                     .saturating_add(1);
                 let message = format!(
-                    "source is not StyLua-formatted; expected this line to read {b:?} (run `stylua` before publishing)"
+                    "source is not StyLua-formatted; expected this line to read {b:?} (run `slateyard script check --format` or `stylua`)"
                 );
                 return vec![diagnostic(line, to_u32(col), "stylua", "error", message)];
             }
@@ -274,8 +310,11 @@ impl ModuleRequest<'_> {
 /// A published package revision returned by a dependency resolver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedModule {
-    /// Package name.
+    /// Package address as written in `require(...)`.
     pub name: String,
+    /// Exact revision ID, recorded in the lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_id: Option<slateyard_model::ScriptRevisionId>,
     /// Revision number to lock.
     pub revision: u32,
     /// Digest recorded for that revision.
@@ -345,6 +384,7 @@ where
             name: name.clone(),
             revision: module.revision,
             digest: module.digest,
+            revision_id: module.revision_id,
         });
         graph.modules.insert(name, module.source);
     }
@@ -578,7 +618,7 @@ impl RequireCollector<'_> {
         if name == HOST_MODULE {
             return;
         }
-        if let Err(error) = validate_package_name(&name) {
+        if let Err(error) = validate_package_address(&name) {
             self.report(literal, "invalid_require", error.to_string());
             return;
         }

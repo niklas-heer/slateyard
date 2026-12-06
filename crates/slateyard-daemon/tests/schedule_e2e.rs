@@ -17,10 +17,10 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use slateyard_api::Response;
 use slateyard_client::{InitBoardParams, ListEventsParams, ScheduleList, SlateyardClient};
-use slateyard_model::{BoardEvent, ScheduleSpec, ThreadState};
+use slateyard_model::{APPROVAL_APPROVED, APPROVAL_PENDING, BoardEvent, ScheduleSpec, ThreadState};
 
 use support::{Harness, POLL, cli_binary, deadline, lua_worker_path, path_str, thread_number};
 
@@ -67,23 +67,18 @@ fn init_board(client: &SlateyardClient, name: &str) {
         .expect("init board");
 }
 
+/// Publish a workspace script, or a project-local one on `board` with `--project-only`.
 fn publish(harness: &Harness, cli: &Path, board: &str, name: &str, source: &str) {
     let root = harness.root();
-    let path = root.join(format!("{name}.lua"));
+    let (flag, file) = name
+        .strip_prefix("local:")
+        .map_or((None, name), |local| (Some("--project-only"), local));
+    let path = root.join(format!("{file}.lua"));
     fs::write(&path, source).expect("write script");
-    harness.cli(
-        cli,
-        &root,
-        &[
-            "--board",
-            board,
-            "script",
-            "publish",
-            &path_str(&path),
-            "--name",
-            name,
-        ],
-    );
+    let path = path_str(&path);
+    let mut args = vec!["--board", board, "script", "publish", file, path.as_str()];
+    args.extend(flag);
+    harness.cli(cli, &root, &args);
 }
 
 /// Run the CLI expecting failure; return the stderr JSON error.
@@ -167,6 +162,35 @@ fn interval_ticks_wake_board_and_fleet_waiters_and_obey_pause_and_remove() {
     assert_eq!(schedule.board, None);
     assert_eq!(schedule.spec, ScheduleSpec::Every { seconds: 1 });
     assert_eq!(schedule.approved_by, "carol");
+    // An agent only proposes a schedule; it stays paused until an operator resumes it.
+    assert_eq!(
+        (schedule.approval_status.as_str(), schedule.enabled),
+        (APPROVAL_PENDING, false)
+    );
+    let denied = cli_failure(
+        &harness,
+        &cli,
+        &[
+            "--agent",
+            "carol",
+            "schedule",
+            "resume",
+            "heartbeat",
+            "--all",
+        ],
+    );
+    assert_eq!(denied["code"], "permission_denied", "{denied}");
+    let Response::Schedule { schedule } = harness.cli(
+        &cli,
+        &harness.root(),
+        &["schedule", "resume", "heartbeat", "--all"],
+    ) else {
+        panic!("schedule resume did not return a schedule");
+    };
+    assert_eq!(
+        (schedule.approval_status.as_str(), schedule.enabled),
+        (APPROVAL_APPROVED, true)
+    );
     let fleet_tick = wait_event(
         &harness,
         &cli,
@@ -388,20 +412,28 @@ fn scheduled_scripts_mutate_the_board_and_failures_need_attention() {
         .expect("create thread");
     publish(&harness, &cli, "ops", "stamp", STAMP);
     publish(&harness, &cli, "ops", "explode", EXPLODE);
+    publish(&harness, &cli, "ops", "local:tidy", STAMP);
 
-    // Scripts are board-scoped, so a fleet-wide schedule cannot run one.
+    // A project-local script belongs to one project, so a workspace schedule cannot run it.
     let error = cli_failure(
         &harness,
         &cli,
         &[
-            "schedule", "add", "x", "--every", "1s", "--all", "--script", "stamp",
+            "schedule",
+            "add",
+            "x",
+            "--every",
+            "1s",
+            "--all",
+            "--script",
+            "local:tidy",
         ],
     );
     assert_eq!(error["code"], "invalid_input");
     assert!(
         error["message"]
             .as_str()
-            .is_some_and(|message| message.contains("board-scoped")),
+            .is_some_and(|message| message.contains("project-local")),
         "{error}"
     );
 
@@ -490,7 +522,7 @@ fn scheduled_scripts_mutate_the_board_and_failures_need_attention() {
         .iter()
         .find(|item| item.kind == "schedule_failed")
         .unwrap_or_else(|| panic!("no schedule_failed item: {:?}", status.attention));
-    assert_eq!(item.board, "ops");
+    assert_eq!(item.board.as_deref(), Some("ops"));
     assert!(item.summary.contains("boom"), "{item:?}");
 
     // Pausing and removing quiets the schedules; a removed one leaves Attention.
@@ -541,4 +573,175 @@ fn scheduled_scripts_mutate_the_board_and_failures_need_attention() {
     boards.sort_unstable();
     assert_eq!(boards, ["ops", "web"]);
     harness.stop_daemon();
+}
+
+/// Reports every project's open thread count; read-only.
+const DIGEST: &str = r#"local slateyard = require("slateyard")
+
+return function()
+	local counts = {}
+	for _, project in ipairs(slateyard.projects()) do
+		counts[project.name] = 0
+	end
+	for _, thread in ipairs(slateyard.fleet_threads({ state = "open" })) do
+		counts[thread.project] = counts[thread.project] + 1
+	end
+	return { open = counts, project = slateyard.context().project or "none" }
+end
+"#;
+
+/// Tries to write from a digest.
+const WRITING_DIGEST: &str = r#"local slateyard = require("slateyard")
+
+return function()
+	slateyard.post(1, "note", { text = "digests cannot write" })
+end
+"#;
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the fan-out, digest, and read-only failure story reads best in order"
+)]
+fn workspace_schedules_fan_out_per_project_and_digests_keep_their_output() {
+    let Some(cli) = binaries() else {
+        return;
+    };
+    let mut harness = Harness::new();
+    harness.spawn_daemon();
+    let client = harness.client();
+    for project in ["alpha", "beta"] {
+        init_board(&client, project);
+        client
+            .create_thread(project, "general", "Nightly report", Vec::new())
+            .expect("create thread");
+    }
+    client
+        .create_thread("beta", "general", "Second task", Vec::new())
+        .expect("create thread");
+    publish(&harness, &cli, "alpha", "stamp", STAMP);
+    publish(&harness, &cli, "alpha", "census", DIGEST);
+    publish(&harness, &cli, "alpha", "scribble", WRITING_DIGEST);
+
+    // A workspace fan-out runs the script once per project per tick, on that project.
+    let Response::Schedule { schedule: fanout } = harness.cli(
+        &cli,
+        &harness.root(),
+        &[
+            "schedule", "add", "stamp", "--every", "1s", "--all", "--script", "stamp", "--fanout",
+        ],
+    ) else {
+        panic!("schedule add did not return a schedule");
+    };
+    assert_eq!(fanout.board, None);
+    let list = wait_for_schedules(&client, |list| {
+        ["alpha", "beta"].iter().all(|project| {
+            list.recent_runs.iter().any(|run| {
+                run.schedule_id == fanout.id
+                    && run.status == "succeeded"
+                    && run.board.as_deref() == Some(*project)
+            })
+        })
+    });
+    let first = list
+        .recent_runs
+        .iter()
+        .find(|run| run.schedule_id == fanout.id && run.status == "succeeded")
+        .expect("succeeded run");
+    let slot_runs = list
+        .recent_runs
+        .iter()
+        .filter(|run| (&run.schedule_id, run.tick_slot_ms) == (&fanout.id, first.tick_slot_ms))
+        .count();
+    assert_eq!(slot_runs, 2, "one run per project per slot");
+    for project in ["alpha", "beta"] {
+        let cards = client
+            .get_thread(project, thread_number(1))
+            .expect("get thread")
+            .cards;
+        assert!(
+            cards.iter().any(|card| card.actor == "schedule:stamp"),
+            "{project}: {cards:?}"
+        );
+    }
+    harness.cli(
+        &cli,
+        &harness.root(),
+        &["schedule", "remove", "stamp", "--all"],
+    );
+
+    // A workspace digest runs once, reads every project, and keeps its result.
+    let Response::Schedule { schedule: digest } = harness.cli(
+        &cli,
+        &harness.root(),
+        &[
+            "schedule", "add", "census", "--every", "1s", "--all", "--script", "census", "--digest",
+        ],
+    ) else {
+        panic!("schedule add did not return a schedule");
+    };
+    let list = wait_for_schedules(&client, |list| {
+        list.recent_runs
+            .iter()
+            .any(|run| run.schedule_id == digest.id && run.status == "succeeded")
+    });
+    let run = list
+        .recent_runs
+        .iter()
+        .find(|run| run.schedule_id == digest.id && run.status == "succeeded")
+        .expect("digest run");
+    assert_eq!(run.board, None);
+    assert_eq!(run.mutations_applied, 0);
+    assert_eq!(
+        run.output,
+        Some(json!({"open": {"alpha": 1, "beta": 2}, "project": "none"}))
+    );
+
+    // A digest that tries to write fails and asks a human for attention.
+    let Response::Schedule { schedule: scribble } = harness.cli(
+        &cli,
+        &harness.root(),
+        &[
+            "schedule", "add", "scribble", "--every", "1s", "--all", "--script", "scribble",
+            "--digest",
+        ],
+    ) else {
+        panic!("schedule add did not return a schedule");
+    };
+    let list = wait_for_schedules(&client, |list| {
+        list.recent_runs
+            .iter()
+            .any(|run| run.schedule_id == scribble.id && run.status == "failed")
+    });
+    let failed = list
+        .recent_runs
+        .iter()
+        .find(|run| run.schedule_id == scribble.id && run.status == "failed")
+        .expect("failed digest");
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("read-only")),
+        "{failed:?}"
+    );
+    let status = client.status(None).expect("status");
+    assert!(
+        status
+            .attention
+            .iter()
+            .any(|item| item.kind == "schedule_failed" && item.summary.contains("scribble")),
+        "{:?}",
+        status.attention
+    );
+    harness.cli(
+        &cli,
+        &harness.root(),
+        &["schedule", "remove", "scribble", "--all"],
+    );
+    harness.cli(
+        &cli,
+        &harness.root(),
+        &["schedule", "remove", "census", "--all"],
+    );
 }

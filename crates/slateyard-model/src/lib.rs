@@ -268,6 +268,9 @@ pub enum ErrorCode {
     LintFailed,
     /// Lua script failed at runtime or exceeded a sandbox limit.
     ScriptError,
+    /// The caller is not allowed to perform this operation (for example, an agent trying to
+    /// approve its own pending hook or schedule).
+    PermissionDenied,
 }
 
 impl ErrorCode {
@@ -275,7 +278,10 @@ impl ErrorCode {
     #[must_use]
     pub const fn exit_code(self) -> u8 {
         match self {
-            Self::InvalidInput | Self::SchemaValidation | Self::LintFailed => 2,
+            Self::InvalidInput
+            | Self::SchemaValidation
+            | Self::LintFailed
+            | Self::PermissionDenied => 2,
             Self::LeaseHeld
             | Self::LeaseExpired
             | Self::LeaseStale
@@ -791,14 +797,30 @@ pub struct ScriptDiagnostic {
     pub message: String,
 }
 
-/// Named Lua package on a board; its source lives in immutable revisions.
+/// Prefix that addresses a project-local package (for example, `local:helper`).
+///
+/// A bare name always means a workspace-shared package, so a project-local package can
+/// never silently shadow shared code.
+pub const LOCAL_SCRIPT_PREFIX: &str = "local:";
+
+/// Prefix of the built-in starter packages the daemon seeds. Nobody else may publish into it.
+pub const STD_SCRIPT_PREFIX: &str = "std.";
+
+/// Named Lua package; its source lives in immutable revisions.
+///
+/// A package is either workspace-shared (`board_id: None`, addressed by its bare name) or
+/// local to one project (`board_id: Some(..)`, addressed as `local:<name>` from that project).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptPackage {
     /// Package identifier.
     pub id: ScriptId,
-    /// Owning board.
-    pub board_id: BoardId,
-    /// Package name (for example, `review.handoff`).
+    /// Owning project, or `None` for a workspace-shared package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_id: Option<BoardId>,
+    /// Owning project name, or `None` for a workspace-shared package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
+    /// Package name without any `local:` prefix (for example, `review.handoff`).
     pub name: String,
     /// Runnable entry point or importable library.
     pub kind: ScriptKind,
@@ -808,15 +830,33 @@ pub struct ScriptPackage {
     pub created_at_ms: i64,
 }
 
+impl ScriptPackage {
+    /// The name other scripts and commands use to address this package: the bare name for
+    /// a workspace package, or `local:<name>` for a project-local one.
+    #[must_use]
+    pub fn address(&self) -> String {
+        if self.board_id.is_some() {
+            format!("{LOCAL_SCRIPT_PREFIX}{}", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
 /// Exact package revision a dependent package was locked against.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockedDependency {
-    /// Dependency package name.
+    /// Dependency address as written in `require(...)`: a bare workspace name or
+    /// `local:<name>`.
     pub name: String,
     /// Locked revision number.
     pub revision: u32,
     /// SHA-256 hex digest of the locked revision source.
     pub digest: String,
+    /// Exact locked revision. Locks written before workspace packages existed have none and
+    /// are resolved by name inside the owning project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_id: Option<ScriptRevisionId>,
 }
 
 /// Immutable published revision of a Lua package.
@@ -844,28 +884,60 @@ pub struct ScriptRevision {
     pub created_at_ms: i64,
 }
 
+/// Approval state of an operator-approved hook or schedule: [`APPROVAL_APPROVED`] or
+/// [`APPROVAL_PENDING`].
+pub const APPROVAL_APPROVED: &str = "approved";
+
+/// A hook or schedule added by a non-operator (for example, an agent) waits in this state,
+/// disabled, until an operator enables it.
+pub const APPROVAL_PENDING: &str = "pending";
+
 /// Operator-approved binding of a pinned script revision to board events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hook {
     /// Hook identifier.
     pub id: HookId,
-    /// Owning board.
-    pub board_id: BoardId,
-    /// Unique hook name per board.
+    /// Owning project, or `None` for a workspace hook that listens on every project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_id: Option<BoardId>,
+    /// Owning project name, or `None` for a workspace hook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
+    /// Unique live hook name per project (or among workspace hooks).
     pub name: String,
-    /// Package name of the pinned script.
+    /// Projects a workspace hook is limited to (empty means every project).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub board_filter: Vec<String>,
+    /// Address of the pinned script (a workspace name or `local:<name>`).
     pub script_name: String,
     /// Pinned revision number.
     pub script_revision: u32,
+    /// Exact pinned revision.
+    pub script_revision_id: ScriptRevisionId,
     /// Digest of the pinned revision, checked before every run.
     pub script_digest: String,
     /// Event kind that triggers the hook (for example, `lease.released`).
     pub event_kind: String,
     /// Optional channel name the triggering event must match.
     pub channel_filter: Option<String>,
+    /// Only `card.posted` events whose `card_type` equals this, checked before any Lua runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_type_filter: Option<String>,
+    /// Only events whose payload `label` equals this, checked before any Lua runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_filter: Option<String>,
     /// Whether the hook currently runs.
     pub enabled: bool,
-    /// Operator who approved the hook.
+    /// [`APPROVAL_APPROVED`] or [`APPROVAL_PENDING`].
+    pub approval_status: String,
+    /// Failed runs since the last success; the hook disables itself at the circuit
+    /// breaker threshold.
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    /// Why the hook was disabled automatically, if it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+    /// Operator who approved the hook (or the agent that proposed it, while pending).
     pub approved_by: String,
     /// Creation timestamp (UTC epoch milliseconds).
     pub created_at_ms: i64,
@@ -973,6 +1045,33 @@ pub enum ScheduleSpec {
     },
 }
 
+/// How a schedule with a script runs on each tick.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleMode {
+    /// No script: the tick only emits `schedule.tick`.
+    #[default]
+    Event,
+    /// Run the pinned script once per project: the schedule's own project, or every
+    /// registered project for a workspace schedule.
+    ProjectFanout,
+    /// Run the pinned workspace script once, read-only, across every project, and keep its
+    /// JSON result as the run's output.
+    WorkspaceDigest,
+}
+
+impl ScheduleMode {
+    /// Stable database string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Event => "event",
+            Self::ProjectFanout => "project_fanout",
+            Self::WorkspaceDigest => "workspace_digest",
+        }
+    }
+}
+
 /// Operator-approved schedule that emits `schedule.tick` events and may run a pinned script.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schedule {
@@ -986,14 +1085,30 @@ pub struct Schedule {
     pub name: String,
     /// When the schedule fires.
     pub spec: ScheduleSpec,
-    /// Package name of the pinned runnable script, if any.
+    /// How the pinned script runs on each tick.
+    #[serde(default)]
+    pub mode: ScheduleMode,
+    /// Address of the pinned runnable script, if any.
     pub script_name: Option<String>,
     /// Pinned script revision, if any.
     pub script_revision: Option<u32>,
+    /// Exact pinned revision, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_revision_id: Option<ScriptRevisionId>,
     /// Digest of the pinned revision, checked before every run.
     pub script_digest: Option<String>,
     /// Whether the schedule currently fires.
     pub enabled: bool,
+    /// [`APPROVAL_APPROVED`] or [`APPROVAL_PENDING`].
+    #[serde(default = "approved")]
+    pub approval_status: String,
+    /// Failed ticks since the last success; the schedule disables itself at the circuit
+    /// breaker threshold.
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    /// Why the schedule was disabled automatically, if it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
     /// Next due time (UTC epoch milliseconds).
     pub next_run_at_ms: i64,
     /// Slot time of the last fired tick (UTC epoch milliseconds).
@@ -1002,19 +1117,29 @@ pub struct Schedule {
     pub last_run_status: Option<String>,
     /// Error of the last run when it failed.
     pub last_error: Option<String>,
-    /// Operator who approved the schedule.
+    /// Operator who approved the schedule (or the agent that proposed it, while pending).
     pub approved_by: String,
     /// Creation timestamp (UTC epoch milliseconds).
     pub created_at_ms: i64,
 }
 
-/// Record of one fired schedule tick.
+fn approved() -> String {
+    APPROVAL_APPROVED.to_owned()
+}
+
+/// Record of one fired schedule tick (one per project for a fan-out schedule).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleRun {
     /// Run identifier.
     pub id: ScheduleRunId,
     /// Schedule that fired.
     pub schedule_id: ScheduleId,
+    /// Project this run acts on (fan-out runs), or `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_id: Option<BoardId>,
+    /// Name of the project this run acts on, or `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
     /// Due slot the tick stands for (UTC epoch milliseconds).
     pub tick_slot_ms: i64,
     /// Sequence number of the `schedule.tick` event.
@@ -1025,9 +1150,124 @@ pub struct ScheduleRun {
     pub error: Option<String>,
     /// Number of mutations the pinned script committed.
     pub mutations_applied: u32,
+    /// JSON value the pinned script returned (for example, a workspace digest report).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<serde_json::Value>,
     /// Creation timestamp (UTC epoch milliseconds).
     pub created_at_ms: i64,
 }
+
+/// A thread together with the name of its project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetThread {
+    /// Board (project) name.
+    pub board: String,
+    /// Thread summary (including any active lease).
+    pub thread: Thread,
+}
+
+/// What a starter automation is: a script to run by hand, a hook, or a schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StarterKind {
+    /// A runnable an agent or person runs with `slateyard script run`.
+    Manual,
+    /// A hook template: enable it with `slateyard hook add`.
+    Hook,
+    /// A schedule template: enable it with `slateyard schedule add`.
+    Schedule,
+}
+
+/// Metadata of one built-in `std.*` starter package and how it is meant to be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct StarterAutomation {
+    /// Workspace package name (always `std.*`).
+    pub name: &'static str,
+    /// Short human title.
+    pub title: &'static str,
+    /// One-paragraph description.
+    pub description: &'static str,
+    /// How the package is meant to run.
+    pub kind: StarterKind,
+    /// Recommended hook trigger, for hook templates.
+    pub event_kind: Option<&'static str>,
+    /// Recommended `card_type` pre-filter, for hook templates on `card.posted`.
+    pub card_type_filter: Option<&'static str>,
+    /// Recommended cron expression, for schedule templates.
+    pub cron: Option<&'static str>,
+    /// Recommended schedule mode, for schedule templates.
+    pub schedule_mode: Option<ScheduleMode>,
+}
+
+/// The built-in starter catalog, in recommended order. The daemon seeds one immutable
+/// workspace package per entry at startup.
+pub const STARTER_AUTOMATIONS: &[StarterAutomation] = &[
+    StarterAutomation {
+        name: "std.finish",
+        title: "Finish a thread",
+        description: "Post a result card, an optional handoff card, and release the lease as \
+                      done in one atomic transaction using the caller's lease proof.",
+        kind: StarterKind::Manual,
+        event_kind: None,
+        card_type_filter: None,
+        cron: None,
+        schedule_mode: None,
+    },
+    StarterAutomation {
+        name: "std.result_gate",
+        title: "Flag completions without a result",
+        description: "When a lease completes, label the thread missing-result and leave a note \
+                      if nobody recorded a result card.",
+        kind: StarterKind::Hook,
+        event_kind: Some("lease.completed"),
+        card_type_filter: None,
+        cron: None,
+        schedule_mode: None,
+    },
+    StarterAutomation {
+        name: "std.review_flag",
+        title: "Request review for results",
+        description: "When a result card is posted, label its thread needs-review (once).",
+        kind: StarterKind::Hook,
+        event_kind: Some("card.posted"),
+        card_type_filter: Some("result"),
+        cron: None,
+        schedule_mode: None,
+    },
+    StarterAutomation {
+        name: "std.lease_expired_triage",
+        title: "Triage expired leases",
+        description: "When a lease expires, label the thread needs-pickup and summarize the \
+                      expired attempt so the next agent can resume cleanly.",
+        kind: StarterKind::Hook,
+        event_kind: Some("lease.expired"),
+        card_type_filter: None,
+        cron: None,
+        schedule_mode: None,
+    },
+    StarterAutomation {
+        name: "std.stale_sweep",
+        title: "Sweep stale threads",
+        description: "Every day, label open, unleased threads untouched for a week as stale, in \
+                      every project.",
+        kind: StarterKind::Schedule,
+        event_kind: None,
+        card_type_filter: None,
+        cron: Some("0 9 * * *"),
+        schedule_mode: Some(ScheduleMode::ProjectFanout),
+    },
+    StarterAutomation {
+        name: "std.maintenance_digest",
+        title: "Weekly maintenance digest",
+        description: "Every week, read every project and report open threads, active leases, \
+                      and threads that need review, pickup, or a result.",
+        kind: StarterKind::Schedule,
+        event_kind: None,
+        card_type_filter: None,
+        cron: Some("0 8 * * 1"),
+        schedule_mode: Some(ScheduleMode::WorkspaceDigest),
+    },
+];
 
 /// Board mutation proposed by a Lua script, validated and committed by the daemon.
 ///

@@ -14,7 +14,9 @@ use mlua::{
     Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt as _, Scope, StdLib, Table, Value, VmState,
 };
 use serde::{Deserialize, Serialize};
-use slateyard_model::{Card, ProposedMutation, ScriptPlan, Thread, ThreadNumber, ThreadState};
+use slateyard_model::{
+    Board, Card, FleetThread, ProposedMutation, ScriptPlan, Thread, ThreadNumber, ThreadState,
+};
 
 use crate::{HOST_MODULE, LuaRuntimeError, REMOVED_GLOBALS};
 
@@ -56,6 +58,15 @@ pub enum SnapshotQuery {
         /// Maximum number of cards.
         limit: Option<u32>,
     },
+    /// Every registered project.
+    Projects,
+    /// Threads across every project, most recently updated first.
+    FleetThreads {
+        /// Lifecycle state.
+        state: Option<ThreadState>,
+        /// Maximum number of threads.
+        limit: Option<u32>,
+    },
 }
 
 /// Answer to a [`SnapshotQuery`].
@@ -68,6 +79,10 @@ pub enum SnapshotReply {
     Threads(Vec<Thread>),
     /// Card list.
     Cards(Vec<Card>),
+    /// Project list.
+    Projects(Vec<Board>),
+    /// Threads across projects.
+    FleetThreads(Vec<FleetThread>),
     /// The query was understood but could not be answered; raised as a Lua error.
     Error(String),
 }
@@ -108,6 +123,36 @@ impl Default for ExecutionLimits {
     }
 }
 
+/// What started a script run, as `slateyard.context().trigger` reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerContext {
+    /// `manual`, `hook`, or `schedule`.
+    pub kind: String,
+    /// Hook or schedule name, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Kind of the triggering event (`card.posted`, `schedule.tick`, and so on), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_kind: Option<String>,
+    /// Schedule mode (`project_fanout` or `workspace_digest`), for scheduled runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// Where and why a script runs, as `slateyard.context()` reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptContext {
+    /// Project the run acts on, or `None` for a workspace digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// What started the run.
+    #[serde(default)]
+    pub trigger: TriggerContext,
+    /// Whether write functions are disabled (workspace digests).
+    #[serde(default)]
+    pub read_only: bool,
+}
+
 /// Everything one script run needs besides snapshot reads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionContext {
@@ -125,6 +170,9 @@ pub struct ExecutionContext {
     pub input: serde_json::Value,
     /// Resource limits.
     pub limits: ExecutionLimits,
+    /// Project, trigger, and read-only flag of the run.
+    #[serde(default)]
+    pub context: ScriptContext,
 }
 
 /// Mutable per-run state shared by the hook and host functions through Lua app data.
@@ -304,7 +352,11 @@ fn install_host<'scope, 'env: 'scope>(
 ) -> mlua::Result<()> {
     let api = lua.create_table()?;
     install_reads(&api, scope, ctx, reader)?;
+    install_fleet_reads(&api, scope, ctx, reader)?;
     install_writes(lua, &api)?;
+    if ctx.context.read_only {
+        disable_writes(lua, &api)?;
+    }
     lua.globals().raw_set(HOST_MODULE, api.clone())?;
     install_require(lua, scope, ctx, api)
 }
@@ -356,6 +408,123 @@ fn install_reads<'scope, 'env: 'scope>(
         scope.create_function(move |_, ()| Ok(ctx.actor.clone()))?,
     )?;
     api.raw_set("now", scope.create_function(move |_, ()| Ok(ctx.now_ms))?)
+}
+
+/// Context and workspace reads: `context`, `qualify`, `projects`, `fleet_threads`.
+fn install_fleet_reads<'scope, 'env: 'scope>(
+    api: &Table,
+    scope: &'scope Scope<'scope, 'env>,
+    ctx: &'env ExecutionContext,
+    reader: &'env dyn SnapshotReader,
+) -> mlua::Result<()> {
+    api.raw_set(
+        "context",
+        scope.create_function(move |lua, ()| {
+            let context = serde_json::json!({
+                "project": ctx.context.project,
+                "trigger": ctx.context.trigger,
+                "actor": ctx.actor,
+                "now_ms": ctx.now_ms,
+                "read_only": ctx.context.read_only,
+            });
+            lua.to_value_with(&context, serialize_options())
+        })?,
+    )?;
+    api.raw_set(
+        "qualify",
+        scope.create_function(move |_, (id, project): (u64, Option<String>)| {
+            let number = thread_number(id)?;
+            let project = project
+                .or_else(|| ctx.context.project.clone())
+                .ok_or_else(|| {
+                    mlua::Error::runtime(
+                        "slateyard.qualify: this run has no project; pass one as the second \
+                         argument",
+                    )
+                })?;
+            Ok(format!("{project}#{number}"))
+        })?,
+    )?;
+    api.raw_set(
+        "projects",
+        scope.create_function(
+            move |lua, ()| match ask(lua, reader, SnapshotQuery::Projects)? {
+                SnapshotReply::Projects(projects) => {
+                    let projects: Vec<_> = projects
+                        .into_iter()
+                        .map(|board| {
+                            serde_json::json!({
+                                "name": board.name,
+                                "repo_root": board.repo_root,
+                                "created_at_ms": board.created_at_ms,
+                            })
+                        })
+                        .collect();
+                    lua.to_value_with(&projects, serialize_options())
+                }
+                other => unexpected(&other),
+            },
+        )?,
+    )?;
+    api.raw_set(
+        "fleet_threads",
+        scope.create_function(move |lua, filter: Option<Table>| {
+            let query = fleet_threads_query(filter)?;
+            match ask(lua, reader, query)? {
+                SnapshotReply::FleetThreads(threads) => {
+                    let threads: Vec<_> = threads
+                        .into_iter()
+                        .map(|item| {
+                            let mut thread = serde_json::to_value(&item.thread)
+                                .unwrap_or(serde_json::Value::Null);
+                            if let Some(fields) = thread.as_object_mut() {
+                                fields.insert("project".to_owned(), item.board.into());
+                            }
+                            thread
+                        })
+                        .collect();
+                    lua.to_value_with(&threads, serialize_options())
+                }
+                other => unexpected(&other),
+            }
+        })?,
+    )
+}
+
+fn fleet_threads_query(filter: Option<Table>) -> mlua::Result<SnapshotQuery> {
+    let Some(filter) = filter else {
+        return Ok(SnapshotQuery::FleetThreads {
+            state: None,
+            limit: None,
+        });
+    };
+    check_keys(&filter, "slateyard.fleet_threads", &["state", "limit"])?;
+    let state: Option<String> = filter.raw_get("state")?;
+    Ok(SnapshotQuery::FleetThreads {
+        state: state.as_deref().map(parse_state).transpose()?,
+        limit: filter.raw_get("limit")?,
+    })
+}
+
+/// Names of the host functions that propose mutations.
+const WRITE_FUNCTIONS: &[&str] = &["post", "label", "unlabel", "renew", "release"];
+
+/// Replace every write function with one that fails: a read-only run (a workspace digest)
+/// reports instead of acting.
+fn disable_writes(lua: &Lua, api: &Table) -> mlua::Result<()> {
+    for name in WRITE_FUNCTIONS {
+        let message = format!(
+            "slateyard.{name}: this run is read-only (a workspace digest reports, it does not \
+             change projects); return the findings instead"
+        );
+        api.raw_set(
+            *name,
+            lua.create_function(move |_, _: mlua::MultiValue| -> mlua::Result<()> {
+                Err(mlua::Error::runtime(message.clone()))
+            })?,
+        )?;
+    }
+    Ok(())
 }
 
 fn threads_query(filter: Option<Table>) -> mlua::Result<SnapshotQuery> {

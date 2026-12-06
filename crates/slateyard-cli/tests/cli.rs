@@ -1533,6 +1533,8 @@ fn ran() -> Result<Response, ApiError> {
             mutations: Vec::new(),
         },
         cards_posted: Vec::new(),
+        mutations_applied: 0,
+        dry_run: false,
     })
 }
 
@@ -1585,6 +1587,7 @@ fn run_types_its_arguments_and_uses_the_worktree_proof() {
             revision: None,
             args: json!({"reviewer": "bob", "thread": 42, "ok": true, "summary": "all done"}),
             proof: Some(proof(42)),
+            dry_run: false,
         }
     );
     assert_eq!(requests[0].actor.as_deref(), Some("claude-1"));
@@ -1616,15 +1619,26 @@ fn script_publish_reads_the_file_and_hook_add_names_the_hook() {
         Ok(Response::Hook {
             hook: slateyard_model::Hook {
                 id: slateyard_model::HookId::new("01J00000000000000000000HK1").expect("hook id"),
-                board_id: BoardId::new("b1").expect("board id"),
-                name: "notify-card.posted".to_owned(),
+                board_id: None,
+                board: None,
+                name: "notify".to_owned(),
+                board_filter: vec!["app".to_owned()],
                 script_name: "notify".to_owned(),
                 script_revision: 1,
+                script_revision_id: slateyard_model::ScriptRevisionId::new(
+                    "01J00000000000000000000RV1",
+                )
+                .expect("revision id"),
                 script_digest: "0".repeat(64),
                 event_kind: "card.posted".to_owned(),
                 channel_filter: Some("ops".to_owned()),
-                enabled: true,
-                approved_by: "niklas".to_owned(),
+                card_type_filter: Some("result".to_owned()),
+                label_filter: None,
+                enabled: false,
+                approval_status: slateyard_model::APPROVAL_PENDING.to_owned(),
+                consecutive_failures: 0,
+                disabled_reason: None,
+                approved_by: "claude-1".to_owned(),
                 created_at_ms: 0,
             },
         }),
@@ -1635,43 +1649,58 @@ fn script_publish_reads_the_file_and_hook_add_names_the_hook() {
             "--json",
             "script",
             "publish",
-            "handoff.lua",
-            "--name",
             "review.handoff",
+            "handoff.lua",
             "--library",
         ])
         .exits(2);
     assert!(failed.stderr.contains(r#""line":1"#), "{failed:?}");
-    sandbox
+    let added = sandbox
         .run(&[
             "hook",
             "add",
             "notify",
             "--on",
             "card.posted",
+            "--script",
+            "notify",
+            "--card-type",
+            "result",
             "--channel",
             "ops",
+            "--only",
+            "app",
         ])
         .ok();
+    assert!(
+        added.stdout.contains(
+            "hook notify on (workspace) runs notify@1 on card.posted (projects app; channel ops; card type result) (proposed by claude-1; waits for an operator"
+        ),
+        "{added:?}"
+    );
     let requests = sandbox.requests();
     assert_eq!(
         requests[0].request,
         Request::PublishScript {
-            board: "app".to_owned(),
+            board: None,
             name: "review.handoff".to_owned(),
             kind: slateyard_model::ScriptKind::Library,
             source: "return 1\n".to_owned(),
+            format: false,
         }
     );
     assert_eq!(
         requests[1].request,
         Request::AddHook {
-            board: "app".to_owned(),
-            name: "notify-card.posted".to_owned(),
+            board: None,
+            name: "notify".to_owned(),
             script_name: "notify".to_owned(),
             script_revision: None,
             event_kind: "card.posted".to_owned(),
             channel_filter: Some("ops".to_owned()),
+            board_filter: vec!["app".to_owned()],
+            card_type_filter: Some("result".to_owned()),
+            label_filter: None,
         }
     );
 }
@@ -1687,10 +1716,15 @@ fn schedule(
         board: board.map(str::to_owned),
         name: name.to_owned(),
         spec,
+        mode: slateyard_model::ScheduleMode::Event,
         script_name: None,
         script_revision: None,
+        script_revision_id: None,
         script_digest: None,
         enabled: true,
+        approval_status: "approved".to_owned(),
+        consecutive_failures: 0,
+        disabled_reason: None,
         next_run_at_ms: 1_790_000_000_000,
         last_tick_at_ms: None,
         last_run_status: None,
@@ -1770,7 +1804,7 @@ fn schedule_commands_parse_intervals_and_scope_to_the_board_or_fleet() {
     let fleet = sandbox
         .run(&["schedule", "add", "digest", "--every", "30", "--all"])
         .ok();
-    assert!(fleet.stdout.contains("on * (fleet)"), "{fleet:?}");
+    assert!(fleet.stdout.contains("on (workspace)"), "{fleet:?}");
     let table = sandbox.run(&["schedule", "list"]).ok();
     assert!(table.stdout.contains("every 5400s"), "{table:?}");
     sandbox.run(&["--json", "schedule", "list", "--all"]).ok();
@@ -1796,6 +1830,7 @@ fn schedule_commands_parse_intervals_and_scope_to_the_board_or_fleet() {
                 timezone: None,
                 script_name: None,
                 script_revision: None,
+                mode: None,
             },
             Request::AddSchedule {
                 board: app(),
@@ -1805,6 +1840,7 @@ fn schedule_commands_parse_intervals_and_scope_to_the_board_or_fleet() {
                 timezone: Some("Europe/Berlin".to_owned()),
                 script_name: Some("report".to_owned()),
                 script_revision: Some(2),
+                mode: None,
             },
             Request::AddSchedule {
                 board: None,
@@ -1814,6 +1850,7 @@ fn schedule_commands_parse_intervals_and_scope_to_the_board_or_fleet() {
                 timezone: None,
                 script_name: None,
                 script_revision: None,
+                mode: None,
             },
             Request::ListSchedules {
                 board: app(),
@@ -1995,4 +2032,195 @@ fn latchrun_alias_add_passes_the_exact_argv_after_the_separator() {
             worktree_root_prefix: None,
         }
     );
+}
+
+#[test]
+fn script_check_formats_the_file_and_run_previews_a_pinned_revision() {
+    let preview = Ok(Response::ScriptRan {
+        name: "std.finish".to_owned(),
+        revision: 3,
+        plan: slateyard_model::ScriptPlan {
+            result: json!({"ok": true}),
+            mutations: Vec::new(),
+        },
+        cards_posted: Vec::new(),
+        mutations_applied: 0,
+        dry_run: true,
+    });
+    let sandbox = Sandbox::configured(vec![
+        Ok(Response::ScriptChecked {
+            name: "tidy".to_owned(),
+            digest: "a".repeat(64),
+            dependencies: vec!["std.util".to_owned()],
+            formatted: Some("return 1\n".to_owned()),
+        }),
+        preview,
+    ]);
+    let file = sandbox.write("tidy.lua", "return   1\n");
+    let checked = sandbox
+        .run(&["script", "check", "tidy", "tidy.lua", "--format"])
+        .ok();
+    assert!(checked.stdout.contains("formatted"), "{checked:?}");
+    assert!(
+        checked.stdout.contains("tidy passes every publish check"),
+        "{checked:?}"
+    );
+    assert!(checked.stdout.contains("requires: std.util"), "{checked:?}");
+    assert_eq!(fs::read_to_string(&file).expect("read"), "return 1\n");
+
+    let previewed = sandbox
+        .run(&[
+            "script",
+            "run",
+            "std.finish@3",
+            "--dry-run",
+            "--no-proof",
+            "--arg",
+            "thread=7",
+        ])
+        .ok();
+    assert!(previewed.stdout.contains("std.finish@3"), "{previewed:?}");
+    // A revision pinned twice is ambiguous.
+    sandbox
+        .run(&["script", "run", "std.finish@3", "--revision", "2"])
+        .exits(2);
+    sandbox.run(&["script", "run", "std.finish@0"]).exits(2);
+
+    let requests = sandbox.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].request,
+        Request::CheckScript {
+            name: "tidy".to_owned(),
+            source: "return   1\n".to_owned(),
+            format: true,
+        }
+    );
+    assert_eq!(
+        requests[1].request,
+        Request::RunScript {
+            board: "app".to_owned(),
+            name: "std.finish".to_owned(),
+            revision: Some(3),
+            args: json!({"thread": 7}),
+            proof: None,
+            dry_run: true,
+        }
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one request per hook and schedule scope"
+)]
+fn hook_and_schedule_scopes_default_to_the_workspace() {
+    let hooks = || {
+        Ok(Response::Hooks {
+            hooks: Vec::new(),
+            recent_runs: Vec::new(),
+        })
+    };
+    let every = slateyard_model::ScheduleSpec::Every { seconds: 3_600 };
+    let mut digest = schedule("digest", None, every.clone());
+    digest.mode = slateyard_model::ScheduleMode::WorkspaceDigest;
+    digest.script_name = Some("std.maintenance_digest".to_owned());
+    digest.script_revision = Some(1);
+    let mut sweep = schedule("sweep", None, every);
+    sweep.mode = slateyard_model::ScheduleMode::ProjectFanout;
+    sweep.script_name = Some("std.stale_sweep".to_owned());
+    sweep.script_revision = Some(1);
+    sweep.enabled = false;
+    sweep.approval_status = slateyard_model::APPROVAL_PENDING.to_owned();
+    sweep.approved_by = "claude-1".to_owned();
+    let sandbox = Sandbox::configured(vec![
+        hooks(),
+        Ok(Response::HookRemoved {
+            name: "notify".to_owned(),
+        }),
+        Ok(Response::Schedule { schedule: digest }),
+        Ok(Response::Schedule { schedule: sweep }),
+    ]);
+    sandbox.run(&["hook", "list", "--project-only"]).ok();
+    sandbox.run(&["hook", "remove", "notify"]).ok();
+    let digested = sandbox
+        .run(&[
+            "schedule",
+            "add",
+            "digest",
+            "--every",
+            "1h",
+            "--script",
+            "std.maintenance_digest",
+            "--digest",
+            "--all",
+        ])
+        .ok();
+    assert!(digested.stdout.contains("on (workspace)"), "{digested:?}");
+    let swept = sandbox
+        .run(&[
+            "schedule",
+            "add",
+            "sweep",
+            "--every",
+            "1h",
+            "--script",
+            "std.stale_sweep",
+            "--fanout",
+            "--all",
+        ])
+        .ok();
+    assert!(
+        swept
+            .stdout
+            .contains("an operator resumes it with `slateyard schedule resume sweep --all`"),
+        "{swept:?}"
+    );
+    // A digest reads every project, so it needs --all; both modes need a script.
+    sandbox
+        .run(&[
+            "schedule", "add", "d", "--every", "1h", "--script", "x", "--digest",
+        ])
+        .exits(2);
+    sandbox
+        .run(&["schedule", "add", "f", "--every", "1h", "--fanout", "--all"])
+        .exits(2);
+
+    let requests: Vec<_> = sandbox
+        .requests()
+        .into_iter()
+        .map(|envelope| envelope.request)
+        .collect();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        requests[0],
+        Request::ListHooks {
+            board: Some("app".to_owned())
+        }
+    );
+    assert_eq!(
+        requests[1],
+        Request::RemoveHook {
+            board: None,
+            name: "notify".to_owned()
+        }
+    );
+    let Request::AddSchedule {
+        board: None,
+        mode: Some(slateyard_model::ScheduleMode::WorkspaceDigest),
+        ..
+    } = &requests[2]
+    else {
+        panic!("expected a workspace digest, got {:?}", requests[2]);
+    };
+    let Request::AddSchedule {
+        board: None,
+        mode: Some(slateyard_model::ScheduleMode::ProjectFanout),
+        script_name: Some(script),
+        ..
+    } = &requests[3]
+    else {
+        panic!("expected a fan-out, got {:?}", requests[3]);
+    };
+    assert_eq!(script, "std.stale_sweep");
 }

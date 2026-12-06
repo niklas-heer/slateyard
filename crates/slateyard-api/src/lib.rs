@@ -4,10 +4,12 @@ use serde::{Deserialize, Serialize};
 use slateyard_model::{
     AttachSpec, AttemptId, Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, EventSeq, Hook,
     HookRun, InstanceId, LatchrunAliasRecord, LatchrunExecResult, LatchrunSessionInfo,
-    LeaseAttempt, LeaseProof, RequestId, RunnerKind, RunnerOptions, Schedule, ScheduleRun,
-    SchemaId, ScriptKind, ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle, SessionState,
-    Thread, ThreadNumber, ThreadState, WorktreeBinding,
+    LeaseAttempt, LeaseProof, RequestId, RunnerKind, RunnerOptions, Schedule, ScheduleMode,
+    ScheduleRun, SchemaId, ScriptKind, ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle,
+    SessionState, Thread, ThreadNumber, ThreadState, WorktreeBinding,
 };
+
+pub use slateyard_model::FleetThread;
 
 /// Wire protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -315,27 +317,46 @@ pub enum Request {
     },
     /// Gracefully stop the daemon (leaving running tmux sessions intact).
     Shutdown,
+    /// Check a Lua package without publishing it, optionally returning its `StyLua`
+    /// formatting.
+    CheckScript {
+        /// Package name the source would be published under.
+        name: String,
+        /// Lua 5.4 source.
+        source: String,
+        /// Format the source with `StyLua` before checking it.
+        #[serde(default)]
+        format: bool,
+    },
     /// Check and publish a new immutable Lua package revision.
     PublishScript {
-        /// Board name.
-        board: String,
-        /// Package name (for example, `review.handoff`).
+        /// Project for a project-local package (addressed as `local:<name>`), or `None` for
+        /// a workspace-shared package.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<String>,
+        /// Package name without any `local:` prefix (for example, `review.handoff`).
         name: String,
         /// Runnable entry point or importable library.
         kind: ScriptKind,
-        /// Lua 5.4 source, exactly as it should be stored.
+        /// Lua 5.4 source, exactly as it should be stored (after formatting with `format`).
         source: String,
+        /// Format the source with `StyLua` before checking, hashing, and publishing it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        format: bool,
     },
-    /// List the Lua packages published on a board.
+    /// List Lua packages: those visible from one project (workspace-shared plus its
+    /// project-local ones), or every package when `board` is `None`.
     ListScripts {
-        /// Board name.
-        board: String,
+        /// Project name, or `None` for every package.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<String>,
     },
     /// Fetch one package revision (the latest when `revision` is `None`).
     GetScript {
-        /// Board name.
-        board: String,
-        /// Package name.
+        /// Project context, needed to address a `local:<name>` package.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<String>,
+        /// Package address: a workspace name or `local:<name>`.
         name: String,
         /// Revision number, or `None` for the latest.
         #[serde(default)]
@@ -343,9 +364,9 @@ pub enum Request {
     },
     /// Run a runnable package and commit its proposed mutations atomically.
     RunScript {
-        /// Board name.
+        /// Project the script runs against.
         board: String,
-        /// Package name.
+        /// Package address: a workspace name or `local:<name>`.
         name: String,
         /// Revision number, or `None` for the latest.
         #[serde(default)]
@@ -356,14 +377,21 @@ pub enum Request {
         /// Optional lease proof for lease-guarded mutations on the proof's thread.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proof: Option<LeaseProof>,
+        /// Preview: run the script and check its plan, but commit nothing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dry_run: bool,
     },
     /// Approve a hook that runs a pinned runnable revision on matching board events.
+    ///
+    /// A hook added by anyone but an operator waits as `pending` (and disabled) until an
+    /// operator enables it.
     AddHook {
-        /// Board name.
-        board: String,
-        /// Unique hook name on the board.
+        /// Project name, or `None` for a workspace hook that listens on every project.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<String>,
+        /// Unique live hook name per project (or among workspace hooks).
         name: String,
-        /// Runnable package to run.
+        /// Runnable package address to run (a workspace name or `local:<name>`).
         script_name: String,
         /// Revision to pin, or `None` for the latest.
         #[serde(default)]
@@ -373,16 +401,39 @@ pub enum Request {
         /// Optional channel the triggering event must belong to.
         #[serde(default)]
         channel_filter: Option<String>,
+        /// Projects a workspace hook is limited to (empty means every project).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        board_filter: Vec<String>,
+        /// Only `card.posted` events with this `card_type` (checked before any Lua runs).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card_type_filter: Option<String>,
+        /// Only events whose payload `label` equals this (checked before any Lua runs).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label_filter: Option<String>,
     },
-    /// List a board's hooks and their recent runs.
+    /// List hooks and their recent runs: those of one project, or every hook (workspace and
+    /// all projects) when `board` is `None`.
     ListHooks {
-        /// Board name.
-        board: String,
+        /// Project name, or `None` for every hook.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<String>,
+    },
+    /// Enable or disable a hook. Only an operator may enable (approve) a pending hook;
+    /// enabling resets its failure count.
+    SetHookEnabled {
+        /// Project name, or `None` for a workspace hook.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<String>,
+        /// Hook name.
+        name: String,
+        /// `true` enables (and approves), `false` disables.
+        enabled: bool,
     },
     /// Remove a hook so it no longer runs.
     RemoveHook {
-        /// Board name.
-        board: String,
+        /// Project name, or `None` for a workspace hook.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<String>,
         /// Hook name.
         name: String,
     },
@@ -426,8 +477,11 @@ pub enum Request {
         proof: LeaseProof,
     },
     /// Approve a schedule that emits `schedule.tick` events and may run a pinned script.
+    ///
+    /// A schedule added by anyone but an operator waits as `pending` (and paused) until an
+    /// operator resumes it.
     AddSchedule {
-        /// Board name, or `None` for a fleet-wide schedule (which cannot run a script).
+        /// Board name, or `None` for a workspace schedule.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         board: Option<String>,
         /// Unique live name per board (or among fleet-wide schedules).
@@ -441,12 +495,17 @@ pub enum Request {
         /// Cron time zone: `UTC` (the default), `local`, or an IANA name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timezone: Option<String>,
-        /// Runnable package to run on every tick (board-scoped schedules only).
+        /// Runnable package address to run on every tick. A workspace schedule needs a
+        /// workspace package.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         script_name: Option<String>,
         /// Revision to pin, or `None` for the latest.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         script_revision: Option<u32>,
+        /// How the script runs: `project_fanout` (the default with a script) or
+        /// `workspace_digest` (workspace schedules only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<ScheduleMode>,
     },
     /// List schedules and their recent runs.
     ListSchedules {
@@ -457,7 +516,8 @@ pub enum Request {
         #[serde(default)]
         all: bool,
     },
-    /// Pause or resume a schedule.
+    /// Pause or resume a schedule. Only an operator may resume (approve) a pending schedule;
+    /// resuming resets its failure count.
     SetScheduleEnabled {
         /// Board name, or `None` for a fleet-wide schedule.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -505,15 +565,6 @@ pub enum Request {
     },
 }
 
-/// A thread together with the name of its board.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetThread {
-    /// Board name.
-    pub board: String,
-    /// Thread summary (including any active lease).
-    pub thread: Thread,
-}
-
 /// An event together with the name of its board.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetEvent {
@@ -527,12 +578,14 @@ pub struct FleetEvent {
 /// Summary of an item requiring human attention.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionItem {
-    /// Board name (`*` for a fleet-wide schedule).
-    pub board: String,
+    /// Board name, or `None` for a workspace-wide item (for example, a failed workspace
+    /// schedule or a pending workspace hook).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
     /// Board-local thread number, when the item belongs to a thread.
     pub thread: Option<ThreadNumber>,
     /// Category (`question`, `unresolved_effect`, `hook_failed`, `policy_denied`,
-    /// `schedule_failed`).
+    /// `schedule_failed`, `approval_pending`).
     pub kind: String,
     /// Human-readable summary.
     pub summary: String,
@@ -706,14 +759,26 @@ pub enum Response {
     },
     /// Shutdown acknowledgement.
     ShuttingDown,
+    /// Outcome of checking a package without publishing it.
+    ScriptChecked {
+        /// Package name.
+        name: String,
+        /// SHA-256 hex digest of the checked (possibly formatted) source.
+        digest: String,
+        /// Packages the source requires.
+        dependencies: Vec<String>,
+        /// The `StyLua`-formatted source, when formatting was requested.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        formatted: Option<String>,
+    },
     /// Newly published package revision.
     ScriptPublished {
         /// The immutable revision, including its locked dependency graph.
         revision: ScriptRevision,
     },
-    /// Packages on a board.
+    /// Script packages.
     Scripts {
-        /// Packages ordered by name.
+        /// Packages: workspace-shared first, then project-local by project, each by name.
         scripts: Vec<ScriptPackage>,
     },
     /// One package revision.
@@ -723,23 +788,29 @@ pub enum Response {
         /// Requested revision.
         revision: ScriptRevision,
     },
-    /// Outcome of a committed script run.
+    /// Outcome of a committed (or previewed) script run.
     ScriptRan {
-        /// Package name.
+        /// Package address.
         name: String,
         /// Revision that ran.
         revision: u32,
-        /// Script result and the mutations that were committed.
+        /// Script result and its mutations (committed, or only proposed for a dry run).
         plan: ScriptPlan,
-        /// Cards created by the plan, in order.
+        /// Cards created by the plan, in order (always empty for a dry run).
         cards_posted: Vec<Card>,
+        /// Number of mutations committed (`0` for a dry run).
+        #[serde(default)]
+        mutations_applied: u32,
+        /// Whether this was a preview that committed nothing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dry_run: bool,
     },
     /// Created hook.
     Hook {
         /// Hook metadata, pinned to an exact revision and digest.
         hook: Hook,
     },
-    /// Hooks on a board.
+    /// Hooks.
     Hooks {
         /// Active hooks ordered by name.
         hooks: Vec<Hook>,

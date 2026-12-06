@@ -111,6 +111,7 @@ fn worker_runs_confined_with_no_env_no_extra_fds_and_no_new_privileges() {
         libraries: BTreeMap::new(),
         input: json!(null),
         limits: ExecutionLimits::default(),
+        context: slateyard_lua::ScriptContext::default(),
     };
     let inspector = Inspector::default();
     let plan = WorkerSupervisor::execute(

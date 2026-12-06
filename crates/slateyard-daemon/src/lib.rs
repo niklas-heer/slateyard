@@ -6,6 +6,7 @@
 //! confined `slateyard-lua-worker` against a read-only snapshot; their plans commit in one
 //! transaction, and a background dispatcher runs approved hooks on new events.
 
+mod catalog;
 mod config;
 mod error;
 mod server;
@@ -14,6 +15,7 @@ mod store;
 
 use std::future::Future;
 
+pub use catalog::{BUILTIN_SCRIPTS, BuiltinScript};
 pub use config::{
     DATABASE_FILE, DEFAULT_SWEEP_INTERVAL_MS, DaemonArgs, DaemonConfig, FALLBACK_ACTOR,
     LUA_WORKER_BINARY, WORKTREES_DIR, default_actor, default_lua_worker,

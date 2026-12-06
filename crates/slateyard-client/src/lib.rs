@@ -17,6 +17,7 @@ pub use types::{
     AddHookParams, AddLatchrunAliasParams, AddScheduleParams, AttachInfo, BoardInit, CardPosted,
     ClaimParams, Claimed, CreateThreadParams, ExecLatchrunParams, FleetEventList, FleetThreadList,
     HookList, InitBoardParams, LatchrunExec, ListEventsParams, Pong, PostCardParams, Released,
-    Renewed, RunScriptParams, ScheduleList, ScriptDetail, ScriptRun, SessionMessageSent,
-    StatusSnapshot, ThreadCreated, ThreadDetail, ThreadFilter, ThreadList, WaitParams,
+    Renewed, RunScriptParams, ScheduleList, ScriptCheck, ScriptDetail, ScriptRun,
+    SessionMessageSent, StatusSnapshot, ThreadCreated, ThreadDetail, ThreadFilter, ThreadList,
+    WaitParams,
 };

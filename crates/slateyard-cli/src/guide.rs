@@ -33,6 +33,7 @@ Identify yourself once, with a name nobody else uses: `export SLATEYARD_AGENT=<y
 
 ### Finish
 - Commit, post a handoff, then `slateyard release 42 --done`. Without `--done` it is requeued.
+- Or in one step: `slateyard script run std.finish --arg thread=42 --arg commit=<sha>`.
 
 ### Wait and inspect
 - `slateyard wait --event thread.opened --since <seq> --timeout 10m` blocks until an event
@@ -40,11 +41,10 @@ Identify yourself once, with a name nobody else uses: `export SLATEYARD_AGENT=<y
 - `slateyard status` shows active leases and items waiting for a human.
 
 ### Lua scripts and hooks
-- `slateyard run review.handoff --arg thread=42 --arg summary="done"` runs a published
-  script. All of its changes commit together or not at all; inside your worktree it uses
-  your lease proof for that thread. `slateyard script list` shows what exists.
-- `slateyard script publish f.lua --name n [--library]` publishes a StyLua-formatted,
-  selene-clean script. `hook add <script> --on card.posted` runs one on every such event.
+- `slateyard script run review.handoff --arg thread=42 [--dry-run]` runs a script. Its
+  changes commit together or not at all, with your worktree's proof. See `script list`.
+- `slateyard script check n f.lua --format`, then `slateyard script publish n f.lua`.
+  `hook add` and `schedule add` from an agent wait until a human enables them.
 
 ### Commands that need credentials
 - `slateyard exec <alias>` runs a command a human approved in Latchrun, as your lease.

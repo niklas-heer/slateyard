@@ -21,8 +21,8 @@ use slateyard_client::SlateyardClient;
 use slateyard_model::{
     AttemptId, Board, BoardId, Card, CardId, Channel, ChannelId, Epoch, ErrorCode, EventSeq, Hook,
     HookId, HookRun, HookRunId, InstanceId, LatchrunSessionInfo, LeaseSummary, RunnerKind,
-    SchemaId, ScriptId, ScriptKind, ScriptPackage, SessionHandle, SessionState, Thread, ThreadId,
-    ThreadNumber, ThreadState, WorktreeBinding,
+    SchemaId, ScriptId, ScriptKind, ScriptPackage, ScriptRevisionId, SessionHandle, SessionState,
+    Thread, ThreadId, ThreadNumber, ThreadState, WorktreeBinding,
 };
 use slateyard_ui::cards::{self, CardView};
 use slateyard_ui::lease::Urgency;
@@ -137,25 +137,32 @@ fn card(card_type: &str, data: serde_json::Value) -> Card {
 fn attention() -> Vec<AttentionItem> {
     vec![
         AttentionItem {
-            board: "beta".to_owned(),
+            board: Some("beta".to_owned()),
             thread: Some(ThreadNumber::new(7).unwrap()),
             kind: "question".to_owned(),
             summary: "Which schema version?".to_owned(),
             created_at_ms: 5,
         },
         AttentionItem {
-            board: "alpha".to_owned(),
+            board: Some("alpha".to_owned()),
             thread: Some(ThreadNumber::new(2).unwrap()),
             kind: "policy_denied".to_owned(),
             summary: "Latchrun refused deploy alias".to_owned(),
             created_at_ms: 6,
         },
         AttentionItem {
-            board: "beta".to_owned(),
+            board: Some("beta".to_owned()),
             thread: None,
             kind: "hook_failed".to_owned(),
             summary: "hook notify failed".to_owned(),
             created_at_ms: 7,
+        },
+        AttentionItem {
+            board: None,
+            thread: None,
+            kind: "approval_pending".to_owned(),
+            summary: "hook sweep waits for an operator".to_owned(),
+            created_at_ms: 8,
         },
     ]
 }
@@ -165,14 +172,22 @@ fn hooks_response() -> Response {
     Response::Hooks {
         hooks: vec![Hook {
             id: HookId::new("H-1").unwrap(),
-            board_id: BoardId::new("B-beta").unwrap(),
+            board_id: Some(BoardId::new("B-beta").unwrap()),
+            board: Some("beta".to_owned()),
             name: "notify".to_owned(),
+            board_filter: Vec::new(),
             script_name: "review.handoff".to_owned(),
             script_revision: 3,
+            script_revision_id: ScriptRevisionId::new("RV-3").unwrap(),
             script_digest: "d1g3st".to_owned(),
             event_kind: "lease.released".to_owned(),
             channel_filter: None,
+            card_type_filter: None,
+            label_filter: None,
             enabled: true,
+            approval_status: "approved".to_owned(),
+            consecutive_failures: 0,
+            disabled_reason: None,
             approved_by: "human".to_owned(),
             created_at_ms: 1,
         }],
@@ -267,7 +282,8 @@ fn respond(request: &Request) -> Result<Response, ApiError> {
         Request::ListScripts { .. } => Ok(Response::Scripts {
             scripts: vec![ScriptPackage {
                 id: ScriptId::new("S-1").unwrap(),
-                board_id: BoardId::new("B-beta").unwrap(),
+                board_id: None,
+                board: None,
                 name: "review.handoff".to_owned(),
                 kind: ScriptKind::Runnable,
                 latest_revision: 3,
@@ -331,7 +347,7 @@ fn load_snapshot_round_trip_over_a_unix_socket() {
     assert_eq!(snapshot.channels.len(), 2);
     assert_eq!(snapshot.threads.len(), 4);
     assert_eq!(snapshot.active.len(), 2);
-    assert_eq!(snapshot.attention.len(), 3);
+    assert_eq!(snapshot.attention.len(), 4);
     assert_eq!(snapshot.scripts.first().unwrap().name, "review.handoff");
     assert_eq!(snapshot.hooks.len(), 1);
     assert_eq!(snapshot.hook_runs.len(), 2);
@@ -476,22 +492,23 @@ fn badges_sessions_and_selection_follow_the_snapshot() {
 
     assert_eq!(state.connection, Connection::Connected);
     assert_eq!(state.connection_label(), "Connected · seq #40");
-    assert_eq!(state.attention_count(), 3);
-    assert_eq!(state.tab_badge(Tab::Attention), Some(3));
+    assert_eq!(state.attention_count(), 4);
+    assert_eq!(state.tab_badge(Tab::Attention), Some(4));
+    assert_eq!(state.visible_attention().len(), 4);
+    assert!(
+        state
+            .visible_attention()
+            .iter()
+            .any(|item| item.board.as_deref() == Some("alpha"))
+    );
+    // A project's view keeps its own items and the workspace's.
+    state.attention_scope = AttentionScope::SelectedBoard;
     assert_eq!(state.visible_attention().len(), 3);
     assert!(
         state
             .visible_attention()
             .iter()
-            .any(|item| item.board == "alpha")
-    );
-    state.attention_scope = AttentionScope::SelectedBoard;
-    assert_eq!(state.visible_attention().len(), 2);
-    assert!(
-        state
-            .visible_attention()
-            .iter()
-            .all(|item| item.board == "beta")
+            .all(|item| item.board.as_deref().is_none_or(|board| board == "beta"))
     );
     state.attention_scope = AttentionScope::AllBoards;
     assert_eq!(state.tab_badge(Tab::Board), Some(2));

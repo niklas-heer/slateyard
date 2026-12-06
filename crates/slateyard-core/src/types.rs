@@ -9,15 +9,20 @@ use std::collections::BTreeMap;
 use slateyard_model::{
     AttemptId, Board, BoardEvent, Card, Channel, EffectId, EffectIntent, Epoch, EventSeq, Hook,
     HookId, HookRun, InstanceId, LatchrunAliasRecord, LeaseAttempt, LeaseProof, LockedDependency,
-    ProposedMutation, RequestId, RunnerKind, RunnerOptions, Schedule, ScheduleId, ScheduleRun,
-    ScheduleRunId, SchemaId, ScriptKind, ScriptPackage, ScriptPlan, ScriptRevision, Thread,
-    ThreadNumber, ThreadState,
+    ProposedMutation, RequestId, RunnerKind, RunnerOptions, Schedule, ScheduleId, ScheduleMode,
+    ScheduleRun, ScheduleRunId, SchemaId, ScriptKind, ScriptPackage, ScriptPlan, ScriptRevision,
+    ScriptRevisionId, Thread, ThreadNumber, ThreadState,
 };
+
+pub use slateyard_model::FleetThread;
 
 use crate::error::{CoreError, CoreResult};
 
 /// Actor label used for events written by the store itself (sweeps, recovery, restore).
 pub const SYSTEM_ACTOR: &str = "slateyard";
+
+/// Consecutive failed runs after which a hook or schedule disables itself.
+pub const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
 
 /// Maximum byte length of actor labels.
 pub const MAX_ACTOR_BYTES: usize = 128;
@@ -463,6 +468,8 @@ pub enum AttentionKind {
     PolicyDenied,
     /// The last finished run of a live schedule's pinned script failed.
     ScheduleFailed,
+    /// A hook or schedule proposed by a non-operator waits for an operator to enable it.
+    ApprovalPending,
 }
 
 impl AttentionKind {
@@ -475,18 +482,16 @@ impl AttentionKind {
             Self::HookFailed => "hook_failed",
             Self::PolicyDenied => "policy_denied",
             Self::ScheduleFailed => "schedule_failed",
+            Self::ApprovalPending => "approval_pending",
         }
     }
 }
 
-/// Board label of attention items that belong to no board (fleet-wide schedules).
-pub const FLEET_BOARD_LABEL: &str = "*";
-
 /// An item waiting for human attention.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionItem {
-    /// Board name ([`FLEET_BOARD_LABEL`] for a fleet-wide schedule).
-    pub board: String,
+    /// Board name, or `None` for a workspace-wide item (a fleet schedule or a workspace hook).
+    pub board: Option<String>,
     /// Thread number, when the item belongs to a thread.
     pub thread: Option<ThreadNumber>,
     /// Category.
@@ -542,9 +547,9 @@ impl Default for EventQuery {
 /// before allocating the next revision number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishScript {
-    /// Board name.
-    pub board: String,
-    /// Package name.
+    /// Project for a project-local package, or `None` for a workspace-shared package.
+    pub board: Option<String>,
+    /// Package name without any `local:` prefix.
     pub name: String,
     /// Runnable entry point or importable library.
     pub kind: ScriptKind,
@@ -554,6 +559,15 @@ pub struct PublishScript {
     pub digest: String,
     /// Digest-locked transitive dependencies, sorted by name.
     pub dependencies: Vec<LockedDependency>,
+}
+
+/// Outcome of seeding one built-in package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeededScript {
+    /// The package's latest revision after seeding.
+    pub revision: ScriptRevision,
+    /// Whether seeding published a new revision (`false` when the latest already matched).
+    pub published: bool,
 }
 
 /// A package and one of its revisions.
@@ -577,13 +591,13 @@ pub struct ScriptBundle {
 }
 
 /// Approve a hook pinned to an exact runnable revision.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddHook {
-    /// Board name.
-    pub board: String,
-    /// Unique hook name on the board.
+    /// Project name, or `None` for a workspace hook that listens on every project.
+    pub board: Option<String>,
+    /// Unique live hook name per project (or among workspace hooks).
     pub name: String,
-    /// Runnable package to run.
+    /// Runnable package address (a workspace name or `local:<name>`).
     pub script_name: String,
     /// Revision to pin, or `None` for the latest.
     pub script_revision: Option<u32>,
@@ -591,6 +605,19 @@ pub struct AddHook {
     pub event_kind: String,
     /// Optional channel the triggering event must belong to.
     pub channel_filter: Option<String>,
+    /// Projects a workspace hook is limited to (empty means every project).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub board_filter: Vec<String>,
+    /// Only `card.posted` events with this `card_type`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_type_filter: Option<String>,
+    /// Only events whose payload `label` equals this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_filter: Option<String>,
+    /// Add the hook as `pending` and disabled until an operator enables it (the daemon sets
+    /// this for every caller that is not an operator).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_approval: bool,
 }
 
 /// Hooks on a board and their most recent runs.
@@ -651,6 +678,9 @@ pub struct ApplyScriptPlan {
     /// Revision that actually ran.
     #[serde(skip)]
     pub script_revision: u32,
+    /// Exact revision row that ran, checked against a hook's or schedule's pin.
+    #[serde(skip)]
+    pub script_revision_id: Option<ScriptRevisionId>,
     /// Digest of the revision that ran.
     #[serde(skip)]
     pub script_digest: String,
@@ -806,7 +836,7 @@ pub struct ScheduleTrigger {
 /// Approve a schedule that emits `schedule.tick` events and may run a pinned script.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddSchedule {
-    /// Board name, or `None` for a fleet-wide schedule (which cannot run a script).
+    /// Board name, or `None` for a workspace schedule.
     pub board: Option<String>,
     /// Unique live name per board (or among fleet-wide schedules).
     pub name: String,
@@ -816,10 +846,17 @@ pub struct AddSchedule {
     pub cron: Option<String>,
     /// Cron time zone: `UTC` (the default), `local`, or an IANA name.
     pub timezone: Option<String>,
-    /// Runnable package to run on every tick.
+    /// Runnable package address to run on every tick.
     pub script_name: Option<String>,
     /// Revision to pin, or `None` for the latest.
     pub script_revision: Option<u32>,
+    /// How the script runs; defaults to [`ScheduleMode::ProjectFanout`] with a script and
+    /// [`ScheduleMode::Event`] without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ScheduleMode>,
+    /// Add the schedule as `pending` and paused until an operator resumes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_approval: bool,
 }
 
 /// Schedules and their most recent runs.
@@ -840,15 +877,6 @@ pub struct DueScheduleTick {
     pub run: ScheduleRun,
     /// The `schedule.tick` event.
     pub event: BoardEvent,
-}
-
-/// A thread together with the name of its board.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetThread {
-    /// Board name.
-    pub board: String,
-    /// Thread summary.
-    pub thread: Thread,
 }
 
 /// Threads across every board plus the event cursor from the same read snapshot.

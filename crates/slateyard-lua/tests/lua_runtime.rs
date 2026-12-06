@@ -16,12 +16,13 @@ use serde_json::json;
 use slateyard_lua::validate::{check_format, extract_dependencies, lint};
 use slateyard_lua::{
     ExecutionContext, ExecutionLimits, LuaRuntimeError, ModuleRequest, ResolvedModule,
-    SnapshotQuery, SnapshotReader, SnapshotReply, ValidationError, WorkerSupervisor, run_script,
-    source_digest, validate_package, verify_dependency_graph,
+    ScriptContext, SnapshotQuery, SnapshotReader, SnapshotReply, TriggerContext, ValidationError,
+    WorkerSupervisor, format_lua, run_script, source_digest, validate_package,
+    validate_package_address, verify_dependency_graph,
 };
 use slateyard_model::{
-    BoardId, Card, CardId, ChannelId, Epoch, ErrorCode, LockedDependency, ProposedMutation,
-    SchemaId, Thread, ThreadId, ThreadNumber, ThreadState,
+    Board, BoardId, Card, CardId, ChannelId, Epoch, ErrorCode, FleetThread, LockedDependency,
+    ProposedMutation, SchemaId, Thread, ThreadId, ThreadNumber, ThreadState,
 };
 
 const LIB_CARDS: &str = r#"local M = {}
@@ -135,6 +136,17 @@ impl SnapshotReader for FakeSnapshot {
                 SnapshotReply::Cards(if matches { vec![result] } else { Vec::new() })
             }
             SnapshotQuery::Cards { .. } => SnapshotReply::Error("no such thread".to_owned()),
+            SnapshotQuery::Projects => SnapshotReply::Projects(vec![Board {
+                id: BoardId::new("board").unwrap(),
+                name: "app".to_owned(),
+                repo_root: Some("/src/app".to_owned()),
+                git_common_dir: None,
+                created_at_ms: NOW_MS,
+            }]),
+            SnapshotQuery::FleetThreads { .. } => SnapshotReply::FleetThreads(vec![FleetThread {
+                board: "app".to_owned(),
+                thread: thread(7),
+            }]),
         })
     }
 }
@@ -148,6 +160,7 @@ fn context(entry_source: &str, libraries: BTreeMap<String, String>) -> Execution
         libraries,
         input: json!({}),
         limits: ExecutionLimits::default(),
+        context: ScriptContext::default(),
     }
 }
 
@@ -158,6 +171,7 @@ fn handoff_context() -> ExecutionContext {
     let graph = verify_dependency_graph("review.handoff", &entry.dependencies, |request| {
         (request == ModuleRequest::Latest("lib.cards")).then(|| ResolvedModule {
             name: "lib.cards".to_owned(),
+            revision_id: None,
             revision: 1,
             digest: library.digest.clone(),
             source: LIB_CARDS.to_owned(),
@@ -328,6 +342,7 @@ fn lock(name: &str, revision: u32) -> LockedDependency {
         name: name.to_owned(),
         revision,
         digest: source_digest(&module_source(name, revision)),
+        revision_id: None,
     }
 }
 
@@ -335,6 +350,7 @@ fn module(name: &str, revision: u32, deps: &[(&str, u32)]) -> ResolvedModule {
     let source = module_source(name, revision);
     ResolvedModule {
         name: name.to_owned(),
+        revision_id: None,
         revision,
         digest: source_digest(&source),
         source,
@@ -829,4 +845,117 @@ fn worker_reports_a_missing_binary() {
     )
     .unwrap_err();
     assert!(matches!(error, LuaRuntimeError::Worker { .. }), "{error:?}");
+}
+
+#[test]
+fn context_and_qualify_describe_where_a_script_runs() {
+    let source = "local slateyard = require(\"slateyard\")\n\nreturn function()\n\tlocal ctx = slateyard.context()\n\treturn {\n\t\tproject = ctx.project,\n\t\ttrigger = ctx.trigger.kind,\n\t\tname = ctx.trigger.name,\n\t\tread_only = ctx.read_only,\n\t\tlocal_ref = slateyard.qualify(7),\n\t\tother_ref = slateyard.qualify(3, \"web\"),\n\t}\nend\n";
+    let mut ctx = context(source, BTreeMap::new());
+    ctx.context = ScriptContext {
+        project: Some("app".to_owned()),
+        trigger: TriggerContext {
+            kind: "hook".to_owned(),
+            name: Some("flag".to_owned()),
+            event_kind: Some("card.posted".to_owned()),
+            mode: None,
+        },
+        read_only: false,
+    };
+    let plan = run_script(&ctx, &FakeSnapshot::default()).unwrap();
+    assert_eq!(
+        plan.result,
+        json!({
+            "project": "app",
+            "trigger": "hook",
+            "name": "flag",
+            "read_only": false,
+            "local_ref": "app#7",
+            "other_ref": "web#3",
+        })
+    );
+
+    // Without a project, qualify needs one spelled out.
+    let unqualified = "local slateyard = require(\"slateyard\")\n\nreturn function()\n\treturn slateyard.qualify(7)\nend\n";
+    let error = run_script(
+        &context(unqualified, BTreeMap::new()),
+        &FakeSnapshot::default(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("this run has no project"),
+        "{error}"
+    );
+}
+
+#[test]
+fn read_only_runs_see_every_project_but_cannot_write() {
+    let digest = "local slateyard = require(\"slateyard\")\n\nreturn function()\n\tlocal projects = slateyard.projects()\n\tlocal threads = slateyard.fleet_threads({ state = \"open\", limit = 5 })\n\treturn {\n\t\tproject = projects[1].name,\n\t\tcount = #threads,\n\t\tref = slateyard.qualify(threads[1].number, threads[1].project),\n\t}\nend\n";
+    let mut ctx = context(digest, BTreeMap::new());
+    ctx.context.read_only = true;
+    let snapshot = FakeSnapshot::default();
+    let plan = run_script(&ctx, &snapshot).unwrap();
+    assert_eq!(
+        plan.result,
+        json!({"project": "app", "count": 1, "ref": "app#7"})
+    );
+    assert!(plan.mutations.is_empty());
+    assert_eq!(
+        snapshot.queries.borrow().as_slice(),
+        [
+            SnapshotQuery::Projects,
+            SnapshotQuery::FleetThreads {
+                state: Some(ThreadState::Open),
+                limit: Some(5),
+            },
+        ]
+    );
+
+    for write in [
+        "slateyard.post(7, \"note\", { text = \"hi\" })",
+        "slateyard.label(7, \"stale\")",
+        "slateyard.release(7)",
+    ] {
+        let source = format!(
+            "local slateyard = require(\"slateyard\")\n\nreturn function()\n\t{write}\nend\n"
+        );
+        let mut ctx = context(&source, BTreeMap::new());
+        ctx.context.read_only = true;
+        let error = run_script(&ctx, &FakeSnapshot::default()).unwrap_err();
+        assert!(
+            error.to_string().contains("this run is read-only"),
+            "{write}: {error}"
+        );
+    }
+
+    let unknown = "local slateyard = require(\"slateyard\")\n\nreturn function()\n\treturn slateyard.fleet_threads({ owner = \"x\" })\nend\n";
+    let error =
+        run_script(&context(unknown, BTreeMap::new()), &FakeSnapshot::default()).unwrap_err();
+    assert!(error.to_string().contains("owner"), "{error}");
+}
+
+#[test]
+fn format_lua_applies_the_publish_style_and_addresses_allow_local() {
+    let formatted = format_lua("return function(args)\n  return {a=1}\nend").unwrap();
+    assert_eq!(
+        formatted,
+        "return function(args)\n\treturn { a = 1 }\nend\n"
+    );
+    assert!(
+        validate_package(
+            "x",
+            "local slateyard = require(\"slateyard\")\nreturn function() end\n"
+        )
+        .is_ok()
+    );
+    assert!(format_lua("return function(").is_err());
+
+    assert!(validate_package_address("local:review.tidy").is_ok());
+    assert!(validate_package_address("std.finish").is_ok());
+    assert!(validate_package_address("local:").is_err());
+    assert!(validate_package_address("local:Bad Name").is_err());
+
+    let entry =
+        "local tidy = require(\"local:lib.tidy\")\n\nreturn function()\n\treturn tidy\nend\n";
+    let package = validate_package("job", entry).unwrap();
+    assert_eq!(package.dependencies, vec!["local:lib.tidy".to_owned()]);
 }

@@ -22,8 +22,9 @@ use crate::types::{
     AddHookParams, AddLatchrunAliasParams, AddScheduleParams, AttachInfo, BoardInit, CardPosted,
     ClaimParams, Claimed, CreateThreadParams, ExecLatchrunParams, FleetEventList, FleetThreadList,
     HookList, InitBoardParams, LatchrunExec, ListEventsParams, Pong, PostCardParams, Released,
-    Renewed, RunScriptParams, ScheduleList, ScriptDetail, ScriptRun, SessionMessageSent,
-    StatusSnapshot, ThreadCreated, ThreadDetail, ThreadFilter, ThreadList, WaitParams,
+    Renewed, RunScriptParams, ScheduleList, ScriptCheck, ScriptDetail, ScriptRun,
+    SessionMessageSent, StatusSnapshot, ThreadCreated, ThreadDetail, ThreadFilter, ThreadList,
+    WaitParams,
 };
 
 /// Largest response line the client accepts, excluding the terminating newline.
@@ -553,22 +554,58 @@ impl SlateyardClient {
         }
     }
 
-    /// Validate and publish the next revision of a Lua package.
+    /// Run every publish check on a Lua source without publishing it; with `format`, format
+    /// it with `StyLua` first and return the formatted source.
+    ///
+    /// # Errors
+    /// See [`Self::call`]; format and lint failures carry `lint_failed` diagnostics.
+    pub fn check_script(
+        &self,
+        name: &str,
+        source: &str,
+        format: bool,
+    ) -> Result<ScriptCheck, ClientError> {
+        let request = Request::CheckScript {
+            name: name.to_owned(),
+            source: source.to_owned(),
+            format,
+        };
+        match self.call(request)? {
+            Response::ScriptChecked {
+                name,
+                digest,
+                dependencies,
+                formatted,
+            } => Ok(ScriptCheck {
+                name,
+                digest,
+                dependencies,
+                formatted,
+            }),
+            other => Err(unexpected("script_checked", &other)),
+        }
+    }
+
+    /// Validate and publish the next revision of a Lua package: a workspace package with
+    /// `board: None`, or a project-local one (addressed as `local:<name>`). With `format`,
+    /// the source is formatted with `StyLua` before the checks.
     ///
     /// # Errors
     /// See [`Self::call`]; format and lint failures carry `lint_failed` diagnostics.
     pub fn publish_script(
         &self,
-        board: &str,
+        board: Option<&str>,
         name: &str,
         kind: ScriptKind,
         source: &str,
+        format: bool,
     ) -> Result<ScriptRevision, ClientError> {
         let request = Request::PublishScript {
-            board: board.to_owned(),
+            board: board.map(str::to_owned),
             name: name.to_owned(),
             kind,
             source: source.to_owned(),
+            format,
         };
         match self.call(request)? {
             Response::ScriptPublished { revision } => Ok(revision),
@@ -576,13 +613,14 @@ impl SlateyardClient {
         }
     }
 
-    /// List the packages published on a board.
+    /// List the packages a project can use (workspace packages and its own), or every
+    /// package with `board: None`.
     ///
     /// # Errors
     /// See [`Self::call`].
-    pub fn list_scripts(&self, board: &str) -> Result<Vec<ScriptPackage>, ClientError> {
+    pub fn list_scripts(&self, board: Option<&str>) -> Result<Vec<ScriptPackage>, ClientError> {
         let request = Request::ListScripts {
-            board: board.to_owned(),
+            board: board.map(str::to_owned),
         };
         match self.call(request)? {
             Response::Scripts { scripts } => Ok(scripts),
@@ -596,12 +634,12 @@ impl SlateyardClient {
     /// See [`Self::call`].
     pub fn get_script(
         &self,
-        board: &str,
+        board: Option<&str>,
         name: &str,
         revision: Option<u32>,
     ) -> Result<ScriptDetail, ClientError> {
         let request = Request::GetScript {
-            board: board.to_owned(),
+            board: board.map(str::to_owned),
             name: name.to_owned(),
             revision,
         };
@@ -611,7 +649,8 @@ impl SlateyardClient {
         }
     }
 
-    /// Run a runnable package and commit its plan atomically.
+    /// Run a runnable package and commit its plan atomically, or with `dry_run` only return
+    /// the plan it proposes, writing nothing.
     ///
     /// # Errors
     /// See [`Self::call`].
@@ -622,6 +661,7 @@ impl SlateyardClient {
             revision: params.revision,
             args: params.args,
             proof: params.proof,
+            dry_run: params.dry_run,
         };
         match self.call(request)? {
             Response::ScriptRan {
@@ -629,11 +669,15 @@ impl SlateyardClient {
                 revision,
                 plan,
                 cards_posted,
+                mutations_applied,
+                dry_run,
             } => Ok(ScriptRun {
                 name,
                 revision,
                 plan,
                 cards_posted,
+                mutations_applied,
+                dry_run,
             }),
             other => Err(unexpected("script_ran", &other)),
         }
@@ -651,6 +695,9 @@ impl SlateyardClient {
             script_revision: params.script_revision,
             event_kind: params.event_kind,
             channel_filter: params.channel_filter,
+            board_filter: params.board_filter,
+            card_type_filter: params.card_type_filter,
+            label_filter: params.label_filter,
         };
         match self.call(request)? {
             Response::Hook { hook } => Ok(hook),
@@ -658,13 +705,14 @@ impl SlateyardClient {
         }
     }
 
-    /// List the hooks on a board with their most recent runs.
+    /// List the hooks that apply to a project (its own and matching workspace hooks), or
+    /// every hook with `board: None`, with their most recent runs.
     ///
     /// # Errors
     /// See [`Self::call`].
-    pub fn list_hooks(&self, board: &str) -> Result<HookList, ClientError> {
+    pub fn list_hooks(&self, board: Option<&str>) -> Result<HookList, ClientError> {
         let request = Request::ListHooks {
-            board: board.to_owned(),
+            board: board.map(str::to_owned),
         };
         match self.call(request)? {
             Response::Hooks { hooks, recent_runs } => Ok(HookList { hooks, recent_runs }),
@@ -676,14 +724,36 @@ impl SlateyardClient {
     ///
     /// # Errors
     /// See [`Self::call`].
-    pub fn remove_hook(&self, board: &str, name: &str) -> Result<String, ClientError> {
+    pub fn remove_hook(&self, board: Option<&str>, name: &str) -> Result<String, ClientError> {
         let request = Request::RemoveHook {
-            board: board.to_owned(),
+            board: board.map(str::to_owned),
             name: name.to_owned(),
         };
         match self.call(request)? {
             Response::HookRemoved { name } => Ok(name),
             other => Err(unexpected("hook_removed", &other)),
+        }
+    }
+
+    /// Enable or disable a hook (`board: None` for a workspace hook). Enabling a hook that
+    /// waits for approval approves it and needs an operator.
+    ///
+    /// # Errors
+    /// See [`Self::call`]; a non-operator approval fails with `permission_denied`.
+    pub fn set_hook_enabled(
+        &self,
+        board: Option<&str>,
+        name: &str,
+        enabled: bool,
+    ) -> Result<Hook, ClientError> {
+        let request = Request::SetHookEnabled {
+            board: board.map(str::to_owned),
+            name: name.to_owned(),
+            enabled,
+        };
+        match self.call(request)? {
+            Response::Hook { hook } => Ok(hook),
+            other => Err(unexpected("hook", &other)),
         }
     }
 
@@ -1087,6 +1157,7 @@ impl SlateyardClient {
             timezone: params.timezone,
             script_name: params.script_name,
             script_revision: params.script_revision,
+            mode: params.mode,
         };
         match self.call(request)? {
             Response::Schedule { schedule } => Ok(schedule),
@@ -1288,6 +1359,7 @@ const fn is_mutation(request: &Request) -> bool {
         | Request::PublishScript { .. }
         | Request::RunScript { .. }
         | Request::AddHook { .. }
+        | Request::SetHookEnabled { .. }
         | Request::RemoveHook { .. }
         | Request::AddLatchrunAlias { .. }
         | Request::RemoveLatchrunAlias { .. }
@@ -1306,6 +1378,7 @@ const fn is_mutation(request: &Request) -> bool {
         | Request::Status { .. }
         | Request::AttachInfo { .. }
         | Request::WaitEvent { .. }
+        | Request::CheckScript { .. }
         | Request::ListScripts { .. }
         | Request::GetScript { .. }
         | Request::ListHooks { .. }
@@ -1341,11 +1414,12 @@ const fn expected_kind(request: &Request) -> &'static str {
         Request::Doctor => "doctor",
         Request::Backup { .. } => "backup_complete",
         Request::Shutdown => "shutting_down",
+        Request::CheckScript { .. } => "script_checked",
         Request::PublishScript { .. } => "script_published",
         Request::ListScripts { .. } => "scripts",
         Request::GetScript { .. } => "script_detail",
         Request::RunScript { .. } => "script_ran",
-        Request::AddHook { .. } => "hook",
+        Request::AddHook { .. } | Request::SetHookEnabled { .. } => "hook",
         Request::ListHooks { .. } => "hooks",
         Request::RemoveHook { .. } => "hook_removed",
         Request::AddLatchrunAlias { .. } => "latchrun_alias",
@@ -1385,6 +1459,7 @@ const fn response_kind(response: &Response) -> &'static str {
         Response::Doctor { .. } => "doctor",
         Response::BackupComplete { .. } => "backup_complete",
         Response::ShuttingDown => "shutting_down",
+        Response::ScriptChecked { .. } => "script_checked",
         Response::ScriptPublished { .. } => "script_published",
         Response::Scripts { .. } => "scripts",
         Response::ScriptDetail { .. } => "script_detail",

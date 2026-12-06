@@ -7,10 +7,10 @@ use slateyard_api::{
     ActiveThreadStatus, ApiError, AttentionItem, DoctorCheck, FleetEvent, FleetThread, Response,
 };
 use slateyard_model::{
-    Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, EventSeq, Hook, HookRun,
-    LatchrunAliasRecord, LatchrunExecResult, LatchrunSessionInfo, LeaseAttempt, LeaseProof,
-    RunnerKind, Schedule, ScheduleRun, ScheduleSpec, ScriptPackage, ScriptPlan, ScriptRevision,
-    SessionHandle, SessionState, Thread, ThreadNumber, WorktreeBinding,
+    APPROVAL_PENDING, Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, EventSeq, Hook,
+    HookRun, LatchrunAliasRecord, LatchrunExecResult, LatchrunSessionInfo, LeaseAttempt,
+    LeaseProof, RunnerKind, Schedule, ScheduleMode, ScheduleRun, ScheduleSpec, ScriptPackage,
+    ScriptPlan, ScriptRevision, SessionHandle, SessionState, Thread, ThreadNumber, WorktreeBinding,
 };
 
 use crate::duration::format_millis;
@@ -202,12 +202,11 @@ pub fn response_text(response: &Response) -> String {
             session_response_text(response)
         }
         Response::Event { event } => event_text(event),
-        Response::Doctor { checks } => doctor_text(checks),
-        Response::BackupComplete { destination } => {
-            format!("backup written to {}", clean(destination))
+        Response::Doctor { .. } | Response::BackupComplete { .. } | Response::ShuttingDown => {
+            daemon_response_text(response)
         }
-        Response::ShuttingDown => "daemon shutting down".to_owned(),
-        Response::ScriptPublished { .. }
+        Response::ScriptChecked { .. }
+        | Response::ScriptPublished { .. }
         | Response::Scripts { .. }
         | Response::ScriptDetail { .. }
         | Response::ScriptRan { .. }
@@ -223,6 +222,19 @@ pub fn response_text(response: &Response) -> String {
         | Response::Schedules { .. }
         | Response::FleetThreads { .. }
         | Response::Events { .. } => fleet_response_text(response),
+    }
+}
+
+/// Text for the daemon maintenance responses; other responses are rendered by
+/// [`response_text`].
+fn daemon_response_text(response: &Response) -> String {
+    match response {
+        Response::Doctor { checks } => doctor_text(checks),
+        Response::BackupComplete { destination } => {
+            format!("backup written to {}", clean(destination))
+        }
+        Response::ShuttingDown => "daemon shutting down".to_owned(),
+        _ => String::new(),
     }
 }
 
@@ -245,6 +257,25 @@ fn session_response_text(response: &Response) -> String {
 /// Text for the script and hook responses; other responses are rendered by [`response_text`].
 fn script_response_text(response: &Response) -> String {
     match response {
+        Response::ScriptChecked {
+            name,
+            digest,
+            dependencies,
+            ..
+        } => format!(
+            "{} passes every publish check\ndigest: {}\nrequires: {}",
+            clean(name),
+            clean(digest),
+            if dependencies.is_empty() {
+                "-".to_owned()
+            } else {
+                dependencies
+                    .iter()
+                    .map(|name| clean(name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        ),
         Response::ScriptPublished { revision } => published_text(revision),
         Response::Scripts { scripts } => scripts_text(scripts),
         Response::ScriptDetail { package, revision } => script_detail_text(package, revision),
@@ -253,6 +284,15 @@ fn script_response_text(response: &Response) -> String {
             revision,
             plan,
             cards_posted,
+            dry_run: true,
+            ..
+        } => dry_run_text(name, *revision, plan, cards_posted),
+        Response::ScriptRan {
+            name,
+            revision,
+            plan,
+            cards_posted,
+            ..
         } => ran_text(name, *revision, plan, cards_posted),
         Response::Hook { hook } => hook_text(hook),
         Response::Hooks { hooks, recent_runs } => hooks_text(hooks, recent_runs),
@@ -428,19 +468,20 @@ fn scripts_text(scripts: &[ScriptPackage]) -> String {
         .iter()
         .map(|package| {
             vec![
-                clean(&package.name),
+                clean(&package.address()),
+                scope_text(package.board.as_deref()),
                 package.kind.as_str().to_owned(),
                 package.latest_revision.to_string(),
             ]
         })
         .collect();
-    table_or("no scripts", &["NAME", "KIND", "LATEST"], &rows)
+    table_or("no scripts", &["NAME", "SCOPE", "KIND", "LATEST"], &rows)
 }
 
 fn script_detail_text(package: &ScriptPackage, revision: &ScriptRevision) -> String {
     format!(
         "{} revision {} of {} ({}) by {}\ndigest: {}\nrequires: {}\n\n{}",
-        clean(&package.name),
+        clean(&package.address()),
         revision.revision,
         package.latest_revision,
         package.kind.as_str(),
@@ -449,6 +490,24 @@ fn script_detail_text(package: &ScriptPackage, revision: &ScriptRevision) -> Str
         dependencies_text(revision),
         clean_block(&revision.source.replace('\t', "    "), "")
     )
+}
+
+fn dry_run_text(name: &str, revision: u32, plan: &ScriptPlan, cards: &[Card]) -> String {
+    let mut text = format!(
+        "dry run of {}@{revision}: {} change(s) proposed, nothing written",
+        clean(name),
+        plan.mutations.len()
+    );
+    for mutation in &plan.mutations {
+        let _ = write!(
+            text,
+            "\n  {}",
+            serde_json::to_value(mutation).map_or_else(|_| "?".to_owned(), |value| compact(&value))
+        );
+    }
+    debug_assert!(cards.is_empty(), "a dry run posts no cards");
+    let _ = write!(text, "\nresult: {}", compact(&plan.result));
+    text
 }
 
 fn ran_text(name: &str, revision: u32, plan: &ScriptPlan, cards: &[Card]) -> String {
@@ -471,19 +530,74 @@ fn ran_text(name: &str, revision: u32, plan: &ScriptPlan, cards: &[Card]) -> Str
     text
 }
 
+/// The event filters of a hook, or `None` when it takes every event of its kind.
+fn hook_filters(hook: &Hook) -> Option<String> {
+    let mut filters = Vec::new();
+    if !hook.board_filter.is_empty() {
+        let projects: Vec<_> = hook.board_filter.iter().map(|name| clean(name)).collect();
+        filters.push(format!("projects {}", projects.join(",")));
+    }
+    if let Some(channel) = &hook.channel_filter {
+        filters.push(format!("channel {}", clean(channel)));
+    }
+    if let Some(card_type) = &hook.card_type_filter {
+        filters.push(format!("card type {}", clean(card_type)));
+    }
+    if let Some(label) = &hook.label_filter {
+        filters.push(format!("label {}", clean(label)));
+    }
+    (!filters.is_empty()).then(|| filters.join("; "))
+}
+
+/// Whether a hook or schedule runs: `on`, `paused`, `pending approval`, or the reason the
+/// circuit breaker gave.
+fn automation_state(
+    enabled: bool,
+    approval_status: &str,
+    disabled_reason: Option<&str>,
+    off: &str,
+) -> String {
+    if approval_status == APPROVAL_PENDING {
+        "pending approval".to_owned()
+    } else if enabled {
+        "on".to_owned()
+    } else {
+        disabled_reason.map_or_else(|| off.to_owned(), clean)
+    }
+}
+
 fn hook_text(hook: &Hook) -> String {
-    let channel = hook
-        .channel_filter
-        .as_deref()
-        .map(|channel| format!(" in channel {}", clean(channel)))
+    let filters = hook_filters(hook)
+        .map(|filters| format!(" ({filters})"))
         .unwrap_or_default();
+    let state = if hook.approval_status == APPROVAL_PENDING {
+        format!(
+            "proposed by {}; waits for an operator to run `slateyard hook enable {}{}`",
+            clean(&hook.approved_by),
+            clean(&hook.name),
+            if hook.board.is_some() {
+                " --project-only"
+            } else {
+                ""
+            }
+        )
+    } else if hook.enabled {
+        format!("approved by {}", clean(&hook.approved_by))
+    } else {
+        format!(
+            "disabled: {}",
+            hook.disabled_reason
+                .as_deref()
+                .map_or_else(|| "by hand".to_owned(), clean)
+        )
+    };
     format!(
-        "hook {} runs {}@{} on {}{channel} (approved by {})",
+        "hook {} on {} runs {}@{} on {}{filters} ({state})",
         clean(&hook.name),
+        scope_text(hook.board.as_deref()),
         clean(&hook.script_name),
         hook.script_revision,
         clean(&hook.event_kind),
-        clean(&hook.approved_by)
     )
 }
 
@@ -492,14 +606,25 @@ fn hooks_text(hooks: &[Hook], runs: &[HookRun]) -> String {
         .iter()
         .map(|hook| {
             vec![
+                scope_text(hook.board.as_deref()),
                 clean(&hook.name),
                 clean(&hook.event_kind),
-                dash(hook.channel_filter.as_deref().map(clean)),
+                dash(hook_filters(hook)),
                 format!("{}@{}", clean(&hook.script_name), hook.script_revision),
+                automation_state(
+                    hook.enabled,
+                    &hook.approval_status,
+                    hook.disabled_reason.as_deref(),
+                    "disabled",
+                ),
             ]
         })
         .collect();
-    let mut text = table_or("no hooks", &["NAME", "EVENT", "CHANNEL", "SCRIPT"], &rows);
+    let mut text = table_or(
+        "no hooks",
+        &["SCOPE", "NAME", "EVENT", "FILTERS", "SCRIPT", "STATE"],
+        &rows,
+    );
     if !runs.is_empty() {
         let rows: Vec<_> = runs
             .iter()
@@ -739,6 +864,10 @@ fn claimed_text(
         lines.push(format!("worktree: {}", clean(&worktree.path)));
         lines.push(format!("branch: {}", clean(&worktree.branch)));
         lines.push("proof: picked up automatically inside the worktree".to_owned());
+        lines.push(format!(
+            "finish: `slateyard script run std.finish --arg thread={thread} --arg commit=<sha>` \
+             posts the result and releases the lease in one step"
+        ));
     } else {
         // Without a worktree nothing stores the proof, so this is the caller's only copy.
         let json = serde_json::to_string(proof).unwrap_or_default();
@@ -796,7 +925,7 @@ fn status_text(active: &[ActiveThreadStatus], attention: &[AttentionItem]) -> St
             .iter()
             .map(|item| {
                 vec![
-                    clean(&item.board),
+                    scope_text(item.board.as_deref()),
                     dash(item.thread.map(|thread| thread.to_string())),
                     clean(&item.kind),
                     clean(&item.summary),
@@ -873,7 +1002,7 @@ fn spec_text(spec: &ScheduleSpec) -> String {
 }
 
 fn scope_text(board: Option<&str>) -> String {
-    board.map_or_else(|| "* (fleet)".to_owned(), clean)
+    board.map_or_else(|| "(workspace)".to_owned(), clean)
 }
 
 fn utc_text(ms: i64) -> String {
@@ -895,11 +1024,39 @@ fn schedule_script_text(schedule: &Schedule) -> Option<String> {
     })
 }
 
+/// How a schedule runs its script, for humans.
+const fn mode_text(schedule: &Schedule) -> &'static str {
+    match schedule.mode {
+        ScheduleMode::Event => "event",
+        ScheduleMode::ProjectFanout => "fan-out",
+        ScheduleMode::WorkspaceDigest => "digest",
+    }
+}
+
 fn schedule_text(schedule: &Schedule) -> String {
     let script = schedule_script_text(schedule)
-        .map(|script| format!(", runs {script}"))
+        .map(|script| format!(", runs {script} as a {}", mode_text(schedule)))
         .unwrap_or_default();
-    let state = if schedule.enabled { "" } else { " (paused)" };
+    let state = match automation_state(
+        schedule.enabled,
+        &schedule.approval_status,
+        schedule.disabled_reason.as_deref(),
+        "paused",
+    )
+    .as_str()
+    {
+        "on" => String::new(),
+        "pending approval" => format!(
+            " (pending approval: an operator resumes it with `slateyard schedule resume {}{}`)",
+            clean(&schedule.name),
+            if schedule.board.is_none() {
+                " --all"
+            } else {
+                ""
+            }
+        ),
+        other => format!(" ({other})"),
+    };
     format!(
         "schedule {} on {} fires {}{script}{state}; next {}",
         clean(&schedule.name),
@@ -918,7 +1075,17 @@ fn schedules_text(schedules: &[Schedule], runs: &[ScheduleRun]) -> String {
                 clean(&schedule.name),
                 spec_text(&schedule.spec),
                 dash(schedule_script_text(schedule)),
-                if schedule.enabled { "on" } else { "paused" }.to_owned(),
+                if schedule.script_name.is_some() {
+                    mode_text(schedule).to_owned()
+                } else {
+                    "-".to_owned()
+                },
+                automation_state(
+                    schedule.enabled,
+                    &schedule.approval_status,
+                    schedule.disabled_reason.as_deref(),
+                    "paused",
+                ),
                 utc_text(schedule.next_run_at_ms),
                 dash(schedule.last_run_status.as_deref().map(clean)),
             ]
@@ -926,7 +1093,9 @@ fn schedules_text(schedules: &[Schedule], runs: &[ScheduleRun]) -> String {
         .collect();
     let mut text = table_or(
         "no schedules",
-        &["BOARD", "NAME", "WHEN", "SCRIPT", "STATE", "NEXT", "LAST"],
+        &[
+            "SCOPE", "NAME", "WHEN", "SCRIPT", "MODE", "STATE", "NEXT", "LAST",
+        ],
         &rows,
     );
     if !runs.is_empty() {
@@ -942,6 +1111,7 @@ fn schedules_text(schedules: &[Schedule], runs: &[ScheduleRun]) -> String {
                     );
                 vec![
                     schedule,
+                    dash(run.board.as_deref().map(clean)),
                     utc_text(run.tick_slot_ms),
                     run.event_seq.to_string(),
                     clean(&run.status),
@@ -954,9 +1124,36 @@ fn schedules_text(schedules: &[Schedule], runs: &[ScheduleRun]) -> String {
             text,
             "\n\nrecent runs:\n{}",
             table(
-                &["SCHEDULE", "SLOT", "EVENT", "STATUS", "CHANGES", "ERROR"],
+                &[
+                    "SCHEDULE", "PROJECT", "SLOT", "EVENT", "STATUS", "CHANGES", "ERROR"
+                ],
                 &rows
             )
+        );
+    }
+    // The newest digest of each schedule (runs come newest first).
+    let mut shown = Vec::new();
+    for run in runs {
+        let Some(output) = &run.output else {
+            continue;
+        };
+        if shown.contains(&&run.schedule_id) {
+            continue;
+        }
+        shown.push(&run.schedule_id);
+        let name = schedules
+            .iter()
+            .find(|schedule| schedule.id == run.schedule_id)
+            .map_or_else(
+                || clean(run.schedule_id.as_str()),
+                |schedule| clean(&schedule.name),
+            );
+        let _ = write!(
+            text,
+            "\n\nlatest output of {name} ({}):\n{}",
+            utc_text(run.tick_slot_ms),
+            serde_json::to_string_pretty(output)
+                .map_or_else(|_| compact(output), |text| clean_block(&text, ""))
         );
     }
     text

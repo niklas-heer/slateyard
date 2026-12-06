@@ -20,7 +20,10 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use slateyard_api::Response;
 use slateyard_client::{InitBoardParams, RunScriptParams, SlateyardClient};
-use slateyard_model::{Card, HookRun, RequestId, RunnerKind, ScriptKind, ThreadNumber};
+use slateyard_model::{
+    APPROVAL_APPROVED, APPROVAL_PENDING, Card, HookRun, RequestId, RunnerKind, ScriptKind,
+    ThreadNumber,
+};
 
 use support::{
     Harness, POLL, claim, cli_binary, deadline, init_git_board, lua_worker_path, path_str, post,
@@ -170,9 +173,8 @@ fn scripts_publish_lint_and_commit_plans_atomically() {
             "lua",
             "script",
             "publish",
-            &lib,
-            "--name",
             "lib.cards",
+            &lib,
             "--library",
         ],
     );
@@ -192,9 +194,8 @@ fn scripts_publish_lint_and_commit_plans_atomically() {
             "lua",
             "script",
             "publish",
-            &handoff,
-            "--name",
             "review.handoff",
+            &handoff,
         ],
     );
     let Response::ScriptPublished { revision } = published else {
@@ -211,7 +212,11 @@ fn scripts_publish_lint_and_commit_plans_atomically() {
     let Response::Scripts { scripts: listed } = listed else {
         panic!("expected scripts, got {listed:?}");
     };
-    assert_eq!(listed.len(), 2);
+    // The six starter `std.*` scripts are seeded next to the two published here.
+    let mut names: Vec<_> = listed.iter().map(|package| package.name.as_str()).collect();
+    names.retain(|name| !name.starts_with("std."));
+    assert_eq!(names, vec!["lib.cards", "review.handoff"]);
+    assert_eq!(listed.len(), 8);
 
     // (2) Unformatted and lint-failing sources are refused with positioned diagnostics.
     for (file, source, rule) in [
@@ -223,9 +228,7 @@ fn scripts_publish_lint_and_commit_plans_atomically() {
             &harness,
             &cli,
             &root,
-            &[
-                "--board", "lua", "script", "publish", &path, "--name", "bad.one",
-            ],
+            &["--board", "lua", "script", "publish", "bad.one", &path],
         );
         assert_eq!(code, 2, "{file}: {error}");
         assert_eq!(error["code"], "lint_failed", "{file}: {error}");
@@ -343,9 +346,8 @@ fn scripts_publish_lint_and_commit_plans_atomically() {
             "lua",
             "script",
             "publish",
-            &broken,
-            "--name",
             "half.broken",
+            &broken,
         ],
     );
     let notes_before = cards_of(&client, "lua", one).len();
@@ -383,7 +385,10 @@ fn wait_for_runs(
 ) -> Vec<HookRun> {
     let deadline = deadline(HOOK_TIMEOUT);
     loop {
-        let runs = client.list_hooks(board).expect("list hooks").recent_runs;
+        let runs = client
+            .list_hooks(Some(board))
+            .expect("list hooks")
+            .recent_runs;
         if done(&runs) {
             return runs;
         }
@@ -420,9 +425,7 @@ fn hooks_run_in_the_worker_and_never_trigger_themselves() {
     harness.cli(
         &cli,
         &root,
-        &[
-            "--board", "hooks", "script", "publish", &notify, "--name", "notify",
-        ],
+        &["--board", "hooks", "script", "publish", "notify", &notify],
     );
     let added = harness.cli(
         &cli,
@@ -437,14 +440,54 @@ fn hooks_run_in_the_worker_and_never_trigger_themselves() {
             "notify",
             "--on",
             "card.posted",
+            "--script",
+            "notify",
         ],
     );
     let Response::Hook { hook } = added else {
         panic!("expected hook, got {added:?}");
     };
-    assert_eq!(hook.name, "notify-card.posted");
-    assert_eq!(hook.approved_by, "carol");
+    assert_eq!(hook.name, "notify");
+    assert_eq!(hook.board, None, "a hook is workspace-wide by default");
     assert_eq!(hook.script_revision, 1);
+    // An agent can only propose a hook: it waits, disabled, until an operator approves it.
+    assert_eq!(
+        (
+            hook.approval_status.as_str(),
+            hook.enabled,
+            hook.approved_by.as_str()
+        ),
+        (APPROVAL_PENDING, false, "carol")
+    );
+    let status = client.status(Some("hooks")).expect("status");
+    assert!(
+        status
+            .attention
+            .iter()
+            .any(|item| item.kind == "approval_pending" && item.summary.contains("notify")),
+        "{:?}",
+        status.attention
+    );
+    let (code, error) = cli_failure(
+        &harness,
+        &cli,
+        &root,
+        &["--agent", "carol", "hook", "enable", "notify"],
+    );
+    assert_eq!(
+        (code, &error["code"]),
+        (2, &json!("permission_denied")),
+        "{error}"
+    );
+    let approved = harness.cli(&cli, &root, &["hook", "enable", "notify"]);
+    let Response::Hook { hook } = approved else {
+        panic!("expected hook, got {approved:?}");
+    };
+    assert_eq!(
+        (hook.approval_status.as_str(), hook.enabled),
+        (APPROVAL_APPROVED, true)
+    );
+    assert_ne!(hook.approved_by, "carol", "the operator approves the hook");
 
     // (5) A card triggers the hook once. The hook's own card would trigger it again, but
     // the dispatcher sees the hook in that event's ancestry and skips it.
@@ -481,7 +524,7 @@ fn hooks_run_in_the_worker_and_never_trigger_themselves() {
     let cards = cards_of(&client, "hooks", one);
     let by_hook = cards
         .iter()
-        .filter(|card| card.actor == "hook:notify-card.posted")
+        .filter(|card| card.actor == "hook:notify")
         .count();
     assert_eq!(by_hook, 1, "exactly one hook card: {cards:?}");
     assert_eq!(cards.len(), 2, "{cards:?}");
@@ -491,9 +534,7 @@ fn hooks_run_in_the_worker_and_never_trigger_themselves() {
     harness.cli(
         &cli,
         &root,
-        &[
-            "--board", "hooks", "script", "publish", &explode, "--name", "explode",
-        ],
+        &["--board", "hooks", "script", "publish", "explode", &explode],
     );
     harness.cli(
         &cli,
@@ -503,11 +544,11 @@ fn hooks_run_in_the_worker_and_never_trigger_themselves() {
             "hooks",
             "hook",
             "add",
-            "explode",
+            "boom",
             "--on",
             "thread.opened",
-            "--name",
-            "boom",
+            "--script",
+            "explode",
         ],
     );
     client
@@ -541,7 +582,7 @@ fn hooks_run_in_the_worker_and_never_trigger_themselves() {
     harness.stop_daemon();
     harness.spawn_daemon();
     let client = harness.client();
-    let after = client.list_hooks("hooks").expect("list hooks");
+    let after = client.list_hooks(Some("hooks")).expect("list hooks");
     assert_eq!(
         after.recent_runs.len(),
         runs.len(),
@@ -551,13 +592,13 @@ fn hooks_run_in_the_worker_and_never_trigger_themselves() {
 
     let removed = harness.cli(&cli, &root, &["--board", "hooks", "hook", "remove", "boom"]);
     assert!(matches!(removed, Response::HookRemoved { ref name } if name == "boom"));
-    let remaining = client.list_hooks("hooks").expect("list hooks").hooks;
+    let remaining = client.list_hooks(Some("hooks")).expect("list hooks").hooks;
     assert_eq!(
         remaining
             .iter()
             .map(|hook| hook.name.as_str())
             .collect::<Vec<_>>(),
-        vec!["notify-card.posted"]
+        vec!["notify"]
     );
     let checks = client.doctor().expect("doctor");
     assert!(
@@ -601,9 +642,7 @@ fn a_missing_worker_fails_runs_and_doctor_but_not_the_daemon() {
     harness.cli(
         &cli,
         &root,
-        &[
-            "--board", "nowork", "script", "publish", &notify, "--name", "notify",
-        ],
+        &["--board", "nowork", "script", "publish", "notify", &notify],
     );
     let (code, error) = cli_failure(
         &harness,
@@ -658,10 +697,10 @@ fn retried_publishes_and_runs_return_the_first_outcome_without_running_again() {
         .client()
         .with_request_id(Some(RequestId::new("publish-1").expect("request id")));
     let first = publisher
-        .publish_script("retry", "count", ScriptKind::Runnable, COUNT_AND_NOTE)
+        .publish_script(None, "count", ScriptKind::Runnable, COUNT_AND_NOTE, false)
         .expect("publish");
     let again = publisher
-        .publish_script("retry", "count", ScriptKind::Runnable, COUNT_AND_NOTE)
+        .publish_script(None, "count", ScriptKind::Runnable, COUNT_AND_NOTE, false)
         .expect("identical publish retry");
     assert_eq!(again.revision, first.revision);
     assert_eq!(again.digest, first.digest);
@@ -675,6 +714,7 @@ fn retried_publishes_and_runs_return_the_first_outcome_without_running_again() {
         revision: None,
         args: json!({ "thread": 1 }),
         proof: None,
+        dry_run: false,
     };
     let ran = runner.run_script(params.clone()).expect("run");
     assert_eq!(ran.plan.result, json!({ "seen": 0 }));
@@ -687,4 +727,153 @@ fn retried_publishes_and_runs_return_the_first_outcome_without_running_again() {
     assert_eq!(replayed.plan.result, json!({ "seen": 0 }));
     assert_eq!(cards_of(&client, "retry", thread_number(1)).len(), 2);
     harness.stop_daemon();
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the starter catalog story reads best in order"
+)]
+fn starter_scripts_are_seeded_checked_previewed_and_finish_a_thread() {
+    let Some(cli) = binaries() else {
+        return;
+    };
+    let mut harness = Harness::new();
+    harness.spawn_daemon();
+    let client = harness.client();
+    let root = harness.root();
+    let repo = harness.init_repo();
+    init_git_board(&client, "fin", &repo);
+
+    // The daemon seeds every starter script as a workspace package, once.
+    let names = |client: &SlateyardClient| -> Vec<String> {
+        client
+            .list_scripts(None)
+            .expect("list scripts")
+            .into_iter()
+            .map(|package| package.name)
+            .collect()
+    };
+    let seeded = names(&client);
+    for script in [
+        "std.finish",
+        "std.result_gate",
+        "std.review_flag",
+        "std.lease_expired_triage",
+        "std.stale_sweep",
+        "std.maintenance_digest",
+    ] {
+        assert!(seeded.iter().any(|name| name == script), "{seeded:?}");
+    }
+    harness.stop_daemon();
+    harness.spawn_daemon();
+    let client = harness.client();
+    assert_eq!(names(&client), seeded, "a restart seeds nothing new");
+    let finish = client
+        .get_script(None, "std.finish", None)
+        .expect("std.finish");
+    assert_eq!(finish.revision.revision, 1);
+
+    // `std.*` is reserved for the starter catalog.
+    let mine = write_script(&root, "mine.lua", "return function()\nend\n");
+    let (code, error) = cli_failure(
+        &harness,
+        &cli,
+        &root,
+        &["--board", "fin", "script", "publish", "std.mine", &mine],
+    );
+    assert_eq!(code, 2, "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("std.")),
+        "{error}"
+    );
+
+    // `script check --format` rewrites the file and publishes nothing.
+    let messy = write_script(
+        &root,
+        "messy.lua",
+        "return function(args)\n  return {ok=args}\nend",
+    );
+    let checked = harness.cli(
+        &cli,
+        &root,
+        &["script", "check", "messy", &messy, "--format"],
+    );
+    assert!(
+        matches!(&checked, Response::ScriptChecked { name, formatted: Some(_), .. } if name == "messy"),
+        "{checked:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&messy).expect("read formatted"),
+        "return function(args)\n\treturn { ok = args }\nend\n"
+    );
+    assert!(!names(&client).iter().any(|name| name == "messy"));
+
+    // A dry run shows the plan and changes nothing.
+    let one = thread_number(1);
+    client
+        .create_thread("fin", "general", "Ship the fix", Vec::new())
+        .expect("create thread");
+    let claimed = client
+        .claim_thread(claim("fin", 1, "alice", RunnerKind::None, true))
+        .expect("claim");
+    let worktree = PathBuf::from(&claimed.worktree.expect("worktree").path);
+    let cursor = client.ping().expect("ping").cursor;
+    let finish_args = |dry_run: bool| {
+        let mut args = vec![
+            "--agent",
+            "alice",
+            "script",
+            "run",
+            "std.finish",
+            "--arg",
+            "thread=1",
+            "--arg",
+            "commit=0123456",
+            "--arg",
+            "handoff=Ready for review",
+        ];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        args
+    };
+    let preview = harness.cli(&cli, &worktree, &finish_args(true));
+    let Response::ScriptRan {
+        plan,
+        cards_posted,
+        mutations_applied,
+        dry_run,
+        ..
+    } = preview
+    else {
+        panic!("expected script_ran, got {preview:?}");
+    };
+    assert!(dry_run);
+    assert_eq!(mutations_applied, 0);
+    assert!(cards_posted.is_empty());
+    assert_eq!(plan.mutations.len(), 3, "{plan:?}");
+    assert_eq!(
+        client.ping().expect("ping").cursor,
+        cursor,
+        "a dry run writes no event"
+    );
+    let detail = client.get_thread("fin", one).expect("thread");
+    assert!(detail.thread.active_lease.is_some());
+    assert!(detail.cards.is_empty(), "{:?}", detail.cards);
+
+    // The real run posts the result and handoff and releases the lease, together.
+    let (result, posted) = script_result(harness.cli(&cli, &worktree, &finish_args(false)));
+    assert_eq!(
+        result,
+        json!({ "thread": "fin#1", "commit": "0123456", "released": true })
+    );
+    let kinds: Vec<_> = posted.iter().map(|card| card.card_type.as_str()).collect();
+    assert_eq!(kinds, vec!["result", "handoff"]);
+    assert_eq!(posted[0].data["commit"], "0123456");
+    let detail = client.get_thread("fin", one).expect("thread");
+    assert!(detail.thread.active_lease.is_none());
+    assert_eq!(detail.thread.state, slateyard_model::ThreadState::Done);
 }
