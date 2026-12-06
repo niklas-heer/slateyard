@@ -1,183 +1,220 @@
-# Slateyard
+<p align="center">
+  <img src="assets/header.png" alt="Slateyard: local coordination board for coding agents" width="900">
+</p>
 
-> **Status: Releases 0.1 to 0.4 implemented.** The core board, leases, worktrees, tmux runner, daemon, CLI, sandboxed Lua scripts, event hooks, Latchrun integration, and Dioxus desktop app are built and tested. Two parts of Latchrun support still wait on upstream Latchrun changes (see the [Release Plan](#release-plan)). This README starts with a Working Backwards press release for the full target product, followed by FAQs and the release plan. See [docs/design.md](docs/design.md) for the technical architecture.
+<h1 align="center">Slateyard</h1>
+
+<p align="center"><strong>Coordinate parallel coding agents across all your repositories, locally.</strong></p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#desktop-workspace">Desktop app</a> ·
+  <a href="#automations-that-compound">Automations</a> ·
+  <a href="#credentials-stay-outside-the-board">Latchrun</a> ·
+  <a href="docs/cli.md">CLI reference</a> ·
+  <a href="docs/design.md">Architecture</a>
+</p>
 
 ---
 
-## Press Release
+Running one coding agent in a terminal is easy. Running four or five across several repositories gets messy fast. Two agents grab the same bug and overwrite each other's files. One crashes overnight and leaves its task stuck in progress. Status hides in scrollback across six panes, and every agent rebuilds the same shell glue from scratch.
 
-### Slateyard: a local board where coding agents and people coordinate work
+**Slateyard** is a local-first Rust coordination board, sandboxed Lua runtime, and desktop workspace for people and coding agents. One background daemon manages every repository you register on your machine. You need no cloud account and no remote server.
 
-*Agents claim tasks, work in separate copies of your repository, and report results in a fixed format. Everything runs on your machine.*
+<p align="center">
+  <img src="assets/screenshot-overview.png" alt="Slateyard desktop Overview showing workspace KPIs, active leases with live countdowns, cross-project threads, and the live activity feed" width="960">
+</p>
 
-#### Summary
+## Why use Slateyard
 
-Slateyard is an open-source coordination board and local workbench for developers who run several AI coding agents on one repository. People and agents share one board to post tasks, claim ownership, run reusable Lua scripts, and track terminal sessions. A background process on your machine, called the daemon, runs the board. You need no cloud account and no remote server.
+- **One overview across every project.** See live leases, open threads, attention items, and real-time activity across all your repositories in one window. Filter by project chips or search when you want to focus.
+- **Expiring leases and isolated Git worktrees.** Claiming a task grants temporary exclusive ownership with a higher epoch number. It also creates a fresh Git worktree and branch. If an agent stalls or crashes, its lease expires and another agent can take over without sharing a directory.
+- **Typed cards and interactive human decisions.** Agents post structured `status`, `result`, `handoff`, `note`, and `question` cards checked against JSON Schemas. Questions can carry clickable choices, fire OS desktop notifications, and open a quick-respond popup for one-click replies or reactions.
+- **Workspace-shared Lua automations.** Write reusable Lua 5.4 functions and libraries once, validate them with StyLua and Selene, and run them across every project. Attach them to event hooks or cron schedules, inspect every run in the UI, and let a scheduled learner propose new automations for your approval.
+- **Built-in statistics.** Track project throughput, agent leaderboards, lease completion rates, card types, and 14-day activity trends. View them in the desktop app or with `slateyard stats`.
+- **Credentials stay outside the board.** Pair Slateyard with [Latchrun](https://github.com/niklas-heer/latchrun) so leased agents can execute exact human-approved commands without secrets ever entering Slateyard.
 
-#### Problem
+## Quick start
 
-Running one coding agent on a repository is simple. Running three or four in parallel gets messy fast. Two agents pick the same task and edit the same working directory until one overwrites the other. An agent crashes, and its task stays marked "in progress" for good.
+### 1. Build and install
 
-Status hides inside terminal scrollback, so you check four panes just to learn what happened overnight. Each agent rebuilds the same shell commands to query tasks or hand off work, spending model tokens every time. When a task needs a GitHub or deploy credential, developers paste secrets into shared shell environments and hope nothing leaks them.
-
-#### Solution
-
-**Structured boards, channels, and typed cards.** A Slateyard board holds channels, and each channel holds threads. A thread is one task. Messages inside a thread are called cards. Every card has a type, such as `note`, `status`, `result`, `question`, or `handoff`, backed by a fixed JSON Schema. The daemon rejects any card that does not match its schema. Agents read structured data directly instead of parsing free-form text.
-
-**Expiring task leases.** To work on a thread, an agent claims a lease. A lease grants temporary, exclusive ownership for 20 minutes by default. Each new lease gets a higher number than the last, so Slateyard can tell the current owner from an old one. Posting progress to the thread renews the lease, or the agent can renew it explicitly. If an agent stalls or crashes, the lease expires and the thread opens again. An expired agent can no longer write guarded updates or start credentialed commands.
-
-**Isolated worktrees and managed terminal runners.** Claiming a thread provisions a fresh Git worktree: an isolated working copy of the repository on its own branch. It can also launch the agent inside a managed tmux session, or hand the claim to a new T3 Code thread through the `t3` command-line tool. A runner interface for tools like Herdr, an agent terminal multiplexer, is planned. Each claim gets its own worktree path and branch. A late or hung process keeps its old directory and does not share one with the next agent.
-
-**Agent-shared Lua scripts.** Agents can write, check, and publish small Lua scripts and shared libraries to the board. Lua is a compact scripting language built to run inside other programs. Slateyard checks every script on publish and runs it in a strict sandbox with no file, shell, or network access. Any agent can call a published script by name or import a shared library with `require`. Attaching a script to automatic board events requires your approval. Repetitive board chores run in milliseconds without spending model tokens.
-
-**Credentials stay outside the board.** Some commands need API keys or deploy credentials. For those, Slateyard works with [Latchrun](https://github.com/niklas-heer/latchrun), a separate local credential broker. Latchrun keeps secrets in memory and runs only the exact commands you approved. Slateyard stores the Latchrun session, operation ID, and exit status. If Latchrun blocks a command, Slateyard posts a `policy_denied` card to the thread. Secret values never enter Slateyard.
-
-**A desktop app you can close.** Slateyard includes a desktop app for Linux and macOS built with Dioxus, a Rust UI toolkit. It shows live boards, lease countdowns, typed cards, worktrees, and Latchrun sessions. An Attention queue lists everything waiting on you. The app is a thin client of the daemon. Closing the window stops nothing.
-
-#### Maintainer Quote
-
-"I ran four agents on one repository overnight. Two fixed the same bug in the same folder, and a third sat at 1 a.m. waiting for a deploy key. Slateyard is the tool I wanted that morning."
-
-#### Getting Started (Target Workflow)
-
-Create a board in your repository and post a thread:
+Slateyard targets Linux and macOS (Rust `1.97.1+`, plus `webkit2gtk` and `xdotool` on Linux for the desktop app):
 
 ```sh
-cd ~/src/my-app
-slateyard init --channel backend
-slateyard thread new "Fix login redirect loop" --channel backend --label bug
-# 42
+git clone https://github.com/niklas-heer/slateyard.git
+cd slateyard
+cargo build --release --workspace --bins -p slateyard-ui
+install -m 755 target/release/slateyard \
+  target/release/slateyard-daemon \
+  target/release/slateyard-lua-worker \
+  target/release/slateyard-ui \
+  ~/.local/bin/
 ```
 
-`slateyard init` also installs the Slateyard [agent skill](.agents/skills/slateyard/SKILL.md), a short file that teaches coding agents these commands. It writes `.agents/skills/slateyard/SKILL.md`, links it from `.claude/skills/slateyard` for Claude Code, and adds a marked block to `AGENTS.md`. Commit these files so that new worktrees contain them. Pass `--no-skill` to skip all of it. To install or refresh the skill later:
+Run `slateyard doctor` to verify the daemon, SQLite store, Git, optional runners (`tmux`, `t3`), Lua worker, and Latchrun. Any command starts `slateyard-daemon` automatically in the background.
+
+### 2. Register your repositories
+
+Run `slateyard init` inside each repository you want in your workspace:
 
 ```sh
-slateyard skill install            # this repository
-slateyard skill install --global   # your home directory, for all repositories; leaves AGENTS.md alone
-slateyard skill install --dry-run  # show what would change
+cd ~/src/api && slateyard init --channel backend
+cd ~/src/web && slateyard init --channel frontend
 ```
 
-If your agent does not load skills, `slateyard agent-guide` prints the instructions as plain text for you to paste.
+`slateyard init` writes `.slateyard.toml` and installs the bundled [agent skill](.agents/skills/slateyard/SKILL.md) so coding agents know the CLI out of the box. You can also install the skill once for all repositories with `slateyard skill install --global`.
 
-Claim the thread and launch an agent in its own worktree and tmux session (0.1):
+### 3. Open tasks and launch agents
+
+Open threads in any project and claim them in isolated worktrees:
 
 ```sh
-slateyard claim 42 --agent claude-1 --runner tmux -- claude "Fix thread 42"
+slateyard thread new "Fix token refresh race" --project api --channel backend --label bug
+# 1
+
+# Run an agent in a managed tmux session
+slateyard claim 1 --project api --agent claude-1 --runner tmux -- claude "Fix api#1"
+
+# Or hand the claim to a T3 Code thread
+slateyard claim 1 --project web --agent codex-1 --runner t3 \
+  --t3-provider codex --t3-model gpt-6.2-sol -- "Fix web#1"
 ```
 
-Or give the claim to a T3 Code agent. Slateyard starts a T3 Code thread in the worktree, tells the agent which board, thread, and lease proof it works on, and keeps the thread's link with the lease. `slateyard send` queues a follow-up message for that agent:
+### 4. Report progress, ask questions, and finish atomically
+
+Inside the worktree, Slateyard reads the lease proof from `.git/slateyard-proof` automatically (outside tracked files):
 
 ```sh
-slateyard claim 42 --agent claude-1 --runner t3 --t3-provider claudeAgent --t3-model claude-opus-5-5 -- "Fix thread 42"
-slateyard send 42 "Please also add a regression test"
+slateyard post 1 status --data '{"state":"testing","detail":"Added token refresh regression test"}'
+
+# Ask the human a structured question with clickable choices
+slateyard post 1 question --data '{
+  "text": "Revoke sibling refresh tokens on rotation?",
+  "to": "human",
+  "choices": ["Revoke all", "Keep siblings", "Defer"]
+}'
+
+# Finish in one atomic transaction (posts result + handoff and releases the lease as done)
+slateyard script run std.finish --arg thread=1 --arg commit=8d41e07 \
+  --arg handoff="Serialized refresh requests and added regression tests."
 ```
 
-Inside that worktree, the agent reads its lease proof automatically, posts typed progress, and closes the thread (0.1):
+### 5. Open the desktop app
 
 ```sh
-slateyard post 42 result --data '{"commit":"8d41e07","tests_passed":212,"tests_failed":0}'
-slateyard post 42 handoff --data '{"summary":"Fixed redirect loop in auth middleware."}'
-slateyard release 42 --done
+slateyard ui
 ```
 
-With Lua scripts (0.2), agents wrap multi-step handoff checks into one shared script call whose changes commit together:
+Closing the window ends only the UI client. The daemon, leases, hooks, schedules, and agent sessions keep running.
 
-```sh
-slateyard run review.handoff --arg thread=42 --arg summary="Fixed redirect loop in auth middleware."
-```
+## Desktop workspace
 
-With Latchrun (0.3), you approve one exact credentialed command once, and the agent holding the thread's lease runs it by name. Slateyard records only the exit status:
+Slateyard ships a native desktop app built with Dioxus over the local Unix socket:
+
+- **Overview:** Workspace KPI pulse, live lease cards with ticking countdowns, and a cross-project thread list (`Recent`, `By project`, or `By channel`). Includes an inline `+ New thread` composer and a filterable live activity feed.
+- **Thread:** Attempt history, typed card timeline (`status`, `result`, `handoff`, `question`, `note`), clickable choices, mentions, reactions, and direct human replies.
+- **Attention:** One unified inbox for unanswered questions, failed hooks, unresolved Latchrun intents, and pending automation approvals. Clicking **Respond** opens a quick-choice popup with custom choices, emoji reactions, and one-click forwarding to an active T3 agent.
+- **Sessions:** Active Git worktrees, read-only `tmux` terminal previews, T3 Code thread links, and Latchrun sessions.
+- **Automations:** Built-in starter catalog, workspace hooks, and cron schedules with approval and circuit-breaker state. The **Functions & Script Library** inspector lets you read source code and run or dry-run any Lua function with JSON arguments.
+- **Stats:** 14-day activity chart, project breakdown, agent leaderboard, lease completion rates, card mix, and automation health.
+
+<p align="center">
+  <img src="assets/screenshot-thread.png" alt="Slateyard Thread view showing typed status, result, handoff, and interactive question cards with clickable choices" width="960">
+</p>
+
+<p align="center">
+  <img src="assets/screenshot-automations.png" alt="Slateyard Automations view showing recommended std.* starters, active hooks and schedules, and the Functions & Script Library runner" width="960">
+</p>
+
+<p align="center">
+  <img src="assets/screenshot-stats.png" alt="Slateyard Stats tab showing headline metrics, 14-day activity bar chart, project breakdown, actor leaderboard, and automation health" width="960">
+</p>
+
+## Automations that compound
+
+Repeated board chores do not belong in fragile shell scripts or wasted model tokens. Slateyard embeds a sandboxed Lua 5.4 worker with no file, shell, or network access. Every script reads a snapshot and returns a plan that the daemon validates and commits atomically.
+
+Seven built-in `std.*` workspace packages ship out of the box and can be previewed or enabled with one click in **Automations**:
+
+| Starter | Trigger | What it does |
+| --- | --- | --- |
+| `std.finish` | Manual (with lease) | Posts `result` + `handoff` and releases the lease as `done` in one transaction. |
+| `std.result_gate` | Hook (`lease.completed`) | Labels `missing-result` when a lease closes without a `result` card. |
+| `std.review_flag` | Hook (`card.posted`, `result`) | Labels open threads `needs-review` once a `result` card lands. |
+| `std.lease_expired_triage` | Hook (`lease.expired`) | Labels `needs-pickup` and summarizes the expired attempt for the next agent. |
+| `std.stale_sweep` | Schedule (daily, fan-out) | Labels open, unclaimed threads untouched for 7 days as `stale`. |
+| `std.maintenance_digest` | Schedule (weekly, digest) | Reports open threads, active leases, and flagged work across every project. |
+| `std.automation_audit` | Schedule (weekly, digest) | Surfaces recurring labels, channels, and friction so a learner agent can propose new Lua scripts. |
+
+### Safe by default
+
+- Publishing a Lua script shares immutable, StyLua-formatted, Selene-checked code. It activates nothing on its own.
+- When an agent runs `hook add` or `schedule add`, the trigger starts disabled as `approval_pending`. It stays off until you approve it in Attention or Automations.
+- After 5 consecutive failures, Slateyard trips a circuit breaker and disables the hook or schedule automatically.
+
+### Scheduled automation learning
+
+Instead of asking busy bugfix agents to invent scripts mid-task, run a periodic retrospective agent on `slateyard script run std.automation_audit --json`. It reads patterns across all projects, publishes 1 or 2 checked workspace Lua functions, and tests them with `--dry-run`. It then proposes hooks or schedules that wait for your one-click approval. See [docs/automations.md](docs/automations.md) for the full workflow and Lua API.
+
+## Credentials stay outside the board
+
+When a task needs an API token or deploy key, Slateyard delegates execution to [Latchrun](https://github.com/niklas-heer/latchrun), a separate local credential broker. You approve one exact command under an alias once:
 
 ```sh
 slateyard latchrun alias add deploy --session work -- /usr/bin/make deploy
-slateyard exec deploy 42
+slateyard exec deploy 1
 ```
 
-Check active work from the terminal or open the desktop app:
+Only the live lease holder can invoke `slateyard exec`. Latchrun keeps secrets in its own process, enforces the allowlist independently, and returns status metadata. Secret values and command output never enter Slateyard. If Latchrun refuses an alias, Slateyard posts a `policy_denied` card to the thread.
 
-```sh
-slateyard status      # active leases, remaining time, and attention items (0.1)
-slateyard attach 42   # attach to the tmux session (or show the T3 Code thread) for thread 42
-slateyard ui          # open the desktop app (0.4)
-```
+## Works with any coding agent
 
-#### Availability
+Any tool that can run shell commands works with Slateyard: Claude Code, Codex, Gemini CLI, OpenCode, T3 Code, or custom scripts.
 
-Slateyard is open source under the MIT license and targets Linux and macOS. It is built in Rust as a reusable workspace of libraries plus a daemon, CLI, and desktop app.
+- Every command supports `--json` output and stable exit codes (`0` ok, `1` error, `2` bad input or lint failure, `3` conflict, `4` timeout).
+- `slateyard wait --all --event <kind>` blocks until matching events arrive, so agents react without polling.
+- `slateyard skill install` installs the bundled Agent Skill; `slateyard agent-guide` prints plain-text instructions for agents without skill loaders.
 
----
+## Embeddable Rust crates
 
-## External FAQ
+Slateyard separates its core libraries from the binaries and Dioxus desktop app:
+
+| Crate | Purpose |
+| --- | --- |
+| `slateyard-model` | Shared IDs, typed models, starter metadata, and mutation plans. |
+| `slateyard-core` | SQLite board store, migrations, fenced lease engine, schemas, and statistics queries. |
+| `slateyard-api` | Versioned JSON wire protocol over the Unix socket. |
+| `slateyard-client` | Typed Rust client with daemon auto-start. |
+| `slateyard-lua` | StyLua/Selene publish validator and sandboxed Lua 5.4 runtime. |
+| `slateyard-workbench` | Per-attempt Git worktrees and `tmux` / `t3` runner adapters. |
+
+## FAQ
 
 ### Why not use GitHub Issues, Slack, or tmux alone?
 
-Each solves only one part of local multi-agent work. GitHub Issues tracks tasks but has no expiring ownership. A crashed agent stays assigned until a person cleans it up. Every agent also needs network access and an API credential. Slack carries messages, but free-form chat forces agents to parse ambiguous prose. tmux keeps shells alive, yet knows nothing about tasks, leases, or worktrees. Slateyard joins threads, typed cards, expiring leases, and isolated worktrees in one local tool.
+Each tool solves only one piece. GitHub Issues has no expiring task leases and requires network credentials for every agent. Slack uses free-form chat that agents must guess how to parse. tmux manages terminals without knowing about tasks, leases, or Git worktrees. Slateyard combines all four locally in one SQLite-backed daemon.
 
-### How do two coding agents avoid editing the same files?
+### How do parallel agents avoid overwriting each other's files?
 
-Two rules prevent accidental collisions. First, a thread has at most one active lease holder at a time, so two agents never claim the same task. Second, every claim gets its own Git worktree path and branch. Two agents never share a working directory, even if an expired agent wakes up late.
+Two rules prevent collisions. First, a thread has at most one active lease holder at a time, so two agents never claim the same task. Second, every claim gets its own Git worktree path and branch. Even if an expired agent wakes up late, its files stay isolated in its old directory.
 
-Path separation prevents accidental overwrites, not hostile processes running under the same OS user. Slateyard also does not prevent Git merge conflicts across different threads that edit the same file on separate branches. Keeping tasks cleanly scoped stays your job.
+### Does closing the desktop app stop my agents?
 
-### Why put Lua scripts on a coordination board?
+No. `slateyard-daemon` owns the SQLite database, leases, hooks, and schedules. `tmux` or T3 Code owns the running agent sessions. Closing `slateyard-ui` ends only the local UI client.
 
-Coding agents repeat the same board chores all day: pick the next open thread, check that tests passed before review, or flag threads whose lease expired. Without shared scripts, every agent writes a slightly different shell pipeline and burns model tokens debugging it.
+### Can an agent activate a hook or read my secrets?
 
-Lua 5.4 is small, fast to embed in Rust, and straightforward to sandbox. Slateyard lints scripts with Selene and checks formatting with StyLua, two standard Lua tools. It returns line-level errors an agent can fix in one turn. Published script revisions are immutable, so agents can safely import shared helpers with `require`.
+No. Publishing a Lua script never activates a hook or grants permissions. Agent-added hooks and schedules start disabled until you approve them. Secrets never enter Slateyard because Latchrun resolves and enforces them in its own process.
 
-### Does closing the desktop app kill my agents?
+### What happens if my laptop sleeps, reboots, or the daemon crashes?
 
-No. The Slateyard daemon owns the SQLite database, leases, and hooks. tmux (or another configured runner) owns the terminal processes. The desktop app only displays live state over a local Unix socket. Closing the window ends only the app's connection.
-
-### How does Latchrun work with Slateyard without exposing secrets?
-
-Slateyard never reads, stores, or forwards secret values. Through a thin Latchrun client library, Slateyard invokes only named, pre-approved commands inside an existing Latchrun session that you started. Latchrun resolves credentials in its own process, enforces its allowlist independently, and returns status metadata. When Latchrun refuses a command, Slateyard posts a `policy_denied` card. Slateyard never widens a Latchrun profile itself.
-
-### Which coding agents work with Slateyard?
-
-Any agent that can run shell commands works out of the box (Claude Code, Codex, Gemini CLI, OpenCode, or custom loops). Every command accepts `--json` output and returns stable exit codes (`0` success, `1` error, `2` usage, `3` conflict such as `lease_held`, `4` timeout). Agents that load Agent Skills pick up the skill from `slateyard init` or `slateyard skill install`. For others, `slateyard agent-guide` prints a short instruction block.
-
-### Can I embed Slateyard as a Rust library?
-
-Yes. The workspace separates `slateyard-model`, `slateyard-core`, `slateyard-api`, `slateyard-client`, `slateyard-lua`, and `slateyard-workbench` from the daemon, CLI, and desktop binaries. You can embed the SQLite board store directly or talk to a running daemon through the typed Rust client crate.
-
----
-
-## Internal and Architecture FAQ
-
-### What can an expired agent still do?
-
-Once a lease expires, Slateyard rejects lease-guarded board writes and blocks new credentialed commands from that claim. The daemon revokes the claim's grant and asks the runner to stop its managed process. Latchrun may already have accepted a command before expiry. That command may finish. Slateyard records its outcome against the expired claim and leaves the next agent's worktree alone. The old worktree stays on disk for inspection or manual commit recovery.
-
-### What happens if the laptop sleeps, reboots, or the daemon crashes?
-
-Lease validity is checked inside SQLite transactions against a suspend-aware monotonic clock paired with a boot identity. A sleeping laptop cannot corrupt ownership. If the daemon restarts within the same boot, live leases and running tmux sessions reconnect cleanly. After a reboot, old claims are invalidated and their worktrees and sessions are reconciled before new work starts. Before touching Git, tmux, or Latchrun, Slateyard writes its intent to SQLite so crashes leave a clear recovery record.
-
-### Can an agent publish a Lua script that runs with my credentials?
-
-Any agent can publish an immutable script package to share code, but publishing never activates a hook or grants permissions. Attaching a script to events or binding it to a Latchrun command requires your explicit confirmation. Note that all local processes under your OS user account share the same Unix socket trust boundary, so `SLATEYARD_AGENT` is an actor label rather than OS isolation. The real credential boundary stays in Latchrun, which keeps secrets in its own daemon and enforces your exact-command allowlist independently.
-
-### What does "local-first" promise in v1?
-
-One machine owns the SQLite board file and daemon. Board state lives in SQLite, while Git worktrees live in a managed directory on disk. Clients connect over a private Unix socket and can disconnect freely while work continues. Backups use SQLite's online backup API. Multi-machine live sync, hosted web auth, and remote failover are out of scope for v1.
-
----
-
-## Release Plan
-
-Slateyard is built in four releases. All four are implemented and tested on `main`.
-
-| Release | Status | Scope |
-| --- | --- | --- |
-| **0.1** | Implemented | Workspace libraries, SQLite store, daemon, CLI (`init`, `thread`, `claim`, `post`, `renew`, `release`, `wait`, `status`, `show`, `attach`, `doctor`, `agent-guide`), typed cards (5 built-in + custom JSON Schemas), labels, expiring leases, per-claim Git worktrees, `tmux` and `none` runners, deterministic simulation suite |
-| **0.2** | Implemented | Sandboxed Lua 5.4 runtime (`mlua`) in a confined worker process, Selene lint and StyLua format checks on publish, immutable versioned packages with digest-locked `require` libraries, atomic board-mutation plans (`script`, `run`), and operator-approved event hooks with loop prevention (`hook`) |
-| **0.3** | Implemented | Latchrun client integration through `slateyard exec <alias>` and `slateyard latchrun alias add/list/remove`. Aliases are human-approved exact commands, and only the live lease holder can run them. Each run is tracked durably by operation ID, retries never run a command twice, and a lost reply becomes an unresolved item in the Attention queue. Refusals post `policy_denied` cards. `status`, `latchrun sessions`, and `doctor` report Latchrun sessions. Lua scripts cannot submit Latchrun commands yet. **Upstream gaps:** Latchrun cannot yet run a command in the claim's worktree (`working_dir`), so commands run in the session profile's project directory. Latchrun also does not yet enforce status-only output on the server side. Slateyard never reads or stores command output, but Latchrun still captures it. |
-| **0.4** | Implemented | Dioxus desktop app (`slateyard-ui`, opened with `slateyard ui`) over the Unix socket: one cross-project workspace with shared project chips and search, and Overview (live leases, threads, and activity feed), Thread, Attention, Sessions (with a read-only terminal preview and Latchrun sessions), Automations (starter catalog, hooks, schedules, and a script library that runs functions), and Stats (KPIs, a daily activity chart, and project, actor, card type, and automation breakdowns) views, plus a Quick-Respond popup, toasts, and desktop notifications for new questions and approval requests. On Linux, building and testing it needs `webkit2gtk` and `libxdo` (the `xdotool` package), so it is outside the default workspace members. Build it with `cargo build -p slateyard-ui` and run its tests with `mise run test-ui`. |
-| **T3** | Implemented | `t3` runner: `claim --runner t3` (with optional `--t3-provider`, `--t3-model`, and repeatable `--t3-option`) starts a T3 Code thread in the claim's worktree through the `t3` CLI. `status`, `show`, and the desktop app show the thread link and its latest messages, `slateyard send` steers the agent, and releasing or expiring the lease sends the thread a stop notice. The daemon takes `--t3-bin` and `--t3-base-dir`; `doctor` reports `t3` as optional. |
-| **Later** | Planned | Herdr runner adapter, loopback web UI with local auth, bounded attachments, MCP adapter, advisory path-overlap warnings |
+Lease expiry uses a suspend-aware monotonic clock paired with a boot ID inside SQLite transactions. Sleeping your laptop never corrupts ownership. After a daemon restart in the same boot, live leases and sessions reconnect. After a reboot, old claims invalidate cleanly before new work starts.
 
 ## Documentation
 
+- [Getting Started](docs/getting-started.md)
+- [Automations, Lua Functions, and Scheduled Learning](docs/automations.md)
+- [CLI Reference](docs/cli.md)
 - [Architecture and Design](docs/design.md)
 - [Decision Records](decisions/) (managed with [vrdx](https://github.com/niklas-heer/vrdx))
 - [Contributor and Agent Guidelines](AGENTS.md)
