@@ -322,7 +322,16 @@ impl SessionBackend for T3Backend {
         })
     }
 
+    /// Queue the lease notice on a thread that may still act on it. A thread that has
+    /// already settled or no longer exists is left alone: queueing a message would wake it
+    /// for a turn that has nothing to do.
     fn request_stop(&self, handle: &SessionHandle) -> Result<(), WorkbenchError> {
+        if matches!(
+            self.observe(handle),
+            SessionState::Exited { .. } | SessionState::Missing
+        ) {
+            return Ok(());
+        }
         match self.send_message(handle, T3_STOP_NOTICE) {
             Ok(()) | Err(WorkbenchError::T3ThreadMissing { .. }) => Ok(()),
             Err(error) => Err(error),

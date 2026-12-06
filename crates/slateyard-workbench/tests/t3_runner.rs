@@ -443,6 +443,30 @@ esac
     }
 
     #[test]
+    fn request_stop_skips_settled_and_missing_threads() {
+        let fake = FakeT3::new();
+        let backend = fake.backend();
+        fake.set("status", "idle");
+        backend.request_stop(&handle("thread-1")).unwrap();
+        fake.set("status", "cancelled");
+        backend.request_stop(&handle("thread-1")).unwrap();
+        fs::remove_file(fake.state("status")).unwrap();
+        fake.set("missing", "");
+        backend.request_stop(&handle("thread-1")).unwrap();
+        assert!(
+            !fake.read("calls").contains("thread send"),
+            "a settled or missing thread must not be woken: {}",
+            fake.read("calls")
+        );
+        assert_eq!(fake.read("sent"), "");
+
+        fs::remove_file(fake.state("missing")).unwrap();
+        fake.set("status", "running");
+        backend.request_stop(&handle("thread-1")).unwrap();
+        assert_eq!(fake.read("sent"), format!("{T3_STOP_NOTICE}\n--\n"));
+    }
+
+    #[test]
     fn check_available_reports_the_version_or_a_spawn_error() {
         let fake = FakeT3::new();
         assert_eq!(fake.backend().check_available().unwrap(), "t3 v0.1.14-fake");

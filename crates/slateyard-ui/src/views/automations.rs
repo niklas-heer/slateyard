@@ -18,8 +18,9 @@ use crate::format;
 use crate::live;
 use crate::state::{ScriptKey, UiState};
 
-/// Most runs listed under one hook or schedule.
-const RECENT_RUNS: usize = 5;
+/// Most runs listed under one hook or schedule: enough for a full fan-out slot across every
+/// project.
+const RECENT_RUNS: usize = 15;
 
 /// Starter catalog, triggers, and script library.
 #[component]
@@ -171,6 +172,7 @@ fn StarterCardView(state: Signal<UiState>, card: StarterCard) -> Element {
         (None, _, Some(cron)) => format!("cron {cron}"),
         (None, _, None) => "run by an agent with its lease".to_owned(),
     };
+    let target = card.trigger.target_label();
     let card_for_toggle = card.clone();
     let name = starter.name;
     rsx! {
@@ -183,6 +185,9 @@ fn StarterCardView(state: Signal<UiState>, card: StarterCard) -> Element {
             div { class: "starter-title", "{starter.title}" }
             div { class: "starter-desc", "{starter.description}" }
             div { class: "meta", "{recommended}" }
+            if let Some(target) = target {
+                div { class: "meta", "registered as {target}" }
+            }
             div { class: "actions",
                 if let Some((label, enable)) = toggle {
                     button {
@@ -542,7 +547,7 @@ impl From<&HookRun> for HookRunLine {
             id: run.id.to_string(),
             status: run.status.clone(),
             seq: run.event_seq.to_string(),
-            board: None,
+            board: run.board.clone(),
             mutations: run.mutations_applied,
             error: run.error.clone(),
         }

@@ -146,9 +146,10 @@ card, an optional handoff card, and releases the lease as done, all together:
 slateyard script run std.finish --arg thread=42 --arg commit=8d41e07 --arg handoff="What changed"
 ```
 
-With `--runner t3`, `release --done` leaves the T3 Code thread alone, because the
-agent has finished its turn. A plain `release` or an expired lease sends the
-thread a short notice to stop working.
+With `--runner t3`, your own `release` and `release --done` leave the T3 Code
+thread alone, because you are the one letting go. Only an expired, invalidated,
+or taken-over lease sends the thread a short notice to stop working, and only
+while the thread is still running.
 
 ## Wait for events
 
@@ -209,6 +210,9 @@ slateyard script run review.handoff@2 --dry-run --arg thread=42   # show the pla
 Publish a library with `--library` first. Other scripts load it with `require`.
 Publishing rejects files that are not StyLua-formatted or fail the selene linter,
 and reports the lines to fix. `script check --format` rewrites the file for you.
+`script check` only reads the file; `publish` is what resolves and locks the
+libraries it requires. `script publish`, `hook add` and `schedule add` print
+where the result lives: the workspace or one project.
 
 `require("slateyard")` is the API:
 
@@ -307,6 +311,10 @@ slateyard schedule remove sweep --all           # --all addresses a workspace sc
   can only run a workspace script.
 - After downtime, a schedule fires once for the latest missed slot. It does not
   replay every slot it missed.
+- Pausing or removing a schedule marks its unfinished script runs `skipped`;
+  a run that finishes after the pause changes nothing.
+- The actors `slateyard`, `hook:*` and `schedule:*` belong to the daemon. Using
+  one with `--agent` fails with `invalid_input`.
 - A failed script run shows up as `schedule_failed` in `slateyard status` until
   a later run succeeds or you remove the schedule.
 

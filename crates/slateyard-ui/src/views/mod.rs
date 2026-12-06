@@ -92,8 +92,15 @@ async fn refresh(client: SlateyardClient, mut state: Signal<UiState>) -> bool {
 )]
 async fn sync_activity(client: SlateyardClient, mut state: Signal<UiState>) -> bool {
     loop {
-        let since = state.peek().activity.feed_cursor;
-        match live::fetch(client.clone(), move |client| drain_activity(client, since)).await {
+        let (since, scope) = {
+            let ui = state.peek();
+            (ui.activity.feed_cursor, ui.activity.scope.clone())
+        };
+        match live::fetch(client.clone(), move |client| {
+            drain_activity(client, since, scope.as_deref())
+        })
+        .await
+        {
             Ok(delta) => {
                 let more = delta.more;
                 state.write().activity.apply(delta);
@@ -114,6 +121,19 @@ fn refresh_now(_state: Signal<UiState>) {
     refresh_trigger().request();
 }
 
+/// Drain the activity feed; after a failed drain, back off before the next long poll. The
+/// poll waits from the feed cursor too, so it wakes at once and the drain retries without
+/// skipping the events it missed.
+#[expect(
+    clippy::future_not_send,
+    reason = "Dioxus signals are single-threaded; this future runs on the UI's local executor"
+)]
+async fn sync_activity_or_back_off(client: SlateyardClient, state: Signal<UiState>) {
+    if !sync_activity(client, state).await {
+        tokio::time::sleep(live::RETRY_DELAY).await;
+    }
+}
+
 /// Keep the snapshot and activity feed current: reload, then long-poll for the next event and
 /// reload again. Reconnects after failures. No polling happens while the workspace is quiet.
 #[expect(
@@ -123,9 +143,9 @@ fn refresh_now(_state: Signal<UiState>) {
 async fn live_loop(client: SlateyardClient, mut state: Signal<UiState>) {
     loop {
         if refresh(client.clone(), state).await {
-            sync_activity(client.clone(), state).await;
+            sync_activity_or_back_off(client.clone(), state).await;
             loop {
-                let cursor = state.peek().snapshot.cursor;
+                let cursor = state.peek().wait_cursor();
                 let result = live::fetch(client.clone(), move |client| {
                     client.wait_event(live::wait_params(cursor))
                 })
@@ -135,7 +155,7 @@ async fn live_loop(client: SlateyardClient, mut state: Signal<UiState>) {
                         if !refresh(client.clone(), state).await {
                             break;
                         }
-                        sync_activity(client.clone(), state).await;
+                        sync_activity_or_back_off(client.clone(), state).await;
                     }
                     WaitOutcome::Idle => {}
                     WaitOutcome::Failed(message) => {
@@ -174,7 +194,10 @@ pub fn App() -> Element {
             };
             while rx.recv().await.is_some() {
                 while rx.try_recv().is_ok() {}
-                refresh(client.clone(), state).await;
+                if refresh(client.clone(), state).await {
+                    // A changed project selection resets the feed; fill it right away.
+                    sync_activity(client.clone(), state).await;
+                }
             }
         }
     });
@@ -264,7 +287,10 @@ fn ProjectChips(state: Signal<UiState>) -> Element {
             span { class: "strip-label", "Projects" }
             button {
                 class: if all { "chip on" } else { "chip" },
-                onclick: move |_| state.write().clear_project_filter(),
+                onclick: move |_| {
+                    state.write().clear_project_filter();
+                    refresh_now(state);
+                },
                 "All projects"
             }
             for (name, on) in projects {
@@ -281,7 +307,10 @@ fn ProjectChip(state: Signal<UiState>, name: String, on: bool) -> Element {
     rsx! {
         button {
             class: if on { "chip project on" } else { "chip project" },
-            onclick: move |_| state.write().toggle_project(&toggled),
+            onclick: move |_| {
+                state.write().toggle_project(&toggled);
+                refresh_now(state);
+            },
             "{name}"
         }
     }

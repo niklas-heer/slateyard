@@ -19,9 +19,13 @@ use crate::error::{CoreError, CoreResult};
 /// Time zone used when a schedule names none.
 pub const DEFAULT_TIMEZONE: &str = "UTC";
 
-/// Days searched before giving up on finding a matching time (about 8 years), so an
-/// expression that can never match fails cleanly instead of looping.
-const MAX_SEARCH_DAYS: u32 = 8 * 366;
+/// Years searched before giving up on finding a matching time. Rare but valid patterns
+/// need decades: February 29 on a Sunday follows 2032 only in 2060.
+const MAX_SEARCH_YEARS: u32 = 40;
+
+/// Days searched before giving up on finding a matching time, so an expression that can
+/// never match fails cleanly instead of looping.
+const MAX_SEARCH_DAYS: u32 = MAX_SEARCH_YEARS * 366;
 
 /// Resolve a schedule time zone: `UTC`, `local` (the system zone), or an IANA name.
 ///
@@ -281,7 +285,8 @@ impl CronSchedule {
     /// The first matching time strictly after `after_utc_ms`, on a minute boundary.
     ///
     /// # Errors
-    /// Returns [`CoreError::InvalidInput`] when no time matches within about 8 years.
+    /// Returns [`CoreError::InvalidInput`] when no time matches within about
+    /// `MAX_SEARCH_YEARS` years.
     pub fn next_after(&self, after_utc_ms: i64) -> CoreResult<i64> {
         let mut date = timestamp(after_utc_ms)?.to_zoned(self.tz.clone()).date();
         let times = self.times(false);
@@ -297,15 +302,17 @@ impl CronSchedule {
             }
             date = date.tomorrow().map_err(|e| jiff_error(&e))?;
         }
-        Err(CoreError::invalid(
-            "cron expression has no run time within the next 8 years",
-        ))
+        Err(CoreError::invalid(format!(
+            "cron expression has no run time within the next {MAX_SEARCH_YEARS} years"
+        )))
     }
 
     /// The latest matching time in `earliest_utc_ms..=now_utc_ms`, if any.
     ///
-    /// The search walks whole days backwards from `now`, so a long outage costs at most a
-    /// few thousand day checks, never one step per missed minute.
+    /// The search walks whole days backwards, so a long outage costs at most a few thousand
+    /// day checks, never one step per missed minute. It starts a day after `now`'s local
+    /// date: a fall-back transition at midnight can put `now` on a local date before one
+    /// whose earlier occurrence already passed.
     ///
     /// # Errors
     /// Returns [`CoreError::InvalidInput`] for timestamps outside the supported range.
@@ -317,7 +324,11 @@ impl CronSchedule {
         if earliest_utc_ms > now_utc_ms {
             return Ok(None);
         }
-        let mut date = timestamp(now_utc_ms)?.to_zoned(self.tz.clone()).date();
+        let mut date = timestamp(now_utc_ms)?
+            .to_zoned(self.tz.clone())
+            .date()
+            .tomorrow()
+            .map_err(|e| jiff_error(&e))?;
         let first_date = timestamp(earliest_utc_ms)?.to_zoned(self.tz.clone()).date();
         let times = self.times(true);
         for _ in 0..MAX_SEARCH_DAYS {
@@ -329,12 +340,13 @@ impl CronSchedule {
                     let Some(ms) = self.instant(date.at(hour, minute, 0, 0))? else {
                         continue;
                     };
+                    if ms > now_utc_ms {
+                        continue;
+                    }
                     if ms < earliest_utc_ms {
                         return Ok(None);
                     }
-                    if ms <= now_utc_ms {
-                        return Ok(Some(ms));
-                    }
+                    return Ok(Some(ms));
                 }
             }
             date = date.yesterday().map_err(|e| jiff_error(&e))?;
@@ -485,6 +497,37 @@ mod tests {
         assert_eq!(
             next("0 0 29 2 *", "UTC", "2096-03-01T00:00:00Z"),
             "2104-02-29T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn leap_day_sundays_are_found_decades_apart() {
+        // February 29 falls on a Sunday in 2032 and next in 2060.
+        assert_eq!(
+            next("0 0 29 2 */7", "UTC", "2032-03-01T00:00:00Z"),
+            "2060-02-29T00:00:00Z"
+        );
+        let cron = CronSchedule::parse("0 0 29 2 */7", "UTC").unwrap();
+        assert_eq!(
+            cron.latest_at_or_before(ms("2060-03-01T00:00:00Z"), ms("2032-03-01T00:00:00Z"))
+                .unwrap()
+                .map(iso),
+            Some("2060-02-29T00:00:00Z".to_owned())
+        );
+    }
+
+    #[test]
+    fn coalescing_sees_a_midnight_fall_back() {
+        // St. John's left daylight time at 00:01 on 2009-11-01 (02:31 UTC), turning the
+        // clock back to 23:01 on October 31. Midnight of November 1 had already passed
+        // (02:30 UTC) although the local date is October 31 again.
+        let cron = CronSchedule::parse("0 0 * * *", "America/St_Johns").unwrap();
+        let now = ms("2009-11-01T02:45:00Z");
+        assert_eq!(
+            cron.latest_at_or_before(now, ms("2009-10-30T00:00:00Z"))
+                .unwrap()
+                .map(iso),
+            Some("2009-11-01T02:30:00Z".to_owned())
         );
     }
 

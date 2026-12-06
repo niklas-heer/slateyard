@@ -181,6 +181,51 @@ fn events(store: &BoardStore, kind: &str) -> usize {
 }
 
 #[test]
+fn legacy_locks_resolve_inside_the_owning_project_first() {
+    let (_clock, mut store) = setup();
+    let local_source = "return { from = \"project\" }\n";
+    let local = store
+        .publish_script_revision(
+            &ctx("agent-a"),
+            &publish_input(Some(DEMO), "lib.shared", ScriptKind::Library, local_source),
+        )
+        .unwrap();
+    // A workspace library takes the same bare name after the project-local one existed.
+    let shared = store
+        .publish_script_revision(
+            &ctx("agent-a"),
+            &publish_input(None, "lib.shared", ScriptKind::Library, "return {}\n"),
+        )
+        .unwrap();
+    assert_ne!(local.digest, shared.digest);
+
+    // A lock written before workspace packages: bare name, no revision ID.
+    let legacy = LockedDependency {
+        name: "lib.shared".into(),
+        revision: local.revision,
+        digest: local.digest.clone(),
+        revision_id: None,
+    };
+    let resolved = store.resolve_script_lock(Some(DEMO), &legacy).unwrap();
+    assert_eq!(resolved.revision, local);
+    // Outside the project the bare name can only mean the workspace package, whose digest
+    // differs from the lock.
+    assert_eq!(
+        store.resolve_script_lock(None, &legacy).unwrap_err().code(),
+        ErrorCode::InvalidInput
+    );
+    // Publishing with the legacy lock keeps its alias and pins the project revision.
+    let mut entry = publish_input(Some(DEMO), "app", ScriptKind::Runnable, RUNNABLE);
+    entry.dependencies = vec![legacy];
+    let app = store
+        .publish_script_revision(&ctx("agent-a"), &entry)
+        .unwrap();
+    assert_eq!(app.dependencies[0].name, "lib.shared");
+    let bundle = store.load_script_bundle_by_id(&app.id).unwrap();
+    assert_eq!(bundle.libraries, vec![local]);
+}
+
+#[test]
 fn project_local_packages_never_shadow_workspace_packages() {
     let (_clock, mut store) = setup();
     let local = publish(&mut store, Some(DEMO), "foo", "return function()\nend\n").unwrap();
@@ -369,6 +414,27 @@ fn automation_notes_never_answer_a_question() {
         );
     }
     note(&mut store, DEMO, "human", "note", "use 8080");
+    assert_eq!(attention(&store, Some(DEMO), AttentionKind::Question), 0);
+}
+
+#[test]
+fn questions_on_finished_threads_leave_attention() {
+    let (_clock, mut store) = setup();
+    note(&mut store, DEMO, "agent-a", "question", "which port?");
+    assert_eq!(attention(&store, Some(DEMO), AttentionKind::Question), 1);
+    let proof = claim(&mut store, DEMO, "agent-a");
+    store
+        .release_lease(
+            &ctx("agent-a"),
+            &slateyard_core::ReleaseLease {
+                board: DEMO.into(),
+                thread: n(1),
+                proof,
+                done: true,
+                keep_session: false,
+            },
+        )
+        .unwrap();
     assert_eq!(attention(&store, Some(DEMO), AttentionKind::Question), 0);
 }
 
@@ -846,6 +912,200 @@ fn schedules_need_approval_and_trip_the_circuit_breaker() {
     assert!(resumed.enabled);
     assert_eq!(resumed.consecutive_failures, 0);
     assert_eq!(resumed.disabled_reason, None);
+}
+
+#[test]
+fn a_fanout_slot_with_one_failing_project_still_trips_the_circuit_breaker() {
+    let (clock, mut store) = setup();
+    publish(&mut store, None, "sweep", RUNNABLE).unwrap();
+    store
+        .add_schedule(&ctx("operator"), &schedule(None, "sweep", "sweep"))
+        .unwrap();
+    let current =
+        |store: &BoardStore| store.list_schedules(None, true).unwrap().schedules[0].clone();
+    for slot in 1..=CIRCUIT_BREAKER_THRESHOLD {
+        clock.advance(Duration::from_mins(1));
+        let ticks = store.tick_due_schedules().unwrap();
+        assert_eq!(ticks.len(), 2, "slot {slot}");
+        let (demo, web) = (&ticks[0], &ticks[1]);
+        assert_eq!(demo.run.board.as_deref(), Some(DEMO));
+        store
+            .finish_schedule_run(&demo.run.id, "failed", Some("demo is broken"), 0, None)
+            .unwrap();
+        // The slot is still running on the other project: nothing is settled yet.
+        assert_eq!(current(&store).consecutive_failures, slot - 1);
+        store
+            .finish_schedule_run(&web.run.id, "succeeded", None, 0, None)
+            .unwrap();
+        let settled = current(&store);
+        assert_eq!(settled.consecutive_failures, slot, "slot {slot}");
+        assert_eq!(settled.last_run_status.as_deref(), Some("failed"));
+        assert_eq!(settled.last_error.as_deref(), Some("demo is broken"));
+    }
+    let tripped = current(&store);
+    assert!(!tripped.enabled);
+    assert_eq!(
+        tripped.disabled_reason.as_deref(),
+        Some("circuit_breaker: disabled after 5 consecutive failures")
+    );
+
+    // After a resume, a fully successful slot resets the count and the error.
+    store
+        .set_schedule_enabled(&ctx("operator"), None, "sweep", true, true)
+        .unwrap();
+    clock.advance(Duration::from_mins(1));
+    for tick in store.tick_due_schedules().unwrap() {
+        store
+            .finish_schedule_run(&tick.run.id, "succeeded", None, 0, None)
+            .unwrap();
+    }
+    let healthy = current(&store);
+    assert_eq!(healthy.consecutive_failures, 0);
+    assert_eq!(healthy.last_run_status.as_deref(), Some("succeeded"));
+    assert_eq!(healthy.last_error, None);
+}
+
+#[test]
+fn pausing_a_schedule_skips_its_unfinished_runs() {
+    let (clock, mut store) = setup();
+    let script = publish(&mut store, None, "sweep", RUNNABLE).unwrap();
+    store
+        .add_schedule(&ctx("operator"), &schedule(None, "sweep", "sweep"))
+        .unwrap();
+    clock.advance(Duration::from_mins(1));
+    let ticks = store.tick_due_schedules().unwrap();
+    store
+        .finish_schedule_run(&ticks[0].run.id, "failed", Some("boom"), 0, None)
+        .unwrap();
+    // The operator pauses while the second project's run is still pending or running.
+    store
+        .set_schedule_enabled(&ctx("operator"), None, "sweep", false, true)
+        .unwrap();
+    assert!(store.pending_schedule_runs().unwrap().is_empty());
+    let late = ApplyScriptPlan {
+        schedule: Some(slateyard_core::ScheduleTrigger {
+            schedule_id: ticks[1].schedule.id.clone(),
+            run_id: ticks[1].run.id.clone(),
+        }),
+        ..plan(
+            WEB,
+            &script,
+            None,
+            vec![ProposedMutation::AddLabel {
+                thread: n(1),
+                label: "swept".into(),
+            }],
+        )
+    };
+    assert_eq!(
+        store
+            .apply_script_plan(&ctx("schedule:sweep"), &late)
+            .unwrap_err()
+            .code(),
+        ErrorCode::AlreadyExists,
+        "the paused run already finished as skipped"
+    );
+    let detail = store.get_thread(WEB, n(1)).unwrap();
+    assert!(detail.thread.labels.is_empty(), "nothing committed");
+    let runs = store.list_schedules(None, true).unwrap().recent_runs;
+    let skipped = runs.iter().find(|run| run.id == ticks[1].run.id).unwrap();
+    assert_eq!(
+        (skipped.status.as_str(), skipped.error.as_deref()),
+        ("skipped", Some("schedule paused"))
+    );
+    // A skipped run settles the slot, which still failed on the other project.
+    let paused = &store.list_schedules(None, true).unwrap().schedules[0];
+    assert_eq!(paused.consecutive_failures, 1);
+
+    // Resuming never runs a stale slot.
+    store
+        .set_schedule_enabled(&ctx("operator"), None, "sweep", true, true)
+        .unwrap();
+    assert!(store.pending_schedule_runs().unwrap().is_empty());
+}
+
+#[test]
+fn a_hook_disabled_while_it_ran_commits_nothing() {
+    let (_clock, mut store) = setup();
+    let script = publish(&mut store, None, "triage", RUNNABLE).unwrap();
+    let hook = store
+        .add_hook(&ctx("operator"), &workspace_hook("tidy"))
+        .unwrap();
+    let seq = note(&mut store, DEMO, "human", "note", "hello");
+    store
+        .set_hook_enabled(&ctx("operator"), None, "tidy", false, true)
+        .unwrap();
+    let applied = store
+        .apply_script_plan(
+            &ctx("hook:tidy"),
+            &ApplyScriptPlan {
+                hook: Some(HookTrigger {
+                    hook_id: hook.id.clone(),
+                    event_seq: seq,
+                    ancestry: CausalAncestry::default(),
+                }),
+                ..plan(
+                    DEMO,
+                    &script,
+                    None,
+                    vec![ProposedMutation::AddLabel {
+                        thread: n(1),
+                        label: "triaged".into(),
+                    }],
+                )
+            },
+        )
+        .unwrap();
+    let run = applied.hook_run.unwrap();
+    assert_eq!(run.status, "skipped");
+    assert!(applied.plan.mutations.is_empty());
+    assert!(
+        store
+            .get_thread(DEMO, n(1))
+            .unwrap()
+            .thread
+            .labels
+            .is_empty()
+    );
+    // A failure reported after the hook was disabled is not counted either.
+    let later = note(&mut store, DEMO, "human", "note", "again");
+    let failed = store
+        .record_hook_run(&hook.id, later, "failed", Some("boom"), 0)
+        .unwrap();
+    assert_eq!(failed.status, "skipped");
+    assert_eq!(
+        store.list_hooks(None).unwrap().hooks[0].consecutive_failures,
+        0
+    );
+}
+
+#[test]
+fn listed_schedule_runs_truncate_large_outputs() {
+    let (clock, mut store) = setup();
+    publish(&mut store, None, "digest", RUNNABLE).unwrap();
+    store
+        .add_schedule(
+            &ctx("operator"),
+            &AddSchedule {
+                mode: Some(ScheduleMode::WorkspaceDigest),
+                ..schedule(None, "weekly", "digest")
+            },
+        )
+        .unwrap();
+    clock.advance(Duration::from_mins(1));
+    let tick = store.tick_due_schedules().unwrap().remove(0);
+    let big = json!({ "text": "x".repeat(slateyard_core::MAX_LISTED_RUN_OUTPUT_BYTES) });
+    store
+        .finish_schedule_run(&tick.run.id, "succeeded", None, 0, Some(&big))
+        .unwrap();
+    let output = store.list_schedules(None, true).unwrap().recent_runs[0]
+        .output
+        .clone()
+        .unwrap();
+    assert_eq!(output["_truncated"], json!(true));
+    assert!(output["bytes"].as_u64().unwrap() > 32 * 1024);
+    assert!(output["preview"].as_str().unwrap().len() <= 2048);
+    const { assert!(slateyard_core::MAX_SCHEDULE_RUN_PAGE <= 50) };
 }
 
 #[test]

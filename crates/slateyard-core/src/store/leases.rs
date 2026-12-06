@@ -651,10 +651,11 @@ pub fn release_in_tx(
     } else {
         AttemptDisposition::Released
     };
-    // A T3 Code agent that completes its own work with `release --done` has already
-    // finished its turn; sending it a stop notice would only wake it for a wasted turn.
-    // Unfinished releases, expiry, and invalidation still notify it.
-    let stop_runner = !input.keep_session && (!input.done || attempt.runner != RunnerKind::T3);
+    // A voluntary release proves the holder itself is letting go, so a T3 Code agent has
+    // already ended or is ending its turn; a stop notice would only wake it for a wasted
+    // turn. Expiry, invalidation, and takeover still notify it. tmux sessions are stopped
+    // unless `--keep-session` is set.
+    let stop_runner = !input.keep_session && attempt.runner != RunnerKind::T3;
     let (closed, effects) = close_attempt(
         tx,
         env,

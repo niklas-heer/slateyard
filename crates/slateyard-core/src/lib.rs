@@ -17,8 +17,8 @@ pub use clock::SystemClock;
 pub use error::{CoreError, CoreResult};
 pub use store::{
     BoardStore, DEFAULT_FLEET_EVENTS, DEFAULT_FLEET_THREADS, MAX_BUNDLE_SOURCE_BYTES,
-    MAX_FLEET_THREADS, MAX_HOOK_RUN_PAGE, MAX_PLAN_MUTATIONS, MAX_SCHEDULE_EVERY_SECS,
-    MAX_SCHEDULE_RUN_PAGE, ReadSnapshot, SCHEMA_VERSION,
+    MAX_FLEET_THREADS, MAX_HOOK_RUN_PAGE, MAX_LISTED_RUN_OUTPUT_BYTES, MAX_PLAN_MUTATIONS,
+    MAX_SCHEDULE_EVERY_SECS, MAX_SCHEDULE_RUN_PAGE, ReadSnapshot, SCHEDULE_PAUSED, SCHEMA_VERSION,
 };
 pub use types::{
     ActiveLease, AddHook, AddLatchrunAlias, AddSchedule, AddSchema, Admission, AdmitLatchrunExec,

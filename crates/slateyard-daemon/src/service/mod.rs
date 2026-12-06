@@ -495,6 +495,7 @@ impl Service {
                     board,
                     channel,
                     kinds,
+                    exclude_kinds: Vec::new(),
                     since,
                     limit: 1,
                 };
@@ -714,18 +715,28 @@ impl Service {
                 let ctx = self.context(actor, request_id, None)?;
                 self.remove_schedule(ctx, board, name).await
             }
-            Request::ListFleetThreads { state, limit } => {
-                self.list_fleet_threads(state, limit).await
-            }
+            Request::ListFleetThreads {
+                state,
+                boards,
+                limit,
+            } => self.list_fleet_threads(state, boards, limit).await,
             Request::ListEvents {
                 board,
                 channel,
                 kinds,
+                exclude_kinds,
                 since,
                 limit,
             } => {
-                self.list_events(fleet_event_query(board, channel, kinds, since, limit))
-                    .await
+                self.list_events(fleet_event_query(
+                    board,
+                    channel,
+                    kinds,
+                    exclude_kinds,
+                    since,
+                    limit,
+                ))
+                .await
             }
         }
     }
@@ -737,9 +748,15 @@ impl Service {
         request_id: Option<RequestId>,
         proof: Option<&LeaseProof>,
     ) -> Result<WriteContext, ApiError> {
-        let actor = actor
-            .or_else(|| proof.map(|proof| proof.actor.clone()))
-            .unwrap_or_else(|| self.default_actor.clone());
+        let actor = actor.or_else(|| proof.map(|proof| proof.actor.clone()));
+        if let Some(actor) = &actor
+            && is_reserved_actor(actor)
+        {
+            return Err(invalid(format!(
+                "actor {actor:?} is reserved for the daemon's own writes"
+            )));
+        }
+        let actor = actor.unwrap_or_else(|| self.default_actor.clone());
         let ctx = WriteContext::new(actor).map_err(|error| core_error(&error))?;
         Ok(match request_id {
             Some(id) => ctx.with_request_id(id),
@@ -747,11 +764,11 @@ impl Service {
         })
     }
 
-    /// Whether `actor` may approve hooks and schedules: the daemon's own operator (the
-    /// default actor, which requests without an explicit agent identity act as) or the
-    /// daemon itself. Agents propose; operators approve.
+    /// Whether `actor` may approve hooks and schedules: only the daemon's own operator (the
+    /// default actor, which requests without an explicit agent identity act as). Agents
+    /// propose; operators approve.
     pub(super) fn is_operator(&self, actor: &str) -> bool {
-        actor == self.default_actor || actor == SYSTEM_ACTOR
+        actor == self.default_actor
     }
 
     /// Startup recovery: invalidate attempts from an earlier boot, finish runner stops, and
@@ -870,7 +887,7 @@ impl Service {
         else {
             return Ok(());
         };
-        if record.attempt.disposition == AttemptDisposition::Active {
+        if !stops_closed_session(params.runner, record.attempt.disposition) {
             return Ok(());
         }
         let handle = match record.attempt.session {
@@ -1294,7 +1311,8 @@ impl Service {
     }
 
     /// If the lease ended while the runner was starting, its runner stop may have run before
-    /// the session existed. Stop the new session so it cannot outlive the lease.
+    /// the session existed. Stop the new session so it cannot outlive the lease. A T3 Code
+    /// attempt its holder released or completed is left alone, as a voluntary release is.
     async fn stop_if_lease_ended(&self, handle: SessionHandle) {
         let attempt_id = handle.attempt_id.clone();
         let active = self
@@ -1302,8 +1320,9 @@ impl Service {
             .run(move |store| store.find_attempt(&attempt_id))
             .await
             .map(|record| {
-                record
-                    .is_some_and(|record| record.attempt.disposition == AttemptDisposition::Active)
+                record.is_none_or(|record| {
+                    !stops_closed_session(handle.kind, record.attempt.disposition)
+                })
             });
         match active {
             Ok(true) => {}
@@ -1889,4 +1908,21 @@ fn write_proof_file(dir: &Path, proof: &LeaseProof) -> Result<PathBuf, Workbench
         .map_err(|source| io_error("write", &staging, source))?;
     fs::rename(&staging, &path).map_err(|source| io_error("rename", &staging, source))?;
     Ok(path)
+}
+
+/// Whether `actor` names one of the daemon's own internal writers: the daemon itself, a
+/// hook run, or a schedule run. Socket callers may not act under these names.
+fn is_reserved_actor(actor: &str) -> bool {
+    actor == SYSTEM_ACTOR || actor.starts_with("hook:") || actor.starts_with("schedule:")
+}
+
+/// Whether a session left behind by an attempt in `disposition` should be stopped. A still
+/// active attempt keeps its session. A T3 Code attempt its holder released or completed is
+/// never woken, matching a voluntary release; only expiry and invalidation notify it.
+fn stops_closed_session(runner: RunnerKind, disposition: AttemptDisposition) -> bool {
+    match disposition {
+        AttemptDisposition::Active => false,
+        AttemptDisposition::Completed | AttemptDisposition::Released => runner != RunnerKind::T3,
+        AttemptDisposition::Expired | AttemptDisposition::Invalidated => true,
+    }
 }

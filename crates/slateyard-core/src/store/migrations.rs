@@ -520,6 +520,36 @@ CREATE UNIQUE INDEX schedule_runs_slot_global
 CREATE UNIQUE INDEX schedule_runs_slot_board
     ON schedule_runs(schedule_id, tick_slot_ms, board_id) WHERE board_id IS NOT NULL;
 ",
+    // A schedule run can be `skipped`: its schedule was paused or disabled while the run was
+    // pending or running, so it neither commits nor counts as a failure. `SQLite` cannot
+    // widen a CHECK constraint in place, so the table is rebuilt.
+    r"
+CREATE TABLE schedule_runs_v8 (
+    id TEXT PRIMARY KEY NOT NULL,
+    schedule_id TEXT NOT NULL REFERENCES schedules(id),
+    board_id TEXT REFERENCES boards(id),
+    tick_slot_ms INTEGER NOT NULL,
+    event_seq INTEGER NOT NULL REFERENCES events(seq),
+    status TEXT NOT NULL CHECK (status IN ('emitted', 'succeeded', 'failed', 'skipped')),
+    error TEXT,
+    mutations_applied INTEGER NOT NULL DEFAULT 0 CHECK (mutations_applied >= 0),
+    output_json TEXT,
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+INSERT INTO schedule_runs_v8 (id, schedule_id, board_id, tick_slot_ms, event_seq, status, error,
+    mutations_applied, output_json, created_at_ms)
+SELECT id, schedule_id, board_id, tick_slot_ms, event_seq, status, error, mutations_applied,
+    output_json, created_at_ms
+FROM schedule_runs;
+DROP TABLE schedule_runs;
+ALTER TABLE schedule_runs_v8 RENAME TO schedule_runs;
+CREATE INDEX schedule_runs_failed ON schedule_runs(status) WHERE status = 'failed';
+CREATE INDEX schedule_runs_slot_status ON schedule_runs(schedule_id, tick_slot_ms, status);
+CREATE UNIQUE INDEX schedule_runs_slot_global
+    ON schedule_runs(schedule_id, tick_slot_ms) WHERE board_id IS NULL;
+CREATE UNIQUE INDEX schedule_runs_slot_board
+    ON schedule_runs(schedule_id, tick_slot_ms, board_id) WHERE board_id IS NOT NULL;
+",
 ];
 
 /// Number of migrations shipped with this build.
@@ -1006,6 +1036,58 @@ mod tests {
         assert!(
             conn.execute_batch("UPDATE hooks SET approval_status = 'maybe' WHERE id = 'h';")
                 .is_err()
+        );
+        migrate(&mut conn).unwrap();
+    }
+
+    #[test]
+    fn version_seven_databases_accept_skipped_schedule_runs() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for script in &MIGRATIONS[..7] {
+            conn.execute_batch(script).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 7).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "INSERT INTO boards (id, name, created_at_ms) VALUES ('b', 'app', 1);
+             INSERT INTO events (event_version, kind, board_id, actor, entity_id, payload_json,
+                                 created_at_ms)
+             VALUES (1, 'schedule.tick', 'b', 'ada', 's', '{}', 2);
+             INSERT INTO schedules (id, board_id, name, spec_kind, every_secs, next_run_at_ms,
+                                    approved_by, created_at_ms)
+             VALUES ('s1', 'b', 'pulse', 'every', 60, 0, 'ada', 1);
+             INSERT INTO schedule_runs (id, schedule_id, board_id, tick_slot_ms, event_seq,
+                                        status, output_json, created_at_ms)
+             VALUES ('r1', 's1', 'b', 60, 1, 'failed', '{\"a\":1}', 2);",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let kept: (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, output_json FROM schedule_runs WHERE id = 'r1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, ("failed".to_owned(), Some("{\"a\":1}".to_owned())));
+        let run = |id: &str, slot: i64, board: Option<&str>, status: &str| {
+            conn.execute(
+                "INSERT INTO schedule_runs (id, schedule_id, board_id, tick_slot_ms, event_seq,
+                                            status, created_at_ms)
+                 VALUES (?1, 's1', ?2, ?3, 1, ?4, 1)",
+                rusqlite::params![id, board, slot, status],
+            )
+        };
+        run("r2", 120, Some("b"), "skipped").unwrap();
+        assert!(
+            run("r3", 120, Some("b"), "emitted").is_err(),
+            "duplicate slot"
+        );
+        assert!(run("r4", 180, None, "running").is_err(), "unknown status");
+        run("r5", 180, None, "emitted").unwrap();
+        assert!(
+            run("r6", 180, None, "emitted").is_err(),
+            "duplicate global slot"
         );
         migrate(&mut conn).unwrap();
     }

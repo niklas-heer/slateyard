@@ -31,6 +31,9 @@ const HOOK_CURSOR_KEY: &str = "hook_cursor";
 /// Hook run outcomes accepted by [`BoardStore::record_hook_run`].
 pub const HOOK_RUN_STATUSES: &[&str] = &["succeeded", "failed", "skipped"];
 
+/// Why a run of a hook that was disabled or removed while it ran was skipped.
+pub const HOOK_DISABLED_WHILE_RUNNING: &str = "hook disabled while it ran";
+
 /// Most projects one workspace hook's board filter may name.
 const MAX_BOARD_FILTER: usize = 64;
 
@@ -253,10 +256,19 @@ fn track_hook_outcome(
     Ok(())
 }
 
-const RUN_COLUMNS: &str =
-    "r.id, r.hook_id, r.event_seq, r.status, r.error, r.mutations_applied, r.created_at_ms";
+const RUN_COLUMNS: &str = "r.id, r.hook_id, r.event_seq, r.status, r.error, \
+     r.mutations_applied, r.created_at_ms, eb.name";
 
-type RunRaw = (String, String, i64, String, Option<String>, i64, i64);
+type RunRaw = (
+    String,
+    String,
+    i64,
+    String,
+    Option<String>,
+    i64,
+    i64,
+    Option<String>,
+);
 
 fn run_from_row(row: &Row<'_>) -> rusqlite::Result<RunRaw> {
     Ok((
@@ -267,15 +279,17 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<RunRaw> {
         row.get(4)?,
         row.get(5)?,
         row.get(6)?,
+        row.get(7)?,
     ))
 }
 
 fn run_from_raw(raw: RunRaw) -> CoreResult<HookRun> {
-    let (id, hook_id, seq, status, error, mutations, created_at_ms) = raw;
+    let (id, hook_id, seq, status, error, mutations, created_at_ms, board) = raw;
     Ok(HookRun {
         id: HookRunId::new(id)?,
         hook_id: HookId::new(hook_id)?,
         event_seq: EventSeq::new(to_u64(seq, "event seq")?),
+        board,
         status,
         error,
         mutations_applied: u32::try_from(mutations)
@@ -351,6 +365,16 @@ pub struct NewHookRun<'a> {
     pub mutations_applied: u32,
 }
 
+/// The name of the project with ID `id`, if any.
+fn board_name(conn: &Connection, id: Option<&str>) -> CoreResult<Option<String>> {
+    let Some(id) = id else { return Ok(None) };
+    Ok(conn
+        .query_row("SELECT name FROM boards WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
 /// Insert a hook run and, unless it was skipped, a `hook.ran` event scoped like the
 /// triggering event. The event is stamped with the run as its cause and the triggering
 /// ancestry extended by this hook, so a hook listening to `hook.ran` never re-triggers itself.
@@ -396,6 +420,7 @@ pub fn insert_hook_run(
         .optional()?;
     let (kind, event_board, channel, number, depth, hooks) =
         trigger.ok_or_else(|| CoreError::not_found("event", event_seq.to_string()))?;
+    let board = board_name(conn, event_board.as_deref())?;
     let inserted = conn.execute(
         "INSERT OR IGNORE INTO hook_runs (id, hook_id, event_seq, status, error,
                                           mutations_applied, created_at_ms)
@@ -452,6 +477,7 @@ pub fn insert_hook_run(
         id: run_id.clone(),
         hook_id: hook.id.clone(),
         event_seq,
+        board,
         status: status.to_owned(),
         error: error.map(str::to_owned),
         mutations_applied,
@@ -641,6 +667,7 @@ impl BoardStore {
                 "SELECT {RUN_COLUMNS} FROM hook_runs r
                  JOIN hooks h ON h.id = r.hook_id
                  JOIN events e ON e.seq = r.event_seq
+                 LEFT JOIN boards eb ON eb.id = e.board_id
                  WHERE ?1 IS NULL OR h.board_id = ?1 OR (h.board_id IS NULL AND e.board_id = ?1)
                  ORDER BY r.rowid DESC LIMIT ?2"
             ))?;
@@ -827,7 +854,8 @@ impl BoardStore {
     /// recorded by [`BoardStore::apply_script_plan`] in the plan's own transaction).
     ///
     /// Runs are unique per `(hook_id, event_seq)`, so a hook never runs twice for one event.
-    /// Failed runs emit `hook.ran` and appear as `hook_failed` attention items.
+    /// Failed runs emit `hook.ran` and appear as `hook_failed` attention items. A failed run
+    /// of a hook that is no longer enabled is recorded as `skipped` instead.
     ///
     /// # Errors
     /// Returns [`CoreError::AlreadyExists`] if the hook already ran for the event, and
@@ -846,6 +874,12 @@ impl BoardStore {
                 .next()
                 .ok_or_else(|| CoreError::not_found("hook", hook_id.as_str()))?;
             let run_id = HookRunId::new(env.ids.next_ulid())?;
+            // A hook disabled or removed while it ran does not count the failure.
+            let (status, error) = if status == "failed" && !hook.enabled {
+                ("skipped", Some(HOOK_DISABLED_WHILE_RUNNING))
+            } else {
+                (status, error)
+            };
             let actor = format!("hook:{}", hook.name);
             let env = TxEnv {
                 now: env.now.clone(),

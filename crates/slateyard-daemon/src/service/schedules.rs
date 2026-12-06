@@ -88,14 +88,16 @@ impl Service {
     pub(super) async fn list_fleet_threads(
         &self,
         state: Option<ThreadState>,
+        boards: Vec<String>,
         limit: Option<u32>,
     ) -> Result<Response, ApiError> {
         let list = self
             .store
-            .run(move |store| store.list_fleet_threads(state, limit))
+            .run(move |store| store.list_fleet_threads(state, &boards, limit))
             .await?;
         Ok(Response::FleetThreads {
             threads: list.threads,
+            total: list.total,
             cursor: list.cursor,
         })
     }
@@ -329,6 +331,7 @@ pub(super) fn fleet_event_query(
     board: Option<String>,
     channel: Option<String>,
     kinds: Vec<String>,
+    exclude_kinds: Vec<String>,
     since: Option<slateyard_model::EventSeq>,
     limit: Option<u32>,
 ) -> EventQuery {
@@ -336,6 +339,7 @@ pub(super) fn fleet_event_query(
         board,
         channel,
         kinds,
+        exclude_kinds,
         since,
         limit: limit.map_or(DEFAULT_FLEET_EVENTS, |limit| {
             usize::try_from(limit).unwrap_or(usize::MAX)

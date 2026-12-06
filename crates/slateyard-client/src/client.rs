@@ -608,7 +608,7 @@ impl SlateyardClient {
             format,
         };
         match self.call(request)? {
-            Response::ScriptPublished { revision } => Ok(revision),
+            Response::ScriptPublished { revision, .. } => Ok(revision),
             other => Err(unexpected("script_published", &other)),
         }
     }
@@ -1110,17 +1110,32 @@ impl SlateyardClient {
         }
     }
 
-    /// Threads across every board, most recently updated first.
+    /// Threads across every board (or only `boards`, when not empty), most recently updated
+    /// first. The state and board filters apply before `limit`; the list's `total` counts
+    /// every match.
     ///
     /// # Errors
     /// See [`Self::call`].
     pub fn list_fleet_threads(
         &self,
         state: Option<ThreadState>,
+        boards: Vec<String>,
         limit: Option<u32>,
     ) -> Result<FleetThreadList, ClientError> {
-        match self.call(Request::ListFleetThreads { state, limit })? {
-            Response::FleetThreads { threads, cursor } => Ok(FleetThreadList { threads, cursor }),
+        match self.call(Request::ListFleetThreads {
+            state,
+            boards,
+            limit,
+        })? {
+            Response::FleetThreads {
+                threads,
+                total,
+                cursor,
+            } => Ok(FleetThreadList {
+                threads,
+                total,
+                cursor,
+            }),
             other => Err(unexpected("fleet_threads", &other)),
         }
     }
@@ -1135,6 +1150,7 @@ impl SlateyardClient {
             board: params.board,
             channel: params.channel,
             kinds: params.kinds,
+            exclude_kinds: params.exclude_kinds,
             since: params.since,
             limit: params.limit,
         };

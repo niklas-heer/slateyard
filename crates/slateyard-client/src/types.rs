@@ -405,6 +405,8 @@ pub struct ScheduleList {
 pub struct FleetThreadList {
     /// Threads, most recently updated first.
     pub threads: Vec<slateyard_api::FleetThread>,
+    /// Number of threads matching the filters before the limit.
+    pub total: u64,
     /// Snapshot event cursor.
     pub cursor: slateyard_model::EventSeq,
 }
@@ -418,6 +420,8 @@ pub struct ListEventsParams {
     pub channel: Option<String>,
     /// Event kinds to match (empty matches all).
     pub kinds: Vec<String>,
+    /// Event kinds to leave out (empty leaves out none).
+    pub exclude_kinds: Vec<String>,
     /// Return events strictly after this cursor, oldest first; `None` returns the newest
     /// page, newest first.
     pub since: Option<slateyard_model::EventSeq>,

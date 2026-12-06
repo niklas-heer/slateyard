@@ -296,6 +296,7 @@ fn hooks_response() -> Response {
         ],
         recent_runs: vec![
             HookRun {
+                board: None,
                 id: HookRunId::new("R-2").unwrap(),
                 hook_id: HookId::new("H-1").unwrap(),
                 event_seq: EventSeq::new(39),
@@ -305,6 +306,7 @@ fn hooks_response() -> Response {
                 created_at_ms: 3,
             },
             HookRun {
+                board: None,
                 id: HookRunId::new("R-other").unwrap(),
                 hook_id: HookId::new("H-gone").unwrap(),
                 event_seq: EventSeq::new(30),
@@ -457,10 +459,23 @@ impl Mock {
     }
 }
 
-fn list_events(mock: &Mock, since: Option<EventSeq>, limit: Option<u32>) -> Response {
+fn list_events(
+    mock: &Mock,
+    board: Option<&str>,
+    exclude_kinds: &[String],
+    since: Option<EventSeq>,
+    limit: Option<u32>,
+) -> Response {
     let limit = usize::try_from(limit.unwrap_or(80)).unwrap();
-    let log = mock.events.lock().unwrap().clone();
-    let cursor = log.last().map_or(EventSeq::new(0), |event| event.event.seq);
+    let full = mock.events.lock().unwrap().clone();
+    let cursor = full
+        .last()
+        .map_or(EventSeq::new(0), |event| event.event.seq);
+    let log: Vec<FleetEvent> = full
+        .into_iter()
+        .filter(|event| board.is_none_or(|board| event.board.as_deref() == Some(board)))
+        .filter(|event| !exclude_kinds.contains(&event.event.kind))
+        .collect();
     let events = since.map_or_else(
         || log.iter().rev().take(limit).cloned().collect(),
         |since| {
@@ -474,6 +489,27 @@ fn list_events(mock: &Mock, since: Option<EventSeq>, limit: Option<u32>) -> Resp
     Response::Events { events, cursor }
 }
 
+/// Fleet threads filtered by state and project before the limit, as the daemon does.
+fn list_fleet_threads(
+    state: Option<ThreadState>,
+    boards: &[String],
+    limit: Option<u32>,
+    cursor: EventSeq,
+) -> Response {
+    let matching: Vec<FleetThread> = fleet_threads()
+        .into_iter()
+        .filter(|item| state.is_none_or(|state| item.thread.state == state))
+        .filter(|item| boards.is_empty() || boards.contains(&item.board))
+        .collect();
+    let total = u64::try_from(matching.len()).unwrap();
+    let limit = usize::try_from(limit.unwrap_or(200)).unwrap();
+    Response::FleetThreads {
+        threads: matching.into_iter().take(limit).collect(),
+        total,
+        cursor,
+    }
+}
+
 /// Answer one request the way the daemon would for the two fixture projects.
 fn respond(mock: &Mock, request: &Request) -> Result<Response, ApiError> {
     let cursor = EventSeq::new(READ_CURSOR);
@@ -485,10 +521,11 @@ fn respond(mock: &Mock, request: &Request) -> Result<Response, ApiError> {
         Request::ListBoards => Ok(Response::Boards {
             boards: vec![board("alpha"), board("beta")],
         }),
-        Request::ListFleetThreads { .. } => Ok(Response::FleetThreads {
-            threads: fleet_threads(),
-            cursor,
-        }),
+        Request::ListFleetThreads {
+            state,
+            boards,
+            limit,
+        } => Ok(list_fleet_threads(*state, boards, *limit, cursor)),
         Request::Status { .. } => {
             let active = fleet_threads()
                 .into_iter()
@@ -548,7 +585,19 @@ fn respond(mock: &Mock, request: &Request) -> Result<Response, ApiError> {
         }),
         Request::ListHooks { .. } => Ok(hooks_response()),
         Request::ListSchedules { .. } => Ok(schedules_response()),
-        Request::ListEvents { since, limit, .. } => Ok(list_events(mock, *since, *limit)),
+        Request::ListEvents {
+            board,
+            exclude_kinds,
+            since,
+            limit,
+            ..
+        } => Ok(list_events(
+            mock,
+            board.as_deref(),
+            exclude_kinds,
+            *since,
+            *limit,
+        )),
         other => Err(ApiError::new(
             ErrorCode::Internal,
             format!("mock daemon does not handle {other:?}"),
@@ -598,6 +647,7 @@ fn load_snapshot_reads_every_project_without_board_filtering() {
         &client,
         &SnapshotRequest {
             thread: Some(thread_ref("beta", 7)),
+            ..SnapshotRequest::default()
         },
     )
     .unwrap();
@@ -643,8 +693,14 @@ fn load_snapshot_reads_every_project_without_board_filtering() {
             Request::ListBoards => "boards",
             Request::ListFleetThreads {
                 state: None,
-                limit: Some(300),
-            } => "fleet_threads",
+                boards,
+                limit: Some(1000),
+            } if boards.is_empty() => "fleet_threads",
+            Request::ListFleetThreads {
+                state: Some(ThreadState::Open),
+                limit: Some(1),
+                ..
+            } => "open_count",
             Request::Status { board: None } => "status",
             Request::GetThread { board, .. } if board == "beta" => "thread",
             Request::ListScripts { board: None } => "scripts",
@@ -662,6 +718,7 @@ fn load_snapshot_reads_every_project_without_board_filtering() {
             "ping",
             "boards",
             "fleet_threads",
+            "open_count",
             "status",
             "thread",
             "scripts",
@@ -682,6 +739,7 @@ fn load_snapshot_tolerates_missing_threads() {
         &client,
         &SnapshotRequest {
             thread: Some(thread_ref("alpha", 99)),
+            ..SnapshotRequest::default()
         },
     )
     .unwrap();
@@ -717,7 +775,12 @@ impl Loaded {
     }
 
     fn sync_activity(&mut self) {
-        let delta = drain_activity(&self.client, self.state.activity.feed_cursor).unwrap();
+        let delta = drain_activity(
+            &self.client,
+            self.state.activity.feed_cursor,
+            self.state.activity.scope.as_deref(),
+        )
+        .unwrap();
         self.state.activity.apply(delta);
     }
 }
@@ -749,25 +812,40 @@ fn thread_refs(state: &UiState, now: Instant) -> Vec<String> {
 
 #[test]
 fn overview_defaults_to_every_project_and_filters_by_state() {
-    let Loaded {
-        mut state,
-        started_at,
-        ..
-    } = loaded(None);
-    assert_eq!(state.tab, Tab::Overview);
-    assert!(state.project_filter.is_empty());
+    let mut loaded = loaded(None);
+    let started_at = loaded.started_at;
+    assert_eq!(loaded.state.tab, Tab::Overview);
+    assert!(loaded.state.project_filter.is_empty());
     assert_eq!(
-        thread_refs(&state, started_at),
+        thread_refs(&loaded.state, started_at),
         ["beta#7", "beta#8", "alpha#2", "alpha#3"]
     );
-    assert_eq!(state.tab_badge(Tab::Overview), Some(4));
-    state.state_filter = StateFilter::All;
-    assert_eq!(thread_refs(&state, started_at).len(), 6);
-    state.state_filter = StateFilter::Done;
-    assert_eq!(thread_refs(&state, started_at), ["beta#9"]);
-    state.state_filter = StateFilter::Cancelled;
-    assert_eq!(thread_refs(&state, started_at), ["beta#10"]);
-    state.state_filter = StateFilter::Open;
+    assert_eq!(loaded.state.tab_badge(Tab::Overview), Some(4));
+    // The state filter goes to the daemon, which applies it before its limit.
+    for (filter, expected) in [
+        (StateFilter::All, 6),
+        (StateFilter::Done, 1),
+        (StateFilter::Cancelled, 1),
+    ] {
+        assert!(loaded.state.set_state_filter(filter));
+        assert!(!loaded.state.set_state_filter(filter), "unchanged");
+        assert_eq!(
+            loaded.state.snapshot_request().state,
+            filter.as_thread_state()
+        );
+        loaded.refresh();
+        assert_eq!(loaded.state.thread_total(), expected);
+        assert_eq!(
+            u64::try_from(thread_refs(&loaded.state, started_at).len()).unwrap(),
+            expected
+        );
+        // The badge counts open threads whatever the state filter.
+        assert_eq!(loaded.state.tab_badge(Tab::Overview), Some(4));
+    }
+    assert_eq!(thread_refs(&loaded.state, started_at), ["beta#10"]);
+    loaded.state.set_state_filter(StateFilter::Open);
+    loaded.refresh();
+    let state = &loaded.state;
 
     let rows = state.thread_rows(started_at);
     let t3 = rows.iter().find(|row| row.board == "alpha").unwrap();
@@ -789,10 +867,21 @@ fn project_chips_narrow_every_view_but_keep_workspace_items() {
     ]);
     loaded.sync_activity();
     let now = loaded.started_at;
-    let state = &mut loaded.state;
+    assert_eq!(loaded.state.visible_activity().len(), 3);
 
-    state.toggle_project("alpha");
+    // One chip: the Overview and the feed are read for that project alone.
+    loaded.state.toggle_project("alpha");
+    assert_eq!(loaded.state.activity_scope().as_deref(), Some("alpha"));
+    assert!(
+        loaded.state.activity.events.is_empty(),
+        "the feed starts over"
+    );
+    assert_eq!(loaded.state.snapshot_request().boards, ["alpha"]);
+    loaded.refresh();
+    loaded.sync_activity();
+    let state = &mut loaded.state;
     assert_eq!(thread_refs(state, now), ["alpha#2", "alpha#3"]);
+    assert_eq!(state.thread_total(), 2);
     assert_eq!(state.tab_badge(Tab::Overview), Some(2));
 
     let activity: Vec<Option<&str>> = state
@@ -800,7 +889,7 @@ fn project_chips_narrow_every_view_but_keep_workspace_items() {
         .iter()
         .map(|event| event.board.as_deref())
         .collect();
-    assert_eq!(activity, [None, Some("alpha")]);
+    assert_eq!(activity, [Some("alpha")]);
 
     let attention: Vec<Option<&str>> = state
         .visible_attention()
@@ -838,9 +927,12 @@ fn project_chips_narrow_every_view_but_keep_workspace_items() {
         ]
     );
 
-    // Multi-select: both chips show both projects.
+    // Multi-select: both chips show both projects, and the feed reads every project.
     state.toggle_project("beta");
-    assert_eq!(thread_refs(state, now).len(), 4);
+    assert_eq!(state.activity_scope(), None);
+    loaded.refresh();
+    assert_eq!(thread_refs(&loaded.state, now).len(), 4);
+    let state = &mut loaded.state;
     state.toggle_project("alpha");
     state.toggle_project("beta");
     assert!(state.project_filter.is_empty());
@@ -1106,7 +1198,7 @@ fn activity_feed_drains_bursts_in_ascending_batches_without_gaps() {
 
     // First load: the newest page only, cursor at the newest event.
     let mut feed = ActivityFeed::default();
-    let delta = drain_activity(&client, feed.feed_cursor).unwrap();
+    let delta = drain_activity(&client, feed.feed_cursor, None).unwrap();
     assert!(delta.reset);
     assert_eq!(feed.apply(delta), 80);
     assert_eq!(feed.feed_cursor, Some(EventSeq::new(250)));
@@ -1116,7 +1208,7 @@ fn activity_feed_drains_bursts_in_ascending_batches_without_gaps() {
     // A burst far larger than one batch: every event after the cursor arrives, in order.
     append_events(&mock.events, 450);
     mock.requests.lock().unwrap().clear();
-    let delta = drain_activity(&client, feed.feed_cursor).unwrap();
+    let delta = drain_activity(&client, feed.feed_cursor, None).unwrap();
     assert!(!delta.reset && !delta.more);
     let seqs: Vec<u64> = delta.events.iter().map(|e| e.event.seq.get()).collect();
     assert_eq!(seqs, (251..=700).collect::<Vec<_>>());
@@ -1135,13 +1227,13 @@ fn activity_feed_drains_bursts_in_ascending_batches_without_gaps() {
     assert_eq!(feed_seqs(&feed), (501..=700).rev().collect::<Vec<_>>());
 
     // Quiet: nothing new, cursor unchanged.
-    let delta = drain_activity(&client, feed.feed_cursor).unwrap();
+    let delta = drain_activity(&client, feed.feed_cursor, None).unwrap();
     assert!(delta.events.is_empty());
     assert_eq!(feed.apply(delta), 0);
     assert_eq!(feed.feed_cursor, Some(EventSeq::new(700)));
 
     // Re-applying the same events never duplicates them.
-    let replay = drain_activity(&client, Some(EventSeq::new(690))).unwrap();
+    let replay = drain_activity(&client, Some(EventSeq::new(690)), None).unwrap();
     assert_eq!(replay.events.len(), 10);
     assert_eq!(feed.apply(replay), 0);
     assert_eq!(feed.events.len(), FEED_CAPACITY);
@@ -1158,11 +1250,11 @@ fn activity_feed_drain_is_bounded_and_resumes_where_it_stopped() {
     let per_drain = u64::from(FEED_BATCH_LIMIT) * u64::try_from(FEED_MAX_BATCHES).unwrap();
     append_events(&mock.events, per_drain + 5);
 
-    let first = drain_activity(&client, Some(EventSeq::new(0))).unwrap();
+    let first = drain_activity(&client, Some(EventSeq::new(0)), None).unwrap();
     assert!(first.more, "the batch cap stops one drain");
     assert_eq!(first.cursor, EventSeq::new(per_drain));
     assert_eq!(first.events.len(), usize::try_from(per_drain).unwrap());
-    let second = drain_activity(&client, Some(first.cursor)).unwrap();
+    let second = drain_activity(&client, Some(first.cursor), None).unwrap();
     assert!(!second.more);
     let seqs: Vec<u64> = second.events.iter().map(|e| e.event.seq.get()).collect();
     assert_eq!(seqs, (per_drain + 1..=per_drain + 5).collect::<Vec<_>>());
@@ -1179,17 +1271,18 @@ fn activity_feed_survives_a_reconnect_without_dropping_events() {
         cursor: EventSeq::new(10),
         reset: true,
         more: false,
+        scope: None,
     });
 
     // The daemon is down: the drain fails and the cursor stays put.
-    assert!(drain_activity(&client, feed.feed_cursor).is_err());
+    assert!(drain_activity(&client, feed.feed_cursor, None).is_err());
     assert_eq!(feed.feed_cursor, Some(EventSeq::new(10)));
 
     // Back up with events that landed meanwhile (including some the feed already has).
     let mock = Arc::new(Mock::default());
     append_events(&mock.events, 40);
     spawn_mock(&socket, Arc::clone(&mock));
-    let delta = drain_activity(&client, feed.feed_cursor).unwrap();
+    let delta = drain_activity(&client, feed.feed_cursor, None).unwrap();
     assert!(!delta.reset);
     feed.apply(delta);
     assert_eq!(feed.feed_cursor, Some(EventSeq::new(40)));
@@ -1210,13 +1303,131 @@ fn activity_feed_restarts_when_the_daemon_log_is_behind_it() {
         cursor: EventSeq::new(900),
         reset: true,
         more: false,
+        scope: None,
     });
-    let delta = drain_activity(&client, feed.feed_cursor).unwrap();
+    let delta = drain_activity(&client, feed.feed_cursor, None).unwrap();
     assert!(delta.reset);
     feed.apply(delta);
     assert_eq!(feed_seqs(&feed), [5, 4, 3, 2, 1]);
     assert_eq!(feed.feed_cursor, Some(EventSeq::new(5)));
     assert!(u64::from(FEED_INITIAL_LIMIT) > 5);
+}
+
+#[test]
+fn activity_feed_hides_plumbing_and_reads_a_single_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let mock = spawn_daemon(&socket);
+    let client = SlateyardClient::new(&socket);
+    mock.events.lock().unwrap().extend([
+        fleet_event(1, Some("alpha"), "card.posted", Some(2)),
+        fleet_event(2, Some("alpha"), "effect.enqueued", Some(2)),
+        fleet_event(3, Some("alpha"), "lease.renewed", Some(2)),
+        fleet_event(4, Some("beta"), "card.posted", Some(7)),
+    ]);
+    let mut feed = ActivityFeed {
+        scope: Some("alpha".to_owned()),
+        ..ActivityFeed::default()
+    };
+    let delta = drain_activity(&client, None, Some("alpha")).unwrap();
+    feed.apply(delta);
+    assert_eq!(feed_seqs(&feed), [1]);
+    // The cursor still reaches the daemon's head, past the filtered-out events.
+    assert_eq!(feed.feed_cursor, Some(EventSeq::new(4)));
+    mock.events.lock().unwrap().extend([
+        fleet_event(5, Some("beta"), "card.posted", Some(7)),
+        fleet_event(6, Some("alpha"), "effect.updated", Some(2)),
+    ]);
+    let delta = drain_activity(&client, feed.feed_cursor, Some("alpha")).unwrap();
+    assert!(delta.events.is_empty());
+    feed.apply(delta);
+    assert_eq!(
+        feed.feed_cursor,
+        Some(EventSeq::new(6)),
+        "no stall behind filtered events"
+    );
+
+    // A delta read for an older selection never lands in the new feed.
+    let stale = drain_activity(&client, None, None).unwrap();
+    assert!(feed.set_scope(None));
+    assert!(!feed.set_scope(None));
+    let mut old = stale.clone();
+    old.scope = Some("alpha".to_owned());
+    assert_eq!(feed.apply(old), 0);
+    assert_eq!(feed.apply(stale), 3);
+    assert_eq!(feed_seqs(&feed), [5, 4, 1]);
+}
+
+#[test]
+fn the_long_poll_waits_from_the_older_of_the_snapshot_and_feed_cursors() {
+    let mut loaded = loaded(None);
+    // Before the feed's first load, the poll waits from the snapshot cursor.
+    assert_eq!(loaded.state.activity.feed_cursor, None);
+    assert_eq!(loaded.state.wait_cursor(), EventSeq::new(PING_CURSOR));
+
+    // The feed caught up: the poll still never waits past the snapshot.
+    append_events(&loaded.mock.events, 45);
+    loaded.sync_activity();
+    assert_eq!(loaded.state.activity.feed_cursor, Some(EventSeq::new(45)));
+    assert_eq!(loaded.state.wait_cursor(), EventSeq::new(PING_CURSOR));
+
+    // A failed drain leaves the feed behind the snapshot. The poll must wait from the feed
+    // cursor, so the unseen events wake it at once and the drain retries, instead of
+    // stalling until some later event arrives.
+    loaded.state.activity.feed_cursor = Some(EventSeq::new(12));
+    assert_eq!(loaded.state.wait_cursor(), EventSeq::new(12));
+    loaded.sync_activity();
+    assert_eq!(loaded.state.activity.feed_cursor, Some(EventSeq::new(45)));
+    assert_eq!(loaded.state.wait_cursor(), EventSeq::new(PING_CURSOR));
+}
+
+#[test]
+fn starter_cards_target_the_workspace_registration_they_display() {
+    let local = hook(
+        "H-local",
+        Some("beta"),
+        "beta-gate",
+        "std.result_gate",
+        true,
+        APPROVAL_APPROVED,
+    );
+    // Only a project-local registration: the workspace starter is not enabled.
+    let cards = slateyard_ui::automations::starter_cards(std::slice::from_ref(&local), &[]);
+    let gate = cards
+        .iter()
+        .find(|card| card.starter.name == "std.result_gate")
+        .unwrap();
+    assert_eq!(gate.status, StarterStatus::NotEnabled);
+    assert_eq!(gate.trigger.target_label(), None);
+
+    // A live and a pending workspace registration: the card shows the pending one and its
+    // button approves exactly that one.
+    let active = hook(
+        "H-a",
+        None,
+        "gate-live",
+        "std.result_gate",
+        true,
+        APPROVAL_APPROVED,
+    );
+    let pending = hook(
+        "H-p",
+        None,
+        "gate-proposed",
+        "std.result_gate",
+        false,
+        APPROVAL_PENDING,
+    );
+    let cards = slateyard_ui::automations::starter_cards(&[local, active, pending], &[]);
+    let gate = cards
+        .iter()
+        .find(|card| card.starter.name == "std.result_gate")
+        .unwrap();
+    assert_eq!(gate.status, StarterStatus::PendingApproval);
+    assert_eq!(
+        gate.trigger.target_label().as_deref(),
+        Some("gate-proposed (workspace)")
+    );
 }
 
 #[test]

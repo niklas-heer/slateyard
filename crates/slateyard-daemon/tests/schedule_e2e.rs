@@ -180,6 +180,20 @@ fn interval_ticks_wake_board_and_fleet_waiters_and_obey_pause_and_remove() {
         ],
     );
     assert_eq!(denied["code"], "permission_denied", "{denied}");
+    // The daemon's own actor name is reserved: it can neither resume nor propose.
+    let reserved = cli_failure(
+        &harness,
+        &cli,
+        &[
+            "--agent",
+            "slateyard",
+            "schedule",
+            "resume",
+            "heartbeat",
+            "--all",
+        ],
+    );
+    assert_eq!(reserved["code"], "invalid_input", "{reserved}");
     let Response::Schedule { schedule } = harness.cli(
         &cli,
         &harness.root(),
@@ -567,7 +581,7 @@ fn scheduled_scripts_mutate_the_board_and_failures_need_attention() {
         .create_thread("web", "general", "Landing page", Vec::new())
         .expect("create thread");
     let fleet = client
-        .list_fleet_threads(Some(ThreadState::Open), None)
+        .list_fleet_threads(Some(ThreadState::Open), Vec::new(), None)
         .expect("fleet threads");
     let mut boards: Vec<&str> = fleet.threads.iter().map(|t| t.board.as_str()).collect();
     boards.sort_unstable();

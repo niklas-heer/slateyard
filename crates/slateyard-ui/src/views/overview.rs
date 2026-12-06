@@ -15,10 +15,12 @@ use crate::state::{SessionRow, StateFilter, ThreadRow, UiState};
 #[component]
 pub fn OverviewView(state: Signal<UiState>, now: Signal<Instant>) -> Element {
     let now = *now.read();
-    let (rows, leases, activity, state_filter, has_boards) = {
+    let (rows, loaded, total, leases, activity, state_filter, has_boards) = {
         let ui = state.read();
         (
             ui.thread_rows(now),
+            ui.snapshot.threads.len(),
+            ui.thread_total(),
             ui.session_rows(now),
             ui.visible_activity()
                 .into_iter()
@@ -40,6 +42,9 @@ pub fn OverviewView(state: Signal<UiState>, now: Signal<Instant>) -> Element {
     let now_ms = format::now_utc_ms();
     let count = rows.len();
     let noun = if count == 1 { "thread" } else { "threads" };
+    // The daemon applies the project and state filters before its limit; say so when the
+    // limit still cut the list.
+    let truncated = u64::try_from(loaded).unwrap_or(u64::MAX) < total;
     rsx! {
         if !leases.is_empty() {
             section { class: "lease-strip",
@@ -58,11 +63,23 @@ pub fn OverviewView(state: Signal<UiState>, now: Signal<Instant>) -> Element {
                         button {
                             key: "{filter.label()}",
                             class: if filter == state_filter { "chip on" } else { "chip" },
-                            onclick: move |_| state.write().state_filter = filter,
+                            onclick: move |_| {
+                                if state.write().set_state_filter(filter) {
+                                    refresh_now(state);
+                                }
+                            },
                             "{filter.label()}"
                         }
                     }
-                    span { class: "count-text", "{count} {noun}" }
+                    if truncated {
+                        span {
+                            class: "count-text",
+                            title: "The daemon returns the most recently updated threads first",
+                            "Showing {loaded} of {total}"
+                        }
+                    } else {
+                        span { class: "count-text", "{count} {noun}" }
+                    }
                 }
                 if rows.is_empty() {
                     div { class: "empty", "No threads match these filters." }

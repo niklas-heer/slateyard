@@ -21,10 +21,9 @@ use slateyard_core::{
     WriteContext,
 };
 use slateyard_lua::{
-    ExecutionContext, ExecutionLimits, LOCAL_PREFIX, LockedGraph, LuaRuntimeError, ModuleRequest,
-    ResolvedModule, ScriptContext, SnapshotQuery, SnapshotReader, SnapshotReply, TriggerContext,
-    ValidationError, WorkerSupervisor, format_lua, source_digest, validate_package,
-    verify_dependency_graph,
+    ExecutionContext, ExecutionLimits, LockedGraph, LuaRuntimeError, ModuleRequest, ResolvedModule,
+    ScriptContext, SnapshotQuery, SnapshotReader, SnapshotReply, TriggerContext, ValidationError,
+    WorkerSupervisor, format_lua, source_digest, validate_package, verify_dependency_graph,
 };
 use slateyard_model::{
     Clock, ErrorCode, EventSeq, Hook, HookId, LeaseProof, ProposedMutation, STD_SCRIPT_PREFIX,
@@ -290,7 +289,9 @@ fn pin_schemas(
 
 /// Find one library a dependency graph names: by its exact revision ID when the lock has
 /// one, else by address from the publishing scope. A lock written before workspace packages
-/// existed names a project-local package without the `local:` prefix.
+/// existed names a project-local package without the `local:` prefix, so the store resolves
+/// it inside the owning project first, exactly as it does when it verifies the lock. The
+/// import alias stays `lock.name` either way.
 fn find_library(
     store: &BoardStore,
     board: Option<&str>,
@@ -298,20 +299,10 @@ fn find_library(
 ) -> Result<slateyard_core::ScriptDetail, CoreError> {
     match request {
         ModuleRequest::Latest(package) => store.get_script_revision(board, package, None),
-        ModuleRequest::Locked(lock) => {
-            if let Some(id) = &lock.revision_id {
-                return store.script_revision_by_id(id);
-            }
-            match store.get_script_revision(board, &lock.name, Some(lock.revision)) {
-                Err(CoreError::NotFound { .. })
-                    if board.is_some() && !lock.name.starts_with(LOCAL_PREFIX) =>
-                {
-                    let legacy = format!("{LOCAL_PREFIX}{}", lock.name);
-                    store.get_script_revision(board, &legacy, Some(lock.revision))
-                }
-                other => other,
-            }
-        }
+        ModuleRequest::Locked(lock) => lock.revision_id.as_ref().map_or_else(
+            || store.resolve_script_lock(board, lock),
+            |id| store.script_revision_by_id(id),
+        ),
     }
 }
 
@@ -423,7 +414,10 @@ impl Service {
             .run(move |store| store.publish_receipt(&receipt_ctx, &receipt_input))
             .await?
         {
-            return Ok(Response::ScriptPublished { revision });
+            return Ok(Response::ScriptPublished {
+                revision,
+                board: input.board,
+            });
         }
         let (checked_name, checked_source) = (input.name.clone(), input.source.clone());
         let validated = blocking(move || validate_package(&checked_name, &checked_source))
@@ -443,11 +437,12 @@ impl Service {
             .await??;
         input.digest = validated.digest;
         input.dependencies = graph.dependencies;
+        let board = input.board.clone();
         let revision = self
             .store
             .run(move |store| store.publish_script_revision(&ctx, &input))
             .await?;
-        Ok(Response::ScriptPublished { revision })
+        Ok(Response::ScriptPublished { revision, board })
     }
 
     /// Seed the built-in `std.*` packages into the workspace. Unchanged sources publish
@@ -965,6 +960,65 @@ mod tests {
 
     fn hook_id(raw: &str) -> HookId {
         HookId::new(raw).expect("hook id")
+    }
+
+    #[test]
+    fn legacy_locks_find_the_project_library_before_a_same_named_workspace_one() {
+        use slateyard_core::{InitBoard, SystemClock};
+        use slateyard_model::{LockedDependency, ScriptKind, SystemIdSource};
+
+        let mut store =
+            BoardStore::open_in_memory(Arc::new(SystemClock::new()), Arc::new(SystemIdSource))
+                .expect("store");
+        let ctx = WriteContext::new("agent").expect("context");
+        store
+            .init_board(
+                &ctx,
+                &InitBoard {
+                    name: "demo".into(),
+                    repo_root: None,
+                    git_common_dir: None,
+                    default_channel: None,
+                },
+            )
+            .expect("board");
+        let mut publish = |board: Option<&str>, source: &str| {
+            store
+                .publish_script_revision(
+                    &ctx,
+                    &PublishScript {
+                        board: board.map(str::to_owned),
+                        name: "lib.shared".into(),
+                        kind: ScriptKind::Library,
+                        source: source.into(),
+                        digest: source_digest(source),
+                        dependencies: Vec::new(),
+                    },
+                )
+                .expect("publish")
+        };
+        let local = publish(Some("demo"), "return { from = \"project\" }\n");
+        let shared = publish(None, "return {}\n");
+        assert_eq!(shared.revision, local.revision);
+
+        let legacy = LockedDependency {
+            name: "lib.shared".into(),
+            revision: local.revision,
+            digest: local.digest.clone(),
+            revision_id: None,
+        };
+        let found = find_library(&store, Some("demo"), ModuleRequest::Locked(&legacy))
+            .expect("legacy lock");
+        assert_eq!(found.revision, local);
+        // A lock with an exact ID is taken as is, whatever alias it imports under.
+        let exact = LockedDependency {
+            name: "alias".into(),
+            revision_id: Some(shared.id.clone()),
+            ..legacy
+        };
+        let found =
+            find_library(&store, Some("demo"), ModuleRequest::Locked(&exact)).expect("exact lock");
+        assert_eq!(found.revision, shared);
     }
 
     #[test]

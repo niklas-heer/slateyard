@@ -701,6 +701,24 @@ impl BoardStore {
         })
     }
 
+    /// The library revision a lock names, read from a package owned by `board` (`None` for
+    /// a workspace package). A lock without a revision ID predates workspace packages, so a
+    /// bare name resolves inside the owning project first. See [`resolve_lock`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] for an unknown board, package, or revision, and
+    /// [`CoreError::InvalidInput`] when the published digest differs from the lock.
+    pub fn resolve_script_lock(
+        &self,
+        board: Option<&str>,
+        lock: &LockedDependency,
+    ) -> CoreResult<ScriptDetail> {
+        self.read(|conn, _| {
+            let scope = scope_of(conn, board)?;
+            resolve_lock(conn, scope.as_ref(), lock)
+        })
+    }
+
     /// One revision by its exact ID.
     ///
     /// # Errors

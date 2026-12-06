@@ -276,7 +276,7 @@ fn script_response_text(response: &Response) -> String {
                     .join(", ")
             }
         ),
-        Response::ScriptPublished { revision } => published_text(revision),
+        Response::ScriptPublished { revision, board } => published_text(revision, board.as_deref()),
         Response::Scripts { scripts } => scripts_text(scripts),
         Response::ScriptDetail { package, revision } => script_detail_text(package, revision),
         Response::ScriptRan {
@@ -310,8 +310,16 @@ fn fleet_response_text(response: &Response) -> String {
             schedules,
             recent_runs,
         } => schedules_text(schedules, recent_runs),
-        Response::FleetThreads { threads, cursor } => {
-            format!("{}\ncursor: {cursor}", fleet_threads_text(threads))
+        Response::FleetThreads {
+            threads,
+            total,
+            cursor,
+        } => {
+            format!(
+                "{}\nshowing {} of {total}\ncursor: {cursor}",
+                fleet_threads_text(threads),
+                threads.len()
+            )
         }
         Response::Events { events, cursor } => {
             format!("{}\ncursor: {cursor}", fleet_events_text(events))
@@ -452,12 +460,13 @@ fn dependencies_text(revision: &ScriptRevision) -> String {
         .join(", ")
 }
 
-fn published_text(revision: &ScriptRevision) -> String {
+fn published_text(revision: &ScriptRevision, board: Option<&str>) -> String {
     format!(
-        "published {} revision {} ({})\ndigest: {}\nrequires: {}",
+        "published {} revision {} ({}) for {}\ndigest: {}\nrequires: {}",
         clean(&revision.name),
         revision.revision,
         revision.kind.as_str(),
+        owner_text(board),
         clean(&revision.digest),
         dependencies_text(revision)
     )
@@ -592,9 +601,9 @@ fn hook_text(hook: &Hook) -> String {
         )
     };
     format!(
-        "hook {} on {} runs {}@{} on {}{filters} ({state})",
+        "hook {} for {} runs {}@{} on {}{filters} ({state})",
         clean(&hook.name),
-        scope_text(hook.board.as_deref()),
+        owner_text(hook.board.as_deref()),
         clean(&hook.script_name),
         hook.script_revision,
         clean(&hook.event_kind),
@@ -1001,6 +1010,15 @@ fn spec_text(spec: &ScheduleSpec) -> String {
     }
 }
 
+/// The resolved owner of a new package, hook, or schedule: `the workspace` or
+/// `project <name>`.
+fn owner_text(board: Option<&str>) -> String {
+    board.map_or_else(
+        || "the workspace".to_owned(),
+        |name| format!("project {}", clean(name)),
+    )
+}
+
 fn scope_text(board: Option<&str>) -> String {
     board.map_or_else(|| "(workspace)".to_owned(), clean)
 }
@@ -1058,9 +1076,9 @@ fn schedule_text(schedule: &Schedule) -> String {
         other => format!(" ({other})"),
     };
     format!(
-        "schedule {} on {} fires {}{script}{state}; next {}",
+        "schedule {} for {} fires {}{script}{state}; next {}",
         clean(&schedule.name),
-        scope_text(schedule.board.as_deref()),
+        owner_text(schedule.board.as_deref()),
         spec_text(&schedule.spec),
         utc_text(schedule.next_run_at_ms)
     )
@@ -1235,6 +1253,30 @@ mod tests {
             vec!["100".to_owned(), String::new()],
         ];
         assert_eq!(table(&["#", "T"], &rows), "#    T\n1    x\n100");
+    }
+
+    #[test]
+    fn new_automations_name_their_resolved_owner() {
+        assert_eq!(owner_text(None), "the workspace");
+        assert_eq!(owner_text(Some("app")), "project app");
+        let revision = ScriptRevision {
+            id: slateyard_model::ScriptRevisionId::new("01J0000000000000000000000R")
+                .expect("revision id"),
+            script_id: slateyard_model::ScriptId::new("01J0000000000000000000000S")
+                .expect("script id"),
+            name: "local:notify".to_owned(),
+            revision: 2,
+            kind: slateyard_model::ScriptKind::Runnable,
+            digest: "abc".to_owned(),
+            source: String::new(),
+            dependencies: Vec::new(),
+            author: "agent".to_owned(),
+            created_at_ms: 0,
+        };
+        assert!(
+            published_text(&revision, Some("app"))
+                .starts_with("published local:notify revision 2 (runnable) for project app\n")
+        );
     }
 
     #[test]

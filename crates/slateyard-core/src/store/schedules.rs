@@ -9,8 +9,11 @@
 //! one run per project for each slot (its own project, or every project for a workspace
 //! schedule); `(schedule_id, tick_slot_ms, board_id)` uniqueness deduplicates them. A
 //! workspace digest records one read-only run whose JSON result is kept as the run output.
-//! Failed runs count towards a circuit breaker that disables the schedule after
-//! [`CIRCUIT_BREAKER_THRESHOLD`] failing slots in a row.
+//! A slot settles once none of its runs is still `emitted`: it failed if any run failed,
+//! and failing slots count towards a circuit breaker that disables the schedule after
+//! [`CIRCUIT_BREAKER_THRESHOLD`] of them in a row. A run whose schedule was paused, disabled,
+//! or removed while it waited or ran is `skipped`: it commits nothing and counts neither
+//! way.
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
@@ -36,7 +39,15 @@ use crate::types::{
 pub const MAX_SCHEDULE_EVERY_SECS: u64 = 31_622_400;
 
 /// Most recent schedule runs returned by [`BoardStore::list_schedules`].
-pub const MAX_SCHEDULE_RUN_PAGE: usize = 100;
+pub const MAX_SCHEDULE_RUN_PAGE: usize = 50;
+
+/// Largest serialized run output returned inline by [`BoardStore::list_schedules`]. A
+/// larger output is replaced by a truncated preview, so a page of runs stays far below the
+/// wire limit.
+pub const MAX_LISTED_RUN_OUTPUT_BYTES: usize = 32 * 1024;
+
+/// Characters of a truncated run output kept as its preview.
+const TRUNCATED_PREVIEW_CHARS: usize = 2048;
 
 /// Most unfinished script runs returned by [`BoardStore::pending_schedule_runs`].
 const MAX_PENDING_RUNS: usize = 64;
@@ -44,8 +55,11 @@ const MAX_PENDING_RUNS: usize = 64;
 /// How long a schedule whose spec cannot be evaluated waits before trying again.
 const RETRY_BROKEN_SPEC_MS: i64 = 3_600_000;
 
+/// Why a run of a paused schedule was skipped.
+pub const SCHEDULE_PAUSED: &str = "schedule paused";
+
 /// Final statuses accepted by [`BoardStore::finish_schedule_run`].
-const FINISHED_STATUSES: &[&str] = &["succeeded", "failed"];
+const FINISHED_STATUSES: &[&str] = &["succeeded", "failed", "skipped"];
 
 const SCHEDULE_COLUMNS: &str = "s.id, s.board_id, b.name, s.name, s.spec_kind, s.every_secs, \
      s.cron_expr, s.timezone, s.script_name, s.script_revision, s.script_digest, s.enabled, \
@@ -290,6 +304,17 @@ fn query_runs(
     where_clause: &str,
     params: impl rusqlite::Params,
 ) -> CoreResult<Vec<ScheduleRun>> {
+    query_raw_runs(conn, where_clause, params)?
+        .into_iter()
+        .map(run_from_raw)
+        .collect()
+}
+
+fn query_raw_runs(
+    conn: &Connection,
+    where_clause: &str,
+    params: impl rusqlite::Params,
+) -> CoreResult<Vec<RunRaw>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {RUN_COLUMNS} FROM schedule_runs r JOIN schedules s ON s.id = r.schedule_id
          LEFT JOIN boards rb ON rb.id = r.board_id
@@ -298,7 +323,23 @@ fn query_runs(
     let raws = stmt
         .query_map(params, run_from_row)?
         .collect::<Result<Vec<_>, _>>()?;
-    raws.into_iter().map(run_from_raw).collect()
+    Ok(raws)
+}
+
+/// Replace a stored output larger than [`MAX_LISTED_RUN_OUTPUT_BYTES`] with a compact
+/// `{ "_truncated": true, "bytes": N, "preview": "..." }` object.
+fn compact_output(mut raw: RunRaw) -> CoreResult<RunRaw> {
+    if let Some(text) = &raw.output
+        && text.len() > MAX_LISTED_RUN_OUTPUT_BYTES
+    {
+        let preview: String = text.chars().take(TRUNCATED_PREVIEW_CHARS).collect();
+        raw.output = Some(serde_json::to_string(&json!({
+            "_truncated": true,
+            "bytes": text.len(),
+            "preview": preview,
+        }))?);
+    }
+    Ok(raw)
 }
 
 fn page(limit: usize) -> i64 {
@@ -358,8 +399,9 @@ fn first_run_after(spec: &ScheduleSpec, now_ms: i64) -> CoreResult<i64> {
 }
 
 /// The latest due slot at or before `now_ms` (given that `due_ms <= now_ms` is due) and the
-/// next due time strictly after `now_ms`.
-fn coalesce(spec: &ScheduleSpec, due_ms: i64, now_ms: i64) -> CoreResult<(i64, i64)> {
+/// next due time strictly after `now_ms`. The next time is its own result: a slot that is
+/// due still fires when no later one can be computed.
+fn coalesce(spec: &ScheduleSpec, due_ms: i64, now_ms: i64) -> CoreResult<(i64, CoreResult<i64>)> {
     let overflow = || CoreError::internal("schedule time overflow");
     match spec {
         ScheduleSpec::Every { seconds } => {
@@ -372,13 +414,13 @@ fn coalesce(spec: &ScheduleSpec, due_ms: i64, now_ms: i64) -> CoreResult<(i64, i
                 .checked_mul(period)
                 .and_then(|skip| due_ms.checked_add(skip))
                 .ok_or_else(overflow)?;
-            let next = slot.checked_add(period).ok_or_else(overflow)?;
+            let next = slot.checked_add(period).ok_or_else(overflow);
             Ok((slot, next))
         }
         ScheduleSpec::Cron { expr, timezone } => {
             let cron = CronSchedule::parse(expr, timezone)?;
             let slot = cron.latest_at_or_before(now_ms, due_ms)?.unwrap_or(due_ms);
-            Ok((slot, cron.next_after(now_ms)?))
+            Ok((slot, cron.next_after(now_ms)))
         }
     }
 }
@@ -433,53 +475,152 @@ fn reload_schedule(conn: &Connection, id: &ScheduleId) -> CoreResult<Schedule> {
         .ok_or_else(|| CoreError::not_found("schedule", id.as_str()))
 }
 
-/// Count a failed slot and disable the schedule once [`CIRCUIT_BREAKER_THRESHOLD`] slots in
-/// a row failed, emitting `schedule.disabled`. A fan-out slot counts once however many of
-/// its project runs fail. A successful run resets the count.
-fn track_schedule_outcome(
+/// Settle a slot once none of its runs is still `emitted`. A slot with any failed run is
+/// one failure: it sets the schedule's last status and error, counts towards the circuit
+/// breaker, and disables the schedule (emitting `schedule.disabled`) once
+/// [`CIRCUIT_BREAKER_THRESHOLD`] slots in a row failed. A slot whose runs succeeded (some
+/// may have been skipped) resets the count. A slot whose runs were all skipped leaves the
+/// schedule's status alone.
+fn settle_slot(
     conn: &Connection,
     env: &TxEnv<'_>,
-    run: &ScheduleRun,
-    status: &str,
+    schedule_id: &ScheduleId,
+    tick_slot_ms: i64,
 ) -> CoreResult<()> {
-    if status == "succeeded" {
-        conn.execute(
-            "UPDATE schedules SET consecutive_failures = 0 WHERE id = ?1",
-            [run.schedule_id.as_str()],
-        )?;
-        return Ok(());
-    }
-    let slot_failed_before: i64 = conn.query_row(
-        "SELECT count(*) FROM schedule_runs
-         WHERE schedule_id = ?1 AND tick_slot_ms = ?2 AND status = 'failed' AND id != ?3",
-        params![run.schedule_id.as_str(), run.tick_slot_ms, run.id.as_str()],
-        |row| row.get(0),
+    let (emitted, failed, succeeded): (i64, i64, i64) = conn.query_row(
+        "SELECT count(*) FILTER (WHERE status = 'emitted'),
+                count(*) FILTER (WHERE status = 'failed'),
+                count(*) FILTER (WHERE status = 'succeeded')
+         FROM schedule_runs WHERE schedule_id = ?1 AND tick_slot_ms = ?2",
+        params![schedule_id.as_str(), tick_slot_ms],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    if slot_failed_before > 0 {
+    if emitted > 0 {
         return Ok(());
     }
+    if failed == 0 {
+        if succeeded > 0 {
+            conn.execute(
+                "UPDATE schedules SET consecutive_failures = 0, last_run_status = 'succeeded',
+                                      last_error = NULL
+                 WHERE id = ?1",
+                [schedule_id.as_str()],
+            )?;
+        }
+        return Ok(());
+    }
+    let error: Option<String> = conn
+        .query_row(
+            "SELECT error FROM schedule_runs
+             WHERE schedule_id = ?1 AND tick_slot_ms = ?2 AND status = 'failed'
+             ORDER BY rowid DESC LIMIT 1",
+            params![schedule_id.as_str(), tick_slot_ms],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let error = if failed > 1 {
+        error.map(|error| format!("{failed} project runs failed; last: {error}"))
+    } else {
+        error
+    };
     conn.execute(
-        "UPDATE schedules SET consecutive_failures = consecutive_failures + 1 WHERE id = ?1",
-        [run.schedule_id.as_str()],
+        "UPDATE schedules SET consecutive_failures = consecutive_failures + 1,
+                              last_run_status = 'failed', last_error = ?2
+         WHERE id = ?1",
+        params![schedule_id.as_str(), error],
     )?;
-    let schedule = reload_schedule(conn, &run.schedule_id)?;
+    let schedule = reload_schedule(conn, schedule_id)?;
     if schedule.enabled && schedule.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
         let reason = format!(
             "circuit_breaker: disabled after {} consecutive failures",
             schedule.consecutive_failures
         );
-        conn.execute(
-            "UPDATE schedules SET enabled = 0, disabled_reason = ?2 WHERE id = ?1",
-            params![schedule.id.as_str(), reason],
-        )?;
-        let schedule = reload_schedule(conn, &schedule.id)?;
-        schedule_event(conn, env, "schedule.disabled", &schedule)?;
+        disable_schedule(conn, env, &schedule, &reason)?;
     }
     Ok(())
 }
 
-/// Mark an `emitted` run finished, keep the script's JSON `output` (if any), update its
-/// schedule's last status and circuit breaker, and emit `schedule.ran`.
+/// Disable `schedule` with `reason`, skip its unfinished runs, and emit
+/// `schedule.disabled`.
+fn disable_schedule(
+    conn: &Connection,
+    env: &TxEnv<'_>,
+    schedule: &Schedule,
+    reason: &str,
+) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE schedules SET enabled = 0, disabled_reason = ?2 WHERE id = ?1",
+        params![schedule.id.as_str(), reason],
+    )?;
+    skip_pending_runs(
+        conn,
+        env,
+        &schedule.id,
+        &format!("schedule disabled: {reason}"),
+    )?;
+    let schedule = reload_schedule(conn, &schedule.id)?;
+    schedule_event(conn, env, "schedule.disabled", &schedule)?;
+    Ok(())
+}
+
+/// Why a run of `schedule_id` may not commit now: its schedule was paused, disabled, or
+/// removed. `None` when the schedule is live and enabled.
+pub fn schedule_skip_reason(
+    conn: &Connection,
+    schedule_id: &ScheduleId,
+) -> CoreResult<Option<String>> {
+    let state: Option<(bool, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT enabled, removed_at_ms, disabled_reason FROM schedules WHERE id = ?1",
+            [schedule_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    Ok(match state {
+        None | Some((_, Some(_), _)) => Some("schedule removed".to_owned()),
+        Some((false, None, Some(reason))) => Some(format!("schedule disabled: {reason}")),
+        Some((false, None, None)) => Some(SCHEDULE_PAUSED.to_owned()),
+        Some((true, None, _)) => None,
+    })
+}
+
+/// Mark every still `emitted` run of a scripted schedule `skipped` with `reason`, so a
+/// paused, resumed, disabled, or removed schedule never runs a stale slot, and settle the
+/// slots they belonged to. An event schedule's runs are complete once their tick is
+/// emitted, so they stay as they are.
+fn skip_pending_runs(
+    conn: &Connection,
+    env: &TxEnv<'_>,
+    schedule_id: &ScheduleId,
+    reason: &str,
+) -> CoreResult<()> {
+    let slots = conn
+        .prepare(
+            "SELECT DISTINCT r.tick_slot_ms FROM schedule_runs r
+             JOIN schedules s ON s.id = r.schedule_id AND s.script_name IS NOT NULL
+             WHERE r.schedule_id = ?1 AND r.status = 'emitted' ORDER BY r.tick_slot_ms",
+        )?
+        .query_map([schedule_id.as_str()], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    conn.execute(
+        "UPDATE schedule_runs SET status = 'skipped', error = ?2
+         WHERE schedule_id = ?1 AND status = 'emitted'
+           AND EXISTS (SELECT 1 FROM schedules s
+                       WHERE s.id = ?1 AND s.script_name IS NOT NULL)",
+        params![schedule_id.as_str(), reason],
+    )?;
+    for slot in slots {
+        settle_slot(conn, env, schedule_id, slot)?;
+    }
+    Ok(())
+}
+
+/// Mark an `emitted` run finished, keep the script's JSON `output` (if any), settle its
+/// slot (last status and circuit breaker), and emit `schedule.ran`.
+///
+/// A run whose schedule is no longer enabled finishes as `skipped` whatever its outcome,
+/// without output.
 ///
 /// Fails with [`CoreError::AlreadyExists`] when the run already finished.
 pub fn finish_run_in_tx(
@@ -501,6 +642,16 @@ pub fn finish_run_in_tx(
         .into_iter()
         .next()
         .ok_or_else(|| CoreError::not_found("schedule run", run_id.as_str()))?;
+    let skip_reason = if status == "skipped" {
+        None
+    } else {
+        schedule_skip_reason(conn, &run.schedule_id)?
+    };
+    let (status, error, output) = skip_reason
+        .as_deref()
+        .map_or((status, error, output), |reason| {
+            ("skipped", Some(reason), None)
+        });
     let output_json = output
         .filter(|value| !value.is_null())
         .map(serde_json::to_string)
@@ -523,11 +674,7 @@ pub fn finish_run_in_tx(
             key: run_id.as_str().to_owned(),
         });
     }
-    conn.execute(
-        "UPDATE schedules SET last_run_status = ?2, last_error = ?3 WHERE id = ?1",
-        params![run.schedule_id.as_str(), status, error],
-    )?;
-    track_schedule_outcome(conn, env, &run, status)?;
+    settle_slot(conn, env, &run.schedule_id, run.tick_slot_ms)?;
     let schedule = reload_schedule(conn, &run.schedule_id)?;
     insert_event(
         conn,
@@ -624,6 +771,22 @@ fn insert_emitted_run(
     })
 }
 
+/// Whether `slot` already has runs: without a project when `global`, else per project. Each
+/// lookup matches one partial unique index exactly.
+fn slot_fired(conn: &Connection, schedule: &Schedule, slot: i64, global: bool) -> CoreResult<bool> {
+    let sql = if global {
+        "SELECT 1 FROM schedule_runs
+         WHERE schedule_id = ?1 AND tick_slot_ms = ?2 AND board_id IS NULL LIMIT 1"
+    } else {
+        "SELECT 1 FROM schedule_runs
+         WHERE schedule_id = ?1 AND tick_slot_ms = ?2 AND board_id IS NOT NULL LIMIT 1"
+    };
+    let fired: Option<i64> = conn
+        .query_row(sql, params![schedule.id.as_str(), slot], |row| row.get(0))
+        .optional()?;
+    Ok(fired.is_some())
+}
+
 /// Fire one due schedule. Returns one tick per new run: none when the slot already fired,
 /// one for event and digest schedules, and one per project for a fan-out schedule.
 fn tick_one(
@@ -650,21 +813,23 @@ fn tick_one(
             return Ok(Vec::new());
         }
     };
-    let fired: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM schedule_runs WHERE schedule_id = ?1 AND tick_slot_ms = ?2",
-            params![schedule.id.as_str(), slot],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if fired.is_some() {
+    // A slot that fired before has no successor to wait for: keep it as the (disabled)
+    // schedule's last due time.
+    let (next, no_successor) = match next {
+        Ok(next) => (next, None),
+        Err(error) => (slot, Some(error)),
+    };
+    let targets = run_targets(conn, schedule)?;
+    if slot_fired(conn, schedule, slot, targets.iter().all(Option::is_none))? {
         conn.execute(
             "UPDATE schedules SET next_run_at_ms = ?2 WHERE id = ?1",
             params![schedule.id.as_str(), next],
         )?;
+        if let Some(error) = &no_successor {
+            disable_without_successor(conn, env, schedule, error)?;
+        }
         return Ok(Vec::new());
     }
-    let targets = run_targets(conn, schedule)?;
     let run_ids = targets
         .iter()
         .map(|_| ScheduleRunId::new(env.ids.next_ulid()))
@@ -717,6 +882,9 @@ fn tick_one(
             params![schedule.id.as_str(), next, slot],
         )?;
     }
+    if let Some(error) = &no_successor {
+        disable_without_successor(conn, env, schedule, error)?;
+    }
     let schedule = reload_schedule(conn, &schedule.id)?;
     let event = event_by_seq(conn, seq)?;
     Ok(runs
@@ -727,6 +895,17 @@ fn tick_one(
             event: event.clone(),
         })
         .collect())
+}
+
+/// Disable a schedule whose due slot fired but whose next run time cannot be computed.
+fn disable_without_successor(
+    conn: &Connection,
+    env: &TxEnv<'_>,
+    schedule: &Schedule,
+    error: &CoreError,
+) -> CoreResult<()> {
+    let schedule = reload_schedule(conn, &schedule.id)?;
+    disable_schedule(conn, env, &schedule, &format!("no next run time: {error}"))
 }
 
 /// The runnable script a schedule pins. A workspace schedule (`board_id` of `None`) may only
@@ -888,7 +1067,8 @@ impl BoardStore {
     }
 
     /// Live schedules and their most recent runs (newest first, at most
-    /// [`MAX_SCHEDULE_RUN_PAGE`]).
+    /// [`MAX_SCHEDULE_RUN_PAGE`]). A run output over [`MAX_LISTED_RUN_OUTPUT_BYTES`] is
+    /// returned as a truncated preview.
     ///
     /// With `include_all`, every schedule on every board plus the fleet-wide ones. Otherwise
     /// the schedules of `board`, or the fleet-wide schedules when `board` is `None`.
@@ -916,11 +1096,14 @@ impl BoardStore {
                  ORDER BY ifnull(b.name, ''), s.name",
                 params![include_all, scope],
             )?;
-            let recent_runs = query_runs(
+            let recent_runs = query_raw_runs(
                 conn,
                 "(?1 OR s.board_id IS ?2) ORDER BY r.rowid DESC LIMIT ?3",
                 params![include_all, scope, page(MAX_SCHEDULE_RUN_PAGE)],
-            )?;
+            )?
+            .into_iter()
+            .map(|raw| compact_output(raw).and_then(run_from_raw))
+            .collect::<CoreResult<Vec<_>>>()?;
             Ok(ScheduleList {
                 schedules,
                 recent_runs,
@@ -930,7 +1113,8 @@ impl BoardStore {
 
     /// Pause (`enabled: false`) or resume a schedule. Resuming moves the next due time to
     /// the first slot strictly after now, so a long pause never fires a stale tick, and
-    /// resets the failure count and circuit breaker reason. Emits `schedule.paused` or
+    /// resets the failure count and circuit breaker reason. Both mark the schedule's
+    /// unfinished runs `skipped`, so a resumed schedule never runs a stale slot. Emits `schedule.paused` or
     /// `schedule.resumed`; a schedule already in the requested state is returned unchanged.
     ///
     /// Resuming a `pending` schedule approves it (`approved_by` becomes the caller) and
@@ -983,6 +1167,7 @@ impl BoardStore {
             } else {
                 return Ok(schedule);
             }
+            skip_pending_runs(tx, env, &schedule.id, SCHEDULE_PAUSED)?;
             let schedule = reload_schedule(tx, &schedule.id)?;
             let kind = if enabled {
                 "schedule.resumed"
@@ -1016,6 +1201,7 @@ impl BoardStore {
                 "UPDATE schedules SET enabled = 0, removed_at_ms = ?2 WHERE id = ?1",
                 params![schedule.id.as_str(), env.now.utc_ms],
             )?;
+            skip_pending_runs(tx, env, &schedule.id, "schedule removed")?;
             let schedule = Schedule {
                 enabled: false,
                 ..schedule
@@ -1080,9 +1266,11 @@ impl BoardStore {
         })
     }
 
-    /// Record the outcome of a schedule run's pinned script (`succeeded` or `failed`) and
-    /// its JSON `output`, if any. Failed runs appear as `schedule_failed` attention items
-    /// until a later run succeeds, and count towards the circuit breaker. Emits
+    /// Record the outcome of a schedule run's pinned script (`succeeded`, `failed`, or
+    /// `skipped`) and its JSON `output`, if any. Failed runs appear as `schedule_failed`
+    /// attention items until a later run succeeds, and a slot with a failed run counts
+    /// towards the circuit breaker once all its runs finished. A run whose schedule was
+    /// paused, disabled, or removed meanwhile is recorded as `skipped`. Emits
     /// `schedule.ran`.
     ///
     /// # Errors
@@ -1108,5 +1296,19 @@ impl BoardStore {
     /// Returns [`CoreError::NotFound`] for an unknown event.
     pub fn event(&self, seq: EventSeq) -> CoreResult<BoardEvent> {
         self.read(|conn, _| event_by_seq(conn, seq))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_due_slot_survives_a_successor_that_cannot_be_computed() {
+        let spec = ScheduleSpec::Every { seconds: 60 };
+        let due = i64::MAX - 1_000;
+        let (slot, next) = coalesce(&spec, due, i64::MAX - 500).unwrap();
+        assert_eq!(slot, due);
+        assert!(next.is_err());
     }
 }

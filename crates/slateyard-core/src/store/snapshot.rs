@@ -123,7 +123,7 @@ impl ReadSnapshot {
                 .unwrap_or(DEFAULT_FLEET_THREADS)
                 .clamp(1, MAX_FLEET_THREADS),
         );
-        fleet_threads(&self.conn, &self.now, state, limit)
+        fleet_threads(&self.conn, &self.now, state, None, limit)
     }
 
     /// One thread by number, or `None` if it does not exist.

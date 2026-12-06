@@ -321,7 +321,7 @@ fn claim_t3(harness: &Harness, cli: &Path, repo: &Path, agent: &str, thread: &st
 }
 
 #[test]
-fn only_unfinished_releases_and_expiry_send_the_t3_stop_notice() {
+fn only_expiry_sends_the_t3_stop_notice_never_a_voluntary_release() {
     let Some(cli) = cli_binary() else {
         return;
     };
@@ -356,14 +356,15 @@ fn only_unfinished_releases_and_expiry_send_the_t3_stop_notice() {
     assert_eq!(notices(&state), 0);
     assert!(!read(&state, "calls").contains("thread send"));
 
-    // A release without `--done` hands unfinished work back: the agent is told to stop.
+    // A release without `--done` is voluntary too: the holder let go, so no notice.
     let handed_back = claim_t3(&harness, &cli, &repo, "claude-2", "2");
     let Response::Released { .. } =
         harness.cli(&cli, &handed_back, &["--agent", "claude-2", "release", "2"])
     else {
         panic!("release did not return a release");
     };
-    assert_eq!(notices(&state), 1);
+    assert_eq!(notices(&state), 0);
+    assert!(!read(&state, "calls").contains("thread send"));
 
     // Expiry: the lease deadline passes (simulated by moving it into the past while the
     // daemon is down), and the sweep tells the agent its lease is gone.
@@ -380,7 +381,7 @@ fn only_unfinished_releases_and_expiry_send_the_t3_stop_notice() {
     drop(db);
     harness.spawn_daemon();
     let until = deadline(std::time::Duration::from_secs(20));
-    while notices(&state) < 2 {
+    while notices(&state) < 1 {
         assert!(
             std::time::Instant::now() < until,
             "expiry sent no stop notice:\n{}",
@@ -388,7 +389,7 @@ fn only_unfinished_releases_and_expiry_send_the_t3_stop_notice() {
         );
         thread::sleep(POLL);
     }
-    assert_eq!(notices(&state), 2);
+    assert_eq!(notices(&state), 1);
 }
 
 #[test]

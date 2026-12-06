@@ -178,7 +178,7 @@ fn scripts_publish_lint_and_commit_plans_atomically() {
             "--library",
         ],
     );
-    let Response::ScriptPublished { revision } = published else {
+    let Response::ScriptPublished { revision, .. } = published else {
         panic!("expected script_published, got {published:?}");
     };
     assert_eq!(
@@ -198,7 +198,7 @@ fn scripts_publish_lint_and_commit_plans_atomically() {
             &handoff,
         ],
     );
-    let Response::ScriptPublished { revision } = published else {
+    let Response::ScriptPublished { revision, .. } = published else {
         panic!("expected script_published, got {published:?}");
     };
     assert_eq!(revision.kind, ScriptKind::Runnable);
@@ -479,6 +479,20 @@ fn hooks_run_in_the_worker_and_never_trigger_themselves() {
         (2, &json!("permission_denied")),
         "{error}"
     );
+    // Socket callers cannot borrow the daemon's internal identities to approve.
+    for reserved in ["slateyard", "hook:notify", "schedule:nightly"] {
+        let (code, error) = cli_failure(
+            &harness,
+            &cli,
+            &root,
+            &["--agent", reserved, "hook", "enable", "notify"],
+        );
+        assert_eq!(
+            (code, &error["code"]),
+            (2, &json!("invalid_input")),
+            "{reserved}: {error}"
+        );
+    }
     let approved = harness.cli(&cli, &root, &["hook", "enable", "notify"]);
     let Response::Hook { hook } = approved else {
         panic!("expected hook, got {approved:?}");

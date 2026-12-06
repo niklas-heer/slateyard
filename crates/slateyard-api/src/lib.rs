@@ -12,7 +12,7 @@ use slateyard_model::{
 pub use slateyard_model::FleetThread;
 
 /// Wire protocol version.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Request envelope sent as a single JSON line over the local Unix socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -540,6 +540,9 @@ pub enum Request {
         /// Optional lifecycle state filter.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         state: Option<ThreadState>,
+        /// Board names to keep (empty keeps every board). Applied before the limit.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        boards: Vec<String>,
         /// Most threads to return (default 200, at most 1000).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
@@ -556,6 +559,9 @@ pub enum Request {
         /// Event kinds to match (empty matches all).
         #[serde(default)]
         kinds: Vec<String>,
+        /// Event kinds to leave out (empty leaves out none).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exclude_kinds: Vec<String>,
         /// Return events strictly after this cursor, oldest first.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since: Option<EventSeq>,
@@ -775,6 +781,9 @@ pub enum Response {
     ScriptPublished {
         /// The immutable revision, including its locked dependency graph.
         revision: ScriptRevision,
+        /// Project that owns a project-local package; `None` for a workspace package.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<String>,
     },
     /// Script packages.
     Scripts {
@@ -870,6 +879,9 @@ pub enum Response {
     FleetThreads {
         /// Threads, most recently updated first.
         threads: Vec<FleetThread>,
+        /// Number of threads matching the filters before the limit.
+        #[serde(default)]
+        total: u64,
         /// Snapshot event cursor.
         cursor: EventSeq,
     },

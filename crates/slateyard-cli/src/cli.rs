@@ -372,7 +372,8 @@ pub struct RunArgs {
 /// `script` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum ScriptCommand {
-    /// Run every publish check (`StyLua` formatting, selene, requires) without publishing
+    /// Check a source file without publishing it: `StyLua` formatting, selene lints, and the
+    /// form of each `require`. Only `publish` resolves and locks the required libraries.
     Check {
         /// Script name, for example review.handoff
         name: String,

@@ -1674,7 +1674,7 @@ fn script_publish_reads_the_file_and_hook_add_names_the_hook() {
         .ok();
     assert!(
         added.stdout.contains(
-            "hook notify on (workspace) runs notify@1 on card.posted (projects app; channel ops; card type result) (proposed by claude-1; waits for an operator"
+            "hook notify for the workspace runs notify@1 on card.posted (projects app; channel ops; card type result) (proposed by claude-1; waits for an operator"
         ),
         "{added:?}"
     );
@@ -1780,7 +1780,7 @@ fn schedule_commands_parse_intervals_and_scope_to_the_board_or_fleet() {
     assert!(
         added
             .stdout
-            .contains("schedule sweep on app fires every 5400s; next 2026-09-21T"),
+            .contains("schedule sweep for project app fires every 5400s; next 2026-09-21T"),
         "{added:?}"
     );
     let cron = sandbox
@@ -1804,7 +1804,7 @@ fn schedule_commands_parse_intervals_and_scope_to_the_board_or_fleet() {
     let fleet = sandbox
         .run(&["schedule", "add", "digest", "--every", "30", "--all"])
         .ok();
-    assert!(fleet.stdout.contains("on (workspace)"), "{fleet:?}");
+    assert!(fleet.stdout.contains("for the workspace"), "{fleet:?}");
     let table = sandbox.run(&["schedule", "list"]).ok();
     assert!(table.stdout.contains("every 5400s"), "{table:?}");
     sandbox.run(&["--json", "schedule", "list", "--all"]).ok();
@@ -2156,7 +2156,10 @@ fn hook_and_schedule_scopes_default_to_the_workspace() {
             "--all",
         ])
         .ok();
-    assert!(digested.stdout.contains("on (workspace)"), "{digested:?}");
+    assert!(
+        digested.stdout.contains("for the workspace"),
+        "{digested:?}"
+    );
     let swept = sandbox
         .run(&[
             "schedule",

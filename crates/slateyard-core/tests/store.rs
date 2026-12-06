@@ -1030,7 +1030,7 @@ fn effect_status(store: &BoardStore, claimed: &Claimed, kind: EffectKind) -> Eff
 
 #[test]
 fn t3_claims_carry_runner_options_and_bind_a_linked_session() {
-    let (_clock, mut store) = setup();
+    let (clock, mut store) = setup();
     let options = RunnerOptions {
         provider: Some("claudeAgent".into()),
         model: Some("claude-opus-5-5".into()),
@@ -1085,20 +1085,10 @@ fn t3_claims_carry_runner_options_and_bind_a_linked_session() {
     let lease = detail.thread.active_lease.unwrap();
     assert_eq!(lease.session, Some(session));
 
-    // Releasing unfinished work asks the runner to stop the T3 Code thread.
-    let released = store
-        .release_lease(
-            &ctx("claude-1"),
-            &ReleaseLease {
-                board: BOARD.into(),
-                thread: n(1),
-                proof: claimed.proof,
-                done: false,
-                keep_session: false,
-            },
-        )
-        .unwrap();
-    let stop = released
+    // Expiry asks the runner to stop the T3 Code thread, naming the bound session.
+    clock.advance(Duration::from_secs(TTL_SECS));
+    let swept = store.sweep_expired().unwrap();
+    let stop = swept
         .effects
         .iter()
         .find(|effect| effect.kind == EffectKind::RunnerStop)
@@ -1712,7 +1702,7 @@ fn runner_stops(store: &BoardStore) -> usize {
 }
 
 #[test]
-fn clean_t3_completion_never_wakes_the_finished_agent() {
+fn voluntary_t3_releases_never_wake_the_agent() {
     let (clock, mut store) = setup();
     // `release --done` on a T3 Code attempt enqueues no stop: the agent already finished.
     let done = store
@@ -1721,17 +1711,14 @@ fn clean_t3_completion_never_wakes_the_finished_agent() {
     assert!(release(&mut store, &done.proof, true, false).is_empty());
     assert_eq!(runner_stops(&store), 0);
 
-    // An unfinished release still tells the T3 Code thread to stop.
+    // Neither does an unfinished voluntary release: the holder itself let go.
     let paused = store
         .claim_thread(&ctx("claude-2"), &claim_input(2, RunnerKind::T3))
         .unwrap();
-    assert_eq!(
-        release(&mut store, &paused.proof, false, false),
-        [EffectKind::RunnerStop]
-    );
-    assert_eq!(runner_stops(&store), 1);
+    assert!(release(&mut store, &paused.proof, false, false).is_empty());
+    assert_eq!(runner_stops(&store), 0);
 
-    // So does expiry.
+    // Expiry still tells the T3 Code thread to stop.
     store
         .claim_thread(&ctx("claude-3"), &claim_input(3, RunnerKind::T3))
         .unwrap();
@@ -1740,7 +1727,7 @@ fn clean_t3_completion_never_wakes_the_finished_agent() {
     assert_eq!(swept.effects.len(), 1);
     assert_eq!(swept.effects[0].kind, EffectKind::RunnerStop);
     assert_eq!(swept.effects[0].payload["runner"], "t3");
-    assert_eq!(runner_stops(&store), 2);
+    assert_eq!(runner_stops(&store), 1);
 }
 
 #[test]
@@ -1753,11 +1740,19 @@ fn completing_a_tmux_attempt_still_stops_its_session_unless_kept() {
     );
     let second = claim(&mut store, "claude-2", 2);
     assert!(release(&mut store, &second.proof, true, true).is_empty());
+    // An unfinished tmux release stops the session too, unless kept.
+    let third = claim(&mut store, "claude-3", 3);
+    assert_eq!(
+        release(&mut store, &third.proof, false, false),
+        [EffectKind::RunnerStop]
+    );
+    let fourth = claim(&mut store, "claude-4", 3);
+    assert!(release(&mut store, &fourth.proof, false, true).is_empty());
     // A T3 Code attempt released unfinished with `--keep-session` is left alone too.
-    let third = store
-        .claim_thread(&ctx("claude-3"), &claim_input(3, RunnerKind::T3))
+    let fifth = store
+        .claim_thread(&ctx("claude-5"), &claim_input(3, RunnerKind::T3))
         .unwrap();
-    assert!(release(&mut store, &third.proof, false, true).is_empty());
+    assert!(release(&mut store, &fifth.proof, false, true).is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1799,7 +1794,7 @@ fn fleet_threads_span_boards_newest_update_first() {
     let a = claim(&mut store, "claude-1", 3);
     release(&mut store, &a.proof, true, true);
 
-    let all = store.list_fleet_threads(None, None).unwrap();
+    let all = store.list_fleet_threads(None, &[], None).unwrap();
     let order: Vec<(String, u64)> = all
         .threads
         .iter()
@@ -1813,7 +1808,7 @@ fn fleet_threads_span_boards_newest_update_first() {
     assert_eq!(all.cursor, store.cursor().unwrap());
 
     let open = store
-        .list_fleet_threads(Some(ThreadState::Open), None)
+        .list_fleet_threads(Some(ThreadState::Open), &[], None)
         .unwrap();
     assert!(
         open.threads
@@ -1822,12 +1817,24 @@ fn fleet_threads_span_boards_newest_update_first() {
     );
     assert_eq!(open.threads.len(), 3);
     let done = store
-        .list_fleet_threads(Some(ThreadState::Done), None)
+        .list_fleet_threads(Some(ThreadState::Done), &[], None)
         .unwrap();
     assert_eq!(done.threads.len(), 1);
+    assert_eq!((open.total, done.total, all.total), (3, 1, 4));
+    // Board filters apply before the limit, and the total counts every match.
+    let alpha = store
+        .list_fleet_threads(Some(ThreadState::Open), &["alpha".to_owned()], Some(1))
+        .unwrap();
+    assert_eq!(alpha.threads.len(), 1);
+    assert_eq!(alpha.threads[0].board, "alpha");
+    assert_eq!(alpha.total, 1);
+    let demo = store
+        .list_fleet_threads(None, &[BOARD.to_owned()], Some(1))
+        .unwrap();
+    assert_eq!((demo.threads.len(), demo.total), (1, 3));
     assert_eq!(
         store
-            .list_fleet_threads(None, Some(2))
+            .list_fleet_threads(None, &[], Some(2))
             .unwrap()
             .threads
             .len(),
@@ -1835,7 +1842,7 @@ fn fleet_threads_span_boards_newest_update_first() {
     );
     assert_eq!(
         store
-            .list_fleet_threads(None, Some(0))
+            .list_fleet_threads(None, &[], Some(0))
             .unwrap()
             .threads
             .len(),
@@ -1889,6 +1896,25 @@ fn fleet_events_page_newest_first_then_poll_oldest_first() {
         })
         .unwrap();
     assert_eq!(alpha.events.len(), 1);
+    // Excluded kinds are left out of both modes.
+    let quiet = store
+        .list_fleet_events(&EventQuery {
+            since: Some(cursor),
+            exclude_kinds: vec!["card.posted".into()],
+            limit: 80,
+            ..EventQuery::default()
+        })
+        .unwrap();
+    assert!(quiet.events.iter().all(|e| e.event.kind != "card.posted"));
+    let recent = store
+        .list_fleet_events(&EventQuery {
+            exclude_kinds: vec!["card.posted".into()],
+            limit: 80,
+            ..EventQuery::default()
+        })
+        .unwrap();
+    assert!(!recent.events.is_empty());
+    assert!(recent.events.iter().all(|e| e.event.kind != "card.posted"));
     assert_eq!(
         store
             .list_fleet_events(&EventQuery {

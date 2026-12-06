@@ -1017,6 +1017,9 @@ pub struct HookRun {
     pub hook_id: HookId,
     /// Triggering event sequence number.
     pub event_seq: EventSeq,
+    /// Project of the triggering event, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
     /// Outcome (for example, `succeeded`, `failed`, `rejected`).
     pub status: String,
     /// Error message when the run failed or its plan was rejected.

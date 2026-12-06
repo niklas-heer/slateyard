@@ -8,7 +8,7 @@ use super::BoardStore;
 use super::rows::{
     EVENT_COLUMN_COUNT, EVENT_COLUMNS, THREAD_COLUMN_COUNT, THREAD_COLUMNS, THREAD_FROM,
     board_by_name, build_thread, current_cursor, event_from_raw, event_from_row, thread_from_raw,
-    thread_from_row, thread_number, to_i64,
+    thread_from_row, thread_number, to_i64, to_u64,
 };
 
 use crate::error::CoreResult;
@@ -139,6 +139,7 @@ impl BoardStore {
             .since
             .map_or(Ok(0), |seq| to_i64(seq.get(), "event cursor"))?;
         let kinds = event_kinds(query)?;
+        let excluded = excluded_kinds(query)?;
         self.read(|conn, _| {
             let board_id = event_board(conn, query)?;
             let mut stmt = conn.prepare(&format!(
@@ -147,6 +148,7 @@ impl BoardStore {
                    AND (?2 IS NULL OR e.board_id = ?2)
                    AND (?3 IS NULL OR e.channel_name = ?3)
                    AND (?4 IS NULL OR e.kind IN (SELECT value FROM json_each(?4)))
+                   AND (?6 IS NULL OR e.kind NOT IN (SELECT value FROM json_each(?6)))
                  ORDER BY e.seq LIMIT ?5"
             ))?;
             let raws = stmt
@@ -157,6 +159,7 @@ impl BoardStore {
                         query.channel,
                         kinds,
                         i64::try_from(limit).unwrap_or(i64::MAX),
+                        excluded,
                     ],
                     event_from_row,
                 )?
@@ -180,16 +183,23 @@ impl BoardStore {
             .map(|seq| to_i64(seq.get(), "event cursor"))
             .transpose()?;
         let kinds = event_kinds(query)?;
+        let excluded = excluded_kinds(query)?;
         self.read(|conn, _| {
             let board_id = event_board(conn, query)?;
-            let order = if since.is_some() { "ASC" } else { "DESC" };
+            // A plain range on the primary key lets `SQLite` seek straight to the cursor.
+            let (order, after) = if since.is_some() {
+                ("ASC", "e.seq > ?1")
+            } else {
+                ("DESC", "?1 IS NULL")
+            };
             let mut stmt = conn.prepare(&format!(
                 "SELECT {EVENT_COLUMNS}, b.name FROM events e
                  LEFT JOIN boards b ON b.id = e.board_id
-                 WHERE (?1 IS NULL OR e.seq > ?1)
+                 WHERE {after}
                    AND (?2 IS NULL OR e.board_id = ?2)
                    AND (?3 IS NULL OR e.channel_name = ?3)
                    AND (?4 IS NULL OR e.kind IN (SELECT value FROM json_each(?4)))
+                   AND (?6 IS NULL OR e.kind NOT IN (SELECT value FROM json_each(?6)))
                  ORDER BY e.seq {order} LIMIT ?5"
             ))?;
             let raws = stmt
@@ -200,6 +210,7 @@ impl BoardStore {
                         query.channel,
                         kinds,
                         limit,
+                        excluded,
                     ],
                     |row| {
                         Ok((
@@ -226,14 +237,17 @@ impl BoardStore {
     }
 
     /// Threads across every board, most recently updated first (ties by board name, then
-    /// newest thread number), with their board names. `limit` defaults to
-    /// [`DEFAULT_FLEET_THREADS`] and is clamped to `1..=1000`.
+    /// newest thread number), with their board names. `boards`, when not empty, keeps the
+    /// threads of those boards only; the state and board filters apply before the limit.
+    /// `limit` defaults to [`DEFAULT_FLEET_THREADS`] and is clamped to `1..=1000`. The list
+    /// carries the total number of matching threads, so a caller can tell when it was cut.
     ///
     /// # Errors
     /// Returns a storage error.
     pub fn list_fleet_threads(
         &self,
         state: Option<ThreadState>,
+        boards: &[String],
         limit: Option<u32>,
     ) -> CoreResult<FleetThreadList> {
         let limit = i64::from(
@@ -241,17 +255,28 @@ impl BoardStore {
                 .unwrap_or(DEFAULT_FLEET_THREADS)
                 .clamp(1, MAX_FLEET_THREADS),
         );
+        let boards = (!boards.is_empty())
+            .then(|| serde_json::to_string(boards))
+            .transpose()?;
         self.read(|conn, now| {
+            let total: i64 = conn.query_row(
+                "SELECT count(*) FROM threads t JOIN boards b ON b.id = t.board_id
+                 WHERE (?1 IS NULL OR t.state = ?1)
+                   AND (?2 IS NULL OR b.name IN (SELECT value FROM json_each(?2)))",
+                params![state.map(ThreadState::as_str), boards],
+                |row| row.get(0),
+            )?;
             Ok(FleetThreadList {
-                threads: fleet_threads(conn, now, state, limit)?,
+                threads: fleet_threads(conn, now, state, boards.as_deref(), limit)?,
+                total: to_u64(total, "thread count")?,
                 cursor: current_cursor(conn)?,
             })
         })
     }
 }
 
-/// Threads across every board, most recently updated first (ties by board name, then
-/// newest thread number), at most `limit`.
+/// Threads across every board (or the boards named in the JSON array `boards`), most
+/// recently updated first (ties by board name, then newest thread number), at most `limit`.
 ///
 /// # Errors
 /// Returns a storage error.
@@ -259,22 +284,27 @@ pub fn fleet_threads(
     conn: &Connection,
     now: &ClockReading,
     state: Option<ThreadState>,
+    boards: Option<&str>,
     limit: i64,
 ) -> CoreResult<Vec<FleetThread>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {THREAD_COLUMNS}, b.name FROM {THREAD_FROM}
          JOIN boards b ON b.id = t.board_id
          WHERE (?1 IS NULL OR t.state = ?1)
+           AND (?3 IS NULL OR b.name IN (SELECT value FROM json_each(?3)))
          ORDER BY t.updated_at_ms DESC, b.name ASC, t.number DESC
          LIMIT ?2"
     ))?;
     let rows = stmt
-        .query_map(params![state.map(ThreadState::as_str), limit], |row| {
-            Ok((
-                thread_from_row(row)?,
-                row.get::<_, String>(THREAD_COLUMN_COUNT)?,
-            ))
-        })?
+        .query_map(
+            params![state.map(ThreadState::as_str), limit, boards],
+            |row| {
+                Ok((
+                    thread_from_row(row)?,
+                    row.get::<_, String>(THREAD_COLUMN_COUNT)?,
+                ))
+            },
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     rows.into_iter()
         .map(|(raw, board)| {
@@ -299,6 +329,13 @@ pub const MAX_FLEET_THREADS: u32 = 1_000;
 fn event_kinds(query: &EventQuery) -> CoreResult<Option<String>> {
     Ok((!query.kinds.is_empty())
         .then(|| serde_json::to_string(&query.kinds))
+        .transpose()?)
+}
+
+/// The kinds an event query leaves out as a JSON array, or `None` to leave out none.
+fn excluded_kinds(query: &EventQuery) -> CoreResult<Option<String>> {
+    Ok((!query.exclude_kinds.is_empty())
+        .then(|| serde_json::to_string(&query.exclude_kinds))
         .transpose()?)
 }
 
@@ -465,7 +502,8 @@ fn open_questions(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<Atte
          FROM cards q
          JOIN threads t ON t.id = q.thread_id
          JOIN boards b ON b.id = q.board_id
-         WHERE q.card_type = 'question' AND (?1 IS NULL OR q.board_id = ?1)
+         WHERE q.card_type = 'question' AND t.state = 'open'
+           AND (?1 IS NULL OR q.board_id = ?1)
            AND NOT EXISTS (
                SELECT 1 FROM cards r
                WHERE r.thread_id = q.thread_id AND r.rowid > q.rowid AND r.actor != q.actor

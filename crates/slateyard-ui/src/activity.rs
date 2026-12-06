@@ -5,6 +5,11 @@
 //! is already in the feed". After every wakeup [`drain_activity`] reads all events strictly
 //! after the feed cursor in ascending batches, so a burst of events or a reconnect never
 //! leaves a gap in the feed.
+//!
+//! The feed leaves out internal plumbing ([`FEED_EXCLUDED_KINDS`]). When exactly one project
+//! is selected it reads that project's events only ([`ActivityFeed::scope`]), so a quiet
+//! project still shows its own history. A drain that caught up moves the cursor to the
+//! daemon's cursor, so filtered-out events never hold the cursor back.
 
 use slateyard_api::FleetEvent;
 use slateyard_client::{ClientError, ListEventsParams, SlateyardClient};
@@ -12,6 +17,9 @@ use slateyard_model::EventSeq;
 
 /// Most events the feed keeps, newest first.
 pub const FEED_CAPACITY: usize = 200;
+
+/// Internal plumbing events the feed never shows.
+pub const FEED_EXCLUDED_KINDS: &[&str] = &["effect.enqueued", "effect.updated", "lease.renewed"];
 
 /// Size of the newest-events page read when the feed starts (or restarts).
 pub const FEED_INITIAL_LIMIT: u32 = 80;
@@ -36,13 +44,31 @@ pub struct ActivityDelta {
     pub reset: bool,
     /// Whether the batch cap stopped the drain before it caught up.
     pub more: bool,
+    /// Project the events were read for, or `None` for every project.
+    pub scope: Option<String>,
 }
 
-/// Read every event after `since` (or the newest page when `since` is `None`).
+fn params(scope: Option<&str>, since: Option<EventSeq>, limit: u32) -> ListEventsParams {
+    ListEventsParams {
+        board: scope.map(str::to_owned),
+        exclude_kinds: FEED_EXCLUDED_KINDS
+            .iter()
+            .map(|kind| (*kind).to_owned())
+            .collect(),
+        since,
+        limit: Some(limit),
+        ..ListEventsParams::default()
+    }
+}
+
+/// Read every event after `since` (or the newest page when `since` is `None`) for `scope`
+/// (one project, or `None` for every project).
 ///
 /// With a cursor, the drain reads ascending batches of [`FEED_BATCH_LIMIT`] until a batch
 /// comes back short, at most [`FEED_MAX_BATCHES`] times. Each batch resumes strictly after
-/// the last event of the previous one, so no event is skipped or read twice.
+/// the last event of the previous one, so no event is skipped or read twice. A short batch
+/// means every matching event up to the daemon's cursor has been read, so the cursor moves
+/// there even when the newest events were filtered out.
 ///
 /// # Errors
 /// Returns the first client error. The caller keeps its old cursor, so the next drain reads
@@ -50,22 +76,19 @@ pub struct ActivityDelta {
 pub fn drain_activity(
     client: &SlateyardClient,
     since: Option<EventSeq>,
+    scope: Option<&str>,
 ) -> Result<ActivityDelta, ClientError> {
     let Some(mut cursor) = since else {
-        return initial_page(client);
+        return initial_page(client, scope);
     };
     let mut events = Vec::new();
     let mut more = false;
     for batch_index in 0..FEED_MAX_BATCHES {
-        let page = client.list_events(ListEventsParams {
-            since: Some(cursor),
-            limit: Some(FEED_BATCH_LIMIT),
-            ..ListEventsParams::default()
-        })?;
+        let page = client.list_events(params(scope, Some(cursor), FEED_BATCH_LIMIT))?;
         if batch_index == 0 && page.events.is_empty() && page.cursor < cursor {
             // The daemon's log is behind the feed (a restored backup or a new database):
             // the old cursor would hide every new event, so start over.
-            return initial_page(client);
+            return initial_page(client, scope);
         }
         let short = page.events.len() < batch_len(FEED_BATCH_LIMIT);
         for event in page.events {
@@ -75,6 +98,7 @@ pub fn drain_activity(
             }
         }
         if short {
+            cursor = cursor.max(page.cursor);
             break;
         }
         more = batch_index.saturating_add(1) == FEED_MAX_BATCHES;
@@ -84,15 +108,16 @@ pub fn drain_activity(
         cursor,
         reset: false,
         more,
+        scope: scope.map(str::to_owned),
     })
 }
 
 /// The newest page of events, reordered ascending.
-fn initial_page(client: &SlateyardClient) -> Result<ActivityDelta, ClientError> {
-    let page = client.list_events(ListEventsParams {
-        limit: Some(FEED_INITIAL_LIMIT),
-        ..ListEventsParams::default()
-    })?;
+fn initial_page(
+    client: &SlateyardClient,
+    scope: Option<&str>,
+) -> Result<ActivityDelta, ClientError> {
+    let page = client.list_events(params(scope, None, FEED_INITIAL_LIMIT))?;
     let mut events = page.events;
     events.sort_by_key(|event| event.event.seq);
     let cursor = events
@@ -103,6 +128,7 @@ fn initial_page(client: &SlateyardClient) -> Result<ActivityDelta, ClientError> 
         cursor,
         reset: true,
         more: false,
+        scope: scope.map(str::to_owned),
     })
 }
 
@@ -117,11 +143,29 @@ pub struct ActivityFeed {
     pub events: Vec<FleetEvent>,
     /// Every event up to this sequence number has been consumed. `None` until the first load.
     pub feed_cursor: Option<EventSeq>,
+    /// Project the feed reads, or `None` for every project.
+    pub scope: Option<String>,
 }
 
 impl ActivityFeed {
-    /// Merge a drained delta. Returns how many new events were added.
+    /// Switch the feed to `scope`. A different scope empties the feed so the next drain
+    /// starts over with that scope's newest page. Returns whether the scope changed.
+    pub fn set_scope(&mut self, scope: Option<String>) -> bool {
+        if self.scope == scope {
+            return false;
+        }
+        self.scope = scope;
+        self.events.clear();
+        self.feed_cursor = None;
+        true
+    }
+
+    /// Merge a drained delta. A delta read for another scope (the selection changed while
+    /// it was in flight) is dropped. Returns how many new events were added.
     pub fn apply(&mut self, delta: ActivityDelta) -> usize {
+        if delta.scope != self.scope {
+            return 0;
+        }
         if delta.reset {
             self.events.clear();
             self.feed_cursor = None;
@@ -209,6 +253,7 @@ mod tests {
             cursor: EventSeq::new(2),
             reset: true,
             more: false,
+            scope: None,
         });
         assert_eq!(feed.feed_cursor, Some(EventSeq::new(2)));
         feed.apply(ActivityDelta {
@@ -216,6 +261,7 @@ mod tests {
             cursor: EventSeq::new(1),
             reset: false,
             more: false,
+            scope: None,
         });
         assert_eq!(feed.feed_cursor, Some(EventSeq::new(2)));
         feed.apply(ActivityDelta {
@@ -223,6 +269,7 @@ mod tests {
             cursor: EventSeq::new(9),
             reset: true,
             more: false,
+            scope: None,
         });
         assert_eq!(seqs(&feed), [9]);
         assert_eq!(feed.feed_cursor, Some(EventSeq::new(9)));

@@ -522,6 +522,8 @@ pub struct EventQuery {
     pub channel: Option<String>,
     /// Event kinds to match (empty matches all).
     pub kinds: Vec<String>,
+    /// Event kinds to leave out (empty leaves out none).
+    pub exclude_kinds: Vec<String>,
     /// Return events strictly after this cursor.
     pub since: Option<EventSeq>,
     /// Maximum number of events (clamped to `1..=1000`).
@@ -534,6 +536,7 @@ impl Default for EventQuery {
             board: None,
             channel: None,
             kinds: Vec::new(),
+            exclude_kinds: Vec::new(),
             since: None,
             limit: 100,
         }
@@ -884,6 +887,8 @@ pub struct DueScheduleTick {
 pub struct FleetThreadList {
     /// Threads, most recently updated first.
     pub threads: Vec<FleetThread>,
+    /// Number of threads matching the filters before the limit.
+    pub total: u64,
     /// Event cursor of the snapshot.
     pub cursor: EventSeq,
 }

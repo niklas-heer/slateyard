@@ -7,14 +7,14 @@ use slateyard_model::{
     ScheduleSpec, StarterAutomation, StarterKind,
 };
 
-/// Whether a starter automation is set up.
+/// Whether a starter automation is set up as a workspace hook or schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StarterStatus {
     /// A manual script: run it by hand, nothing to enable.
     Manual,
-    /// At least one live hook or schedule runs it.
+    /// At least one live workspace hook or schedule runs it, and none waits for approval.
     Active,
-    /// Registered, but waiting for an operator to approve it.
+    /// A workspace registration waits for an operator to approve it.
     PendingApproval,
     /// Registered, but every registration is disabled or paused.
     Paused,
@@ -46,15 +46,29 @@ pub const fn starter_kind_label(kind: StarterKind) -> &'static str {
     }
 }
 
-/// Registration of a starter automation, by the hooks or schedules that pin it.
+/// Registration of a starter automation, by the workspace hooks or schedules that pin it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StarterTrigger {
     /// Manual script; nothing to register.
     None,
-    /// The hook that runs it (the first matching one), if any.
+    /// The workspace hook its button acts on, if any.
     Hook(Option<Hook>),
-    /// The schedule that runs it (the first matching one), if any.
+    /// The workspace schedule its button acts on, if any.
     Schedule(Option<Schedule>),
+}
+
+impl StarterTrigger {
+    /// Name and scope of the registration the card's button acts on, such as
+    /// `std-result_gate (workspace)`.
+    #[must_use]
+    pub fn target_label(&self) -> Option<String> {
+        let (name, board) = match self {
+            Self::None | Self::Hook(None) | Self::Schedule(None) => return None,
+            Self::Hook(Some(hook)) => (&hook.name, hook.board.as_deref()),
+            Self::Schedule(Some(schedule)) => (&schedule.name, schedule.board.as_deref()),
+        };
+        Some(format!("{name} ({})", board.unwrap_or("workspace")))
+    }
 }
 
 /// One catalog card of the Automations view.
@@ -84,24 +98,38 @@ pub fn runnable(starter: &StarterAutomation) -> bool {
     starter.schedule_mode == Some(ScheduleMode::WorkspaceDigest)
 }
 
-/// Status of every registration matching a script name.
-fn status_of<'a>(mut registrations: impl Iterator<Item = (bool, &'a str)>) -> StarterStatus {
-    let mut any = false;
-    let mut pending = false;
-    let active = registrations.any(|(enabled, approval)| {
-        any = true;
-        pending |= approval == APPROVAL_PENDING;
-        enabled
-    });
-    if active {
-        StarterStatus::Active
-    } else if pending {
+/// Status of one registration.
+fn registration_status(enabled: bool, approval: &str) -> StarterStatus {
+    if approval == APPROVAL_PENDING {
         StarterStatus::PendingApproval
-    } else if any {
-        StarterStatus::Paused
+    } else if enabled {
+        StarterStatus::Active
     } else {
-        StarterStatus::NotEnabled
+        StarterStatus::Paused
     }
+}
+
+/// Display priority of a status: a pending approval needs the operator first, then a live
+/// registration, then a paused one.
+const fn priority(status: StarterStatus) -> u8 {
+    match status {
+        StarterStatus::PendingApproval => 0,
+        StarterStatus::Active => 1,
+        StarterStatus::Paused => 2,
+        StarterStatus::Manual | StarterStatus::NotEnabled => 3,
+    }
+}
+
+/// The registration a starter card shows and acts on: the one whose status ranks highest,
+/// so the button always targets what the badge describes.
+fn pick<T: Clone>(
+    registrations: impl Iterator<Item = (StarterStatus, T)>,
+) -> (StarterStatus, Option<T>) {
+    registrations
+        .min_by_key(|(status, _)| priority(*status))
+        .map_or((StarterStatus::NotEnabled, None), |(status, target)| {
+            (status, Some(target))
+        })
 }
 
 /// Status of one starter given the registered hooks and schedules.
@@ -113,39 +141,38 @@ pub fn starter_card(
 ) -> StarterCard {
     let (status, trigger) = match starter.kind {
         StarterKind::Manual => (StarterStatus::Manual, StarterTrigger::None),
+        // Only workspace registrations count: a project-local hook running the same script
+        // is not the workspace starter.
         StarterKind::Hook => {
-            let matching: Vec<&Hook> = hooks
-                .iter()
-                .filter(|hook| hook.script_name == starter.name)
-                .collect();
-            let status = status_of(
-                matching
+            let (status, target) = pick(
+                hooks
                     .iter()
-                    .map(|hook| (hook.enabled, hook.approval_status.as_str())),
+                    .filter(|hook| hook.board.is_none() && hook.script_name == starter.name)
+                    .map(|hook| {
+                        (
+                            registration_status(hook.enabled, &hook.approval_status),
+                            hook,
+                        )
+                    }),
             );
-            let first = matching
-                .iter()
-                .find(|hook| hook.enabled)
-                .or_else(|| matching.first())
-                .map(|hook| (*hook).clone());
-            (status, StarterTrigger::Hook(first))
+            (status, StarterTrigger::Hook(target.cloned()))
         }
         StarterKind::Schedule => {
-            let matching: Vec<&Schedule> = schedules
-                .iter()
-                .filter(|schedule| schedule.script_name.as_deref() == Some(starter.name))
-                .collect();
-            let status = status_of(
-                matching
+            let (status, target) = pick(
+                schedules
                     .iter()
-                    .map(|schedule| (schedule.enabled, schedule.approval_status.as_str())),
+                    .filter(|schedule| {
+                        schedule.board.is_none()
+                            && schedule.script_name.as_deref() == Some(starter.name)
+                    })
+                    .map(|schedule| {
+                        (
+                            registration_status(schedule.enabled, &schedule.approval_status),
+                            schedule,
+                        )
+                    }),
             );
-            let first = matching
-                .iter()
-                .find(|schedule| schedule.enabled)
-                .or_else(|| matching.first())
-                .map(|schedule| (*schedule).clone());
-            (status, StarterTrigger::Schedule(first))
+            (status, StarterTrigger::Schedule(target.cloned()))
         }
     };
     StarterCard {

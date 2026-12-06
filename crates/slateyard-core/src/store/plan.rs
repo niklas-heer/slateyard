@@ -2,23 +2,26 @@
 
 use rusqlite::{OptionalExtension, Transaction};
 use slateyard_model::{
-    Board, Card, EffectIntent, HookRunId, LeaseAttempt, LeaseProof, PROGRESS_CARD_TYPES,
+    Board, Card, EffectIntent, Hook, HookRunId, LeaseAttempt, LeaseProof, PROGRESS_CARD_TYPES,
     ProposedMutation, ScheduleRun, ScriptPlan, ThreadNumber,
 };
 
 use super::BoardStore;
 use super::boards::{validate_label, validate_name};
-use super::hooks::{NewHookRun, extend_ancestry, insert_hook_run, live_hook, stamp_events};
+use super::hooks::{
+    HOOK_DISABLED_WHILE_RUNNING, NewHookRun, extend_ancestry, insert_hook_run, live_hook,
+    stamp_events,
+};
 use super::leases::{release_in_tx, renew_in_tx, ttl_ms, verify_live_proof};
 use super::rows::{
     ThreadRow, TxEnv, board_by_name, board_cursor, current_cursor, resolve_schema, thread_row,
 };
-use super::schedules::{finish_run_in_tx, live_schedule, schedule_run_board};
+use super::schedules::{finish_run_in_tx, live_schedule, schedule_run_board, schedule_skip_reason};
 use super::threads::{label_in_tx, post_in_tx};
 use crate::error::{CoreError, CoreResult};
 use crate::schemas::validate_payload;
 use crate::types::{
-    ApplyScriptPlan, CausalAncestry, LabelThread, PlanApplied, PostCard, ReleaseLease,
+    ApplyScriptPlan, CausalAncestry, HookTrigger, LabelThread, PlanApplied, PostCard, ReleaseLease,
     ScheduleTrigger, WriteContext,
 };
 
@@ -231,12 +234,107 @@ fn hook_runs_on(
     Ok(event_board.flatten().as_deref() == Some(board.id.as_str()))
 }
 
+/// Record a hook or schedule run whose trigger was disabled, paused, or removed while the
+/// script ran as `skipped`, committing none of its mutations.
+fn skip_disabled_trigger(
+    tx: &Transaction<'_>,
+    env: &TxEnv<'_>,
+    input: &ApplyScriptPlan,
+) -> CoreResult<Option<PlanApplied>> {
+    let skipped = |hook_run, schedule_run| PlanApplied {
+        script_name: input.script_name.clone(),
+        script_revision: input.script_revision,
+        plan: ScriptPlan {
+            result: input.result.clone(),
+            mutations: Vec::new(),
+        },
+        cards: Vec::new(),
+        released: Vec::new(),
+        effects: Vec::new(),
+        causal_id: String::new(),
+        hook_run,
+        schedule_run,
+    };
+    if let Some(trigger) = &input.schedule
+        && let Some(reason) = schedule_skip_reason(tx, &trigger.schedule_id)?
+    {
+        let run = finish_run_in_tx(tx, env, &trigger.run_id, "skipped", Some(&reason), 0, None)?;
+        return Ok(Some(skipped(None, Some(run))));
+    }
+    if let Some(trigger) = &input.hook {
+        let hook = live_hook(tx, &trigger.hook_id)?;
+        if hook.as_ref().is_none_or(|hook| !hook.enabled) {
+            let Some(hook) = hook else {
+                return Err(CoreError::not_found("hook", trigger.hook_id.as_str()));
+            };
+            let run_id = HookRunId::new(env.ids.next_ulid())?;
+            let run = insert_hook_run(
+                tx,
+                env,
+                &NewHookRun {
+                    id: &run_id,
+                    hook: &hook,
+                    event_seq: trigger.event_seq,
+                    status: "skipped",
+                    error: Some(HOOK_DISABLED_WHILE_RUNNING),
+                    mutations_applied: 0,
+                },
+            )?;
+            return Ok(Some(skipped(Some(run), None)));
+        }
+    }
+    Ok(None)
+}
+
+/// Refuse a hook run that does not belong to `board` for its trigger event, or that ran a
+/// revision other than the one the hook pins.
+fn check_hook_run(
+    tx: &Transaction<'_>,
+    hook: &Hook,
+    board: &Board,
+    input: &ApplyScriptPlan,
+    trigger: &HookTrigger,
+) -> CoreResult<()> {
+    if !hook_runs_on(tx, hook, board, trigger.event_seq)? {
+        return Err(CoreError::invalid(format!(
+            "hook `{}` does not run on board `{}` for event {}",
+            hook.name, board.name, trigger.event_seq
+        )));
+    }
+    let pinned = (&hook.script_name, hook.script_revision, &hook.script_digest);
+    let ran = (
+        &input.script_name,
+        input.script_revision,
+        &input.script_digest,
+    );
+    let same_revision = input
+        .script_revision_id
+        .as_ref()
+        .is_none_or(|id| id == &hook.script_revision_id);
+    if pinned != ran || !same_revision {
+        return Err(CoreError::invalid(format!(
+            "hook `{}` is pinned to {}@{}, not {}@{}",
+            hook.name,
+            hook.script_name,
+            hook.script_revision,
+            input.script_name,
+            input.script_revision
+        )));
+    }
+    Ok(())
+}
+
 fn apply_in_tx(
     tx: &Transaction<'_>,
     env: &TxEnv<'_>,
     input: &ApplyScriptPlan,
 ) -> CoreResult<PlanApplied> {
     let board = board_by_name(tx, &input.board)?;
+    // Recheck the trigger under the write lock: a run whose hook or schedule was turned off
+    // while the script ran commits nothing and does not count as a failure.
+    if let Some(skipped) = skip_disabled_trigger(tx, env, input)? {
+        return Ok(skipped);
+    }
     let start = current_cursor(tx)?;
     if !input.mutations.is_empty()
         && let Some(expected) = input.expected_board_seq
@@ -275,32 +373,7 @@ fn apply_in_tx(
         Some(trigger) => {
             let hook = live_hook(tx, &trigger.hook_id)?
                 .ok_or_else(|| CoreError::not_found("hook", trigger.hook_id.as_str()))?;
-            let pinned = (&hook.script_name, hook.script_revision, &hook.script_digest);
-            let ran = (
-                &input.script_name,
-                input.script_revision,
-                &input.script_digest,
-            );
-            let same_revision = input
-                .script_revision_id
-                .as_ref()
-                .is_none_or(|id| id == &hook.script_revision_id);
-            if !hook_runs_on(tx, &hook, &board, trigger.event_seq)? {
-                return Err(CoreError::invalid(format!(
-                    "hook `{}` does not run on board `{}` for event {}",
-                    hook.name, board.name, trigger.event_seq
-                )));
-            }
-            if pinned != ran || !same_revision {
-                return Err(CoreError::invalid(format!(
-                    "hook `{}` is pinned to {}@{}, not {}@{}",
-                    hook.name,
-                    hook.script_name,
-                    hook.script_revision,
-                    input.script_name,
-                    input.script_revision
-                )));
-            }
+            check_hook_run(tx, &hook, &board, input, trigger)?;
             Some(insert_hook_run(
                 tx,
                 env,

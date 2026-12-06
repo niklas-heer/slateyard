@@ -2,8 +2,10 @@
 //!
 //! [`load_snapshot`] reads everything the five views need across every project in one pass.
 //! [`UiState`] keeps the latest snapshot plus purely local choices (tab, project chips,
-//! search, selected thread). The shared project filter narrows every view at render time;
-//! the snapshot itself is never filtered to one project. Lease countdowns derive from the
+//! search, selected thread). The shared project filter narrows every view at render time.
+//! The Overview's thread list is the one exception: its project and state filters go to the
+//! daemon, which applies them before the thread limit, so a quiet project's open threads are
+//! never pushed out by busier ones. Lease countdowns derive from the
 //! snapshot's `remaining_ms` and the instant it loaded, so a single shared tick animates
 //! every bar without asking the daemon again.
 
@@ -23,8 +25,8 @@ use crate::automations::{self, AutomationPreview, StarterCard};
 use crate::format;
 use crate::lease;
 
-/// Maximum threads the Overview reads across every project.
-pub const FLEET_THREAD_LIMIT: u32 = 300;
+/// Maximum threads the Overview reads across the selected projects.
+pub const FLEET_THREAD_LIMIT: u32 = 1_000;
 
 /// Primary navigation tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -91,6 +93,17 @@ impl StateFilter {
             Self::Done => "done",
             Self::Cancelled => "cancelled",
             Self::All => "all",
+        }
+    }
+
+    /// The thread state the daemon filters on, or `None` for every state.
+    #[must_use]
+    pub const fn as_thread_state(self) -> Option<ThreadState> {
+        match self {
+            Self::Open => Some(ThreadState::Open),
+            Self::Done => Some(ThreadState::Done),
+            Self::Cancelled => Some(ThreadState::Cancelled),
+            Self::All => None,
         }
     }
 
@@ -169,6 +182,10 @@ impl ScriptKey {
 pub struct SnapshotRequest {
     /// Thread whose detail should be loaded.
     pub thread: Option<ThreadRef>,
+    /// Thread state the Overview lists, or `None` for every state.
+    pub state: Option<ThreadState>,
+    /// Projects the Overview lists threads of; empty lists every project.
+    pub boards: Vec<String>,
 }
 
 /// Everything the views render, read from the daemon across every project in one pass.
@@ -176,8 +193,12 @@ pub struct SnapshotRequest {
 pub struct UiSnapshot {
     /// Every registered project.
     pub boards: Vec<Board>,
-    /// Threads across every project, most recently updated first.
+    /// Threads of the requested projects and state, most recently updated first.
     pub threads: Vec<FleetThread>,
+    /// Threads matching the requested projects and state before the limit.
+    pub thread_total: u64,
+    /// Open threads of the requested projects (the Overview badge).
+    pub open_total: u64,
     /// Every active lease and its observed runner state.
     pub active: Vec<ActiveThreadStatus>,
     /// Items waiting on a human, across every project and the workspace.
@@ -207,6 +228,8 @@ impl Default for UiSnapshot {
         Self {
             boards: Vec::new(),
             threads: Vec::new(),
+            thread_total: 0,
+            open_total: 0,
             active: Vec::new(),
             attention: Vec::new(),
             latchrun_sessions: Vec::new(),
@@ -245,7 +268,8 @@ impl UiSnapshot {
 ///
 /// The cursor comes from a `ping` before any other read. Events that land during the load are
 /// therefore after the cursor, and the next long poll reloads again instead of missing them.
-/// Nothing is narrowed to one project here; the views filter at render time.
+/// Only the Overview's thread list is narrowed (by the requested projects and state, before
+/// the limit); everything else is read for every project and filtered at render time.
 ///
 /// # Errors
 /// Returns the first client error, except that a missing requested thread yields no detail.
@@ -255,9 +279,18 @@ pub fn load_snapshot(
 ) -> Result<UiSnapshot, ClientError> {
     let cursor = client.ping()?.cursor;
     let boards = client.list_boards()?;
-    let threads = client
-        .list_fleet_threads(None, Some(FLEET_THREAD_LIMIT))?
-        .threads;
+    let threads = client.list_fleet_threads(
+        request.state,
+        request.boards.clone(),
+        Some(FLEET_THREAD_LIMIT),
+    )?;
+    let open_total = if request.state == Some(ThreadState::Open) {
+        threads.total
+    } else {
+        client
+            .list_fleet_threads(Some(ThreadState::Open), request.boards.clone(), Some(1))?
+            .total
+    };
     let status = client.status(None)?;
     let detail = match &request.thread {
         Some(target) => match client.get_thread(&target.board, target.number) {
@@ -272,7 +305,9 @@ pub fn load_snapshot(
     let schedules = client.list_schedules(None, true)?;
     Ok(UiSnapshot {
         boards,
-        threads,
+        thread_total: threads.total,
+        open_total,
+        threads: threads.threads,
         active: status.active,
         attention: status.attention,
         latchrun_sessions: status.latchrun_sessions,
@@ -437,11 +472,14 @@ impl UiState {
             loaded_at: now,
             connection: Connection::Connecting,
             tab: Tab::Overview,
+            activity: ActivityFeed {
+                scope: initial_project.clone(),
+                ..ActivityFeed::default()
+            },
             project_filter: initial_project.into_iter().collect(),
             search_query: String::new(),
             selected_thread: None,
             state_filter: StateFilter::Open,
-            activity: ActivityFeed::default(),
             selected_script: None,
             script_detail: None,
             preview_result: None,
@@ -456,7 +494,42 @@ impl UiState {
     pub fn snapshot_request(&self) -> SnapshotRequest {
         SnapshotRequest {
             thread: self.selected_thread.clone(),
+            state: self.state_filter.as_thread_state(),
+            boards: self.project_filter.iter().cloned().collect(),
         }
+    }
+
+    /// Project the activity feed reads: the one selected project, else every project.
+    #[must_use]
+    pub fn activity_scope(&self) -> Option<String> {
+        match self.project_filter.len() {
+            1 => self.project_filter.iter().next().cloned(),
+            _ => None,
+        }
+    }
+
+    /// Cursor the next long poll waits from: the older of the snapshot cursor and the
+    /// activity feed's cursor. When a feed drain failed, events after the feed cursor wake
+    /// the poll at once, so the feed retries instead of stalling until the next new event.
+    #[must_use]
+    pub fn wait_cursor(&self) -> EventSeq {
+        self.activity
+            .feed_cursor
+            .map_or(self.snapshot.cursor, |feed| feed.min(self.snapshot.cursor))
+    }
+
+    /// Change the Overview's state filter. Returns whether it changed (and so whether the
+    /// snapshot should be reloaded).
+    pub fn set_state_filter(&mut self, filter: StateFilter) -> bool {
+        let changed = self.state_filter != filter;
+        self.state_filter = filter;
+        changed
+    }
+
+    /// Point the activity feed at the current project selection.
+    fn sync_activity_scope(&mut self) {
+        let scope = self.activity_scope();
+        self.activity.set_scope(scope);
     }
 
     /// Start a refresh and return its generation. Only the newest refresh may apply.
@@ -474,6 +547,7 @@ impl UiState {
         if !snapshot.boards.is_empty() {
             self.project_filter
                 .retain(|name| snapshot.boards.iter().any(|board| &board.name == name));
+            self.sync_activity_scope();
         }
         if let Some(key) = &self.selected_script
             && !snapshot
@@ -509,11 +583,13 @@ impl UiState {
         if !self.project_filter.remove(name) {
             self.project_filter.insert(name.to_owned());
         }
+        self.sync_activity_scope();
     }
 
     /// Select the `All projects` chip.
     pub fn clear_project_filter(&mut self) {
         self.project_filter.clear();
+        self.sync_activity_scope();
     }
 
     /// Whether a project passes the chip filter.
@@ -840,15 +916,17 @@ impl UiState {
             .count()
     }
 
-    /// Open threads within the project filter (the Overview badge).
+    /// Open threads within the project filter (the Overview badge), counted by the daemon
+    /// whatever the state filter.
     #[must_use]
     pub fn open_thread_count(&self) -> usize {
-        self.snapshot
-            .threads
-            .iter()
-            .filter(|item| self.project_visible(&item.board))
-            .filter(|item| item.thread.state == ThreadState::Open)
-            .count()
+        usize::try_from(self.snapshot.open_total).unwrap_or(usize::MAX)
+    }
+
+    /// Threads matching the Overview filters on the daemon, before its limit.
+    #[must_use]
+    pub const fn thread_total(&self) -> u64 {
+        self.snapshot.thread_total
     }
 
     /// Badge count for a tab, if the tab shows one.
@@ -912,11 +990,13 @@ mod tests {
     #[test]
     fn project_chips_toggle_and_clear() {
         let mut state = UiState::new(Some("alpha".to_owned()), Instant::now());
+        assert_eq!(state.activity_scope(), Some("alpha".to_owned()));
         assert!(state.project_visible("alpha"));
         assert!(!state.project_visible("beta"));
         assert!(state.scope_visible(None));
         state.toggle_project("beta");
         assert!(state.project_visible("beta"));
+        assert_eq!(state.activity_scope(), None);
         state.toggle_project("alpha");
         assert!(!state.project_visible("alpha"));
         state.clear_project_filter();
