@@ -3,10 +3,10 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
 use slateyard_model::{
-    AttemptDisposition, AttemptId, Board, BoardId, Card, CardId, CardSchema, Channel, ChannelId,
-    ClockReading, EffectId, EffectIntent, EffectKind, EffectStatus, Epoch, EventSeq, IdSource,
-    InstanceId, LeaseAttempt, LeaseSummary, RunnerKind, SchemaId, SessionHandle, Thread, ThreadId,
-    ThreadNumber, ThreadState, WorktreeBinding,
+    AttemptDisposition, AttemptId, Board, BoardEvent, BoardId, Card, CardId, CardSchema, Channel,
+    ChannelId, ClockReading, EffectId, EffectIntent, EffectKind, EffectStatus, Epoch, EventSeq,
+    IdSource, InstanceId, LeaseAttempt, LeaseSummary, RunnerKind, SchemaId, SessionHandle, Thread,
+    ThreadId, ThreadNumber, ThreadState, WorktreeBinding,
 };
 
 use crate::error::{CoreError, CoreResult};
@@ -677,7 +677,8 @@ pub fn query_thread_cards(
 /// Event to append in the current transaction.
 pub struct NewEvent<'a> {
     pub kind: &'a str,
-    pub board_id: &'a BoardId,
+    /// Owning board, or `None` for a fleet-wide event.
+    pub board_id: Option<&'a BoardId>,
     pub channel_name: Option<&'a str>,
     pub thread_number: Option<ThreadNumber>,
     pub actor: &'a str,
@@ -697,7 +698,7 @@ impl<'a> NewEvent<'a> {
     ) -> Self {
         Self {
             kind,
-            board_id: &thread.board_id,
+            board_id: Some(&thread.board_id),
             channel_name: Some(&thread.channel_name),
             thread_number: Some(thread.number),
             actor,
@@ -724,7 +725,7 @@ pub fn insert_event(
         params![
             EVENT_VERSION,
             event.kind,
-            event.board_id.as_str(),
+            event.board_id.map(BoardId::as_str),
             event.channel_name,
             thread_number,
             event.actor,
@@ -738,6 +739,74 @@ pub fn insert_event(
         conn.last_insert_rowid(),
         "event seq",
     )?))
+}
+
+/// Event columns selected from `events e`, in the order [`event_from_row`] reads them.
+pub const EVENT_COLUMNS: &str = "e.seq, e.event_version, e.kind, e.board_id, e.channel_name, \
+     e.thread_number, e.actor, e.entity_id, e.causal_id, e.payload_json, e.created_at_ms";
+
+/// Number of columns in [`EVENT_COLUMNS`]; extra selected columns start at this index.
+pub const EVENT_COLUMN_COUNT: usize = 11;
+
+/// An event row as stored.
+pub struct EventRaw {
+    seq: i64,
+    version: i64,
+    kind: String,
+    board_id: Option<String>,
+    channel_name: Option<String>,
+    thread_number: Option<i64>,
+    actor: String,
+    entity_id: String,
+    causal_id: Option<String>,
+    payload: String,
+    created_at_ms: i64,
+}
+
+pub fn event_from_row(row: &Row<'_>) -> rusqlite::Result<EventRaw> {
+    Ok(EventRaw {
+        seq: row.get(0)?,
+        version: row.get(1)?,
+        kind: row.get(2)?,
+        board_id: row.get(3)?,
+        channel_name: row.get(4)?,
+        thread_number: row.get(5)?,
+        actor: row.get(6)?,
+        entity_id: row.get(7)?,
+        causal_id: row.get(8)?,
+        payload: row.get(9)?,
+        created_at_ms: row.get(10)?,
+    })
+}
+
+pub fn event_from_raw(raw: EventRaw) -> CoreResult<BoardEvent> {
+    Ok(BoardEvent {
+        seq: EventSeq::new(to_u64(raw.seq, "event seq")?),
+        event_version: u32::try_from(raw.version)
+            .map_err(|_| CoreError::internal("event version out of range"))?,
+        kind: raw.kind,
+        board_id: raw.board_id.map(BoardId::new).transpose()?,
+        channel_name: raw.channel_name,
+        thread_number: raw.thread_number.map(thread_number).transpose()?,
+        actor: raw.actor,
+        entity_id: raw.entity_id,
+        causal_id: raw.causal_id,
+        payload: serde_json::from_str(&raw.payload)?,
+        created_at_ms: raw.created_at_ms,
+    })
+}
+
+/// The event with sequence number `seq`.
+pub fn event_by_seq(conn: &Connection, seq: EventSeq) -> CoreResult<BoardEvent> {
+    conn.query_row(
+        &format!("SELECT {EVENT_COLUMNS} FROM events e WHERE e.seq = ?1"),
+        [to_i64(seq.get(), "event seq")?],
+        event_from_row,
+    )
+    .optional()?
+    .map(event_from_raw)
+    .transpose()?
+    .ok_or_else(|| CoreError::not_found("event", seq.to_string()))
 }
 
 /// Sequence of the newest event on one board (`0` when it has none).

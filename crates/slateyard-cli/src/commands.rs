@@ -16,8 +16,8 @@ use slateyard_model::{
 use crate::cli::{
     BoardCommand, ChannelCommand, ClaimArgs, Cli, Command, DaemonCommand, ExecArgs, HookCommand,
     LatchrunAliasCommand, LatchrunCommand, PostArgs, ReleaseArgs, RenewArgs, RunArgs, RunnerArg,
-    SchemaCommand, ScriptCommand, SkillCommand, SkillInstallArgs, ThreadCommand, WaitArgs,
-    parse_thread,
+    ScheduleAddArgs, ScheduleCommand, ScheduleNameArgs, SchemaCommand, ScriptCommand, SkillCommand,
+    SkillInstallArgs, ThreadCommand, WaitArgs, parse_thread,
 };
 use crate::context::{Context, THREAD_ENV, env_text};
 use crate::error::CliError;
@@ -85,6 +85,7 @@ pub fn run(cli: Cli) -> Result<Outcome, CliError> {
         Command::Run(args) => run_script(&context, args),
         Command::Script(command) => script(&context, command),
         Command::Hook(command) => hook(&context, command),
+        Command::Schedule(command) => schedule(&context, command),
         Command::Exec(args) => exec(&context, &args),
         Command::Latchrun(command) => latchrun(&context, command),
         Command::Ui => ui(&context),
@@ -539,8 +540,16 @@ fn release(context: &Context, args: &ReleaseArgs) -> Result<Outcome, CliError> {
 fn wait(context: &Context, args: WaitArgs) -> Result<Outcome, CliError> {
     let timeout_ms = u64::try_from(args.timeout.as_millis())
         .map_err(|_| CliError::invalid("--timeout is too large"))?;
+    if args.all && context.global.board.is_some() {
+        return Err(CliError::invalid("--all and --board cannot be combined"));
+    }
     let client = context.client(context.explicit_agent()?);
-    let board = context.optional_board(&client, None)?;
+    // Without a board, wait matches every board and fleet-wide events.
+    let board = if args.all {
+        None
+    } else {
+        context.optional_board(&client, None)?
+    };
     send(
         context,
         &client,
@@ -861,6 +870,70 @@ fn hook(context: &Context, command: HookCommand) -> Result<Outcome, CliError> {
             HookCommand::Remove { name } => Request::RemoveHook { board, name },
         })
     })
+}
+
+fn schedule(context: &Context, command: ScheduleCommand) -> Result<Outcome, CliError> {
+    let fleet = match &command {
+        ScheduleCommand::Add(ScheduleAddArgs { all, .. })
+        | ScheduleCommand::List { all }
+        | ScheduleCommand::Pause(ScheduleNameArgs { all, .. })
+        | ScheduleCommand::Resume(ScheduleNameArgs { all, .. })
+        | ScheduleCommand::Remove(ScheduleNameArgs { all, .. }) => *all,
+    };
+    if fleet && context.global.board.is_some() {
+        return Err(CliError::invalid("--all and --board cannot be combined"));
+    }
+    let client = context.client(context.explicit_agent()?);
+    let request = if let ScheduleCommand::List { all } = command {
+        // Outside any board context, list every schedule.
+        let board = if all {
+            None
+        } else {
+            context.optional_board(&client, None)?
+        };
+        Request::ListSchedules {
+            all: board.is_none(),
+            board,
+        }
+    } else {
+        let board = if fleet {
+            None
+        } else {
+            Some(context.board(&client, None)?)
+        };
+        match command {
+            ScheduleCommand::Add(args) => {
+                let (script_name, script_revision) = args.script.unzip();
+                Request::AddSchedule {
+                    board,
+                    name: args.name,
+                    every_secs: args.every,
+                    cron: args.cron,
+                    timezone: args.timezone,
+                    script_name,
+                    script_revision: script_revision.flatten(),
+                }
+            }
+            ScheduleCommand::Pause(args) => Request::SetScheduleEnabled {
+                board,
+                name: args.name,
+                enabled: false,
+            },
+            ScheduleCommand::Resume(args) => Request::SetScheduleEnabled {
+                board,
+                name: args.name,
+                enabled: true,
+            },
+            ScheduleCommand::Remove(args) => Request::RemoveSchedule {
+                board,
+                name: args.name,
+            },
+            ScheduleCommand::List { .. } => {
+                return Err(CliError::invalid("unexpected schedule command"));
+            }
+        }
+    };
+    send(context, &client, request)
 }
 
 fn exec(context: &Context, args: &ExecArgs) -> Result<Outcome, CliError> {

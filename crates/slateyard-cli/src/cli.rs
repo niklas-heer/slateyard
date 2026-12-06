@@ -6,7 +6,7 @@ use std::time::Duration;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use slateyard_model::{AttemptId, RequestId, RunnerKind, ThreadNumber, ThreadState};
 
-use crate::duration::parse_duration;
+use crate::duration::{parse_duration, parse_interval};
 
 /// Local coordination board for coding agents and people.
 #[derive(Debug, Parser)]
@@ -122,6 +122,9 @@ pub enum Command {
     /// Run approved scripts automatically on board events
     #[command(subcommand)]
     Hook(HookCommand),
+    /// Emit `schedule.tick` events on an interval or cron, optionally running a script
+    #[command(subcommand)]
+    Schedule(ScheduleCommand),
     /// Run an approved Latchrun alias as the lease holder (status only, never output)
     Exec(ExecArgs),
     /// Manage Latchrun aliases and inspect Latchrun sessions
@@ -333,6 +336,9 @@ pub struct WaitArgs {
     /// Give up after this long
     #[arg(long, value_name = "DURATION", default_value = "60s", value_parser = parse_duration)]
     pub timeout: Duration,
+    /// Watch every board and fleet-wide events, ignoring the current board
+    #[arg(long)]
+    pub all: bool,
 }
 
 /// Arguments of `run`.
@@ -411,6 +417,78 @@ pub enum HookCommand {
         /// Hook name
         name: String,
     },
+}
+
+/// `schedule` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum ScheduleCommand {
+    /// Add a schedule to the board (or fleet-wide with --all)
+    Add(ScheduleAddArgs),
+    /// List schedules and their recent runs (every schedule with --all)
+    List {
+        /// List the schedules of every board plus the fleet-wide ones
+        #[arg(long)]
+        all: bool,
+    },
+    /// Stop a schedule from firing until it is resumed
+    Pause(ScheduleNameArgs),
+    /// Resume a paused schedule from the next slot after now
+    Resume(ScheduleNameArgs),
+    /// Remove a schedule (its run history is kept)
+    Remove(ScheduleNameArgs),
+}
+
+/// Arguments of `schedule add`.
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("when").required(true).args(["every", "cron"])))]
+pub struct ScheduleAddArgs {
+    /// Schedule name
+    pub name: String,
+    /// Fire on this interval: seconds or units such as 30s, 5m, 2h, 1d, 1h30m
+    #[arg(long, value_name = "INTERVAL", value_parser = parse_interval)]
+    pub every: Option<u64>,
+    /// Fire on this 5-field cron expression, for example "0 9 * * 1-5"
+    #[arg(long, value_name = "EXPR")]
+    pub cron: Option<String>,
+    /// Cron time zone: UTC (default), local, or an IANA name such as Europe/Berlin
+    #[arg(
+        long = "tz",
+        value_name = "ZONE",
+        requires = "cron",
+        conflicts_with = "every"
+    )]
+    pub timezone: Option<String>,
+    /// Runnable script to run on every tick, optionally pinned as NAME@REVISION
+    #[arg(long, value_name = "NAME[@REV]", value_parser = parse_script_ref)]
+    pub script: Option<(String, Option<u32>)>,
+    /// Fleet-wide: belong to no board (cannot run a script)
+    #[arg(long)]
+    pub all: bool,
+}
+
+/// The schedule a `schedule pause|resume|remove` command names.
+#[derive(Debug, Args)]
+pub struct ScheduleNameArgs {
+    /// Schedule name
+    pub name: String,
+    /// The schedule is fleet-wide (added with --all)
+    #[arg(long)]
+    pub all: bool,
+}
+
+/// Parse `NAME` or `NAME@REVISION`.
+pub fn parse_script_ref(text: &str) -> Result<(String, Option<u32>), String> {
+    match text.rsplit_once('@') {
+        Some((name, revision)) if !name.is_empty() => revision
+            .parse::<u32>()
+            .ok()
+            .filter(|revision| *revision > 0)
+            .map(|revision| (name.to_owned(), Some(revision)))
+            .ok_or_else(|| format!("invalid script revision in `{text}`: use NAME@N with N >= 1")),
+        Some(_) => Err(format!("invalid script `{text}`: the name is empty")),
+        None if text.is_empty() => Err("the script name is empty".to_owned()),
+        None => Ok((text.to_owned(), None)),
+    }
 }
 
 /// `board` subcommands.

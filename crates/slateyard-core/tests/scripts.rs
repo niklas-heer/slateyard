@@ -136,6 +136,7 @@ fn plan(
         mutations,
         pinned_schemas: BTreeMap::new(),
         hook: None,
+        schedule: None,
         expected_board_seq: None,
     }
 }
@@ -533,7 +534,7 @@ fn hooks_are_pinned_non_holders_that_run_once_per_event() {
         .unwrap();
     let matching = store
         .list_matching_hooks(
-            &trigger.board_id,
+            trigger.board_id.as_ref().unwrap(),
             "card.posted",
             Some("general"),
             trigger.seq,
@@ -675,7 +676,7 @@ fn hooks_are_pinned_non_holders_that_run_once_per_event() {
     assert!(
         store
             .list_matching_hooks(
-                &trigger.board_id,
+                trigger.board_id.as_ref().unwrap(),
                 "card.posted",
                 Some("general"),
                 trigger.seq
@@ -1065,7 +1066,8 @@ fn a_new_hook_never_matches_events_from_before_its_approval() {
         .list_events_since(&EventQuery::default())
         .unwrap()
         .remove(0)
-        .board_id;
+        .board_id
+        .unwrap();
     // A dispatcher backlog still holding the older event must not run the new hook on it.
     assert!(
         store

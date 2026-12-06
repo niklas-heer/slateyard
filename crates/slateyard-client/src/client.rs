@@ -13,17 +13,17 @@ use slateyard_api::{
 };
 use slateyard_model::{
     Board, BoardEvent, CardSchema, Channel, ErrorCode, Hook, LatchrunAliasRecord,
-    LatchrunSessionInfo, LeaseProof, RequestId, SchemaId, ScriptKind, ScriptPackage,
-    ScriptRevision, Thread, ThreadNumber,
+    LatchrunSessionInfo, LeaseProof, RequestId, Schedule, SchemaId, ScriptKind, ScriptPackage,
+    ScriptRevision, Thread, ThreadNumber, ThreadState,
 };
 use thiserror::Error;
 
 use crate::types::{
-    AddHookParams, AddLatchrunAliasParams, AttachInfo, BoardInit, CardPosted, ClaimParams, Claimed,
-    CreateThreadParams, ExecLatchrunParams, HookList, InitBoardParams, LatchrunExec, Pong,
-    PostCardParams, Released, Renewed, RunScriptParams, ScriptDetail, ScriptRun,
-    SessionMessageSent, StatusSnapshot, ThreadCreated, ThreadDetail, ThreadFilter, ThreadList,
-    WaitParams,
+    AddHookParams, AddLatchrunAliasParams, AddScheduleParams, AttachInfo, BoardInit, CardPosted,
+    ClaimParams, Claimed, CreateThreadParams, ExecLatchrunParams, FleetEventList, FleetThreadList,
+    HookList, InitBoardParams, LatchrunExec, ListEventsParams, Pong, PostCardParams, Released,
+    Renewed, RunScriptParams, ScheduleList, ScriptDetail, ScriptRun, SessionMessageSent,
+    StatusSnapshot, ThreadCreated, ThreadDetail, ThreadFilter, ThreadList, WaitParams,
 };
 
 /// Largest response line the client accepts, excluding the terminating newline.
@@ -1040,6 +1040,126 @@ impl SlateyardClient {
         }
     }
 
+    /// Threads across every board, most recently updated first.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn list_fleet_threads(
+        &self,
+        state: Option<ThreadState>,
+        limit: Option<u32>,
+    ) -> Result<FleetThreadList, ClientError> {
+        match self.call(Request::ListFleetThreads { state, limit })? {
+            Response::FleetThreads { threads, cursor } => Ok(FleetThreadList { threads, cursor }),
+            other => Err(unexpected("fleet_threads", &other)),
+        }
+    }
+
+    /// Recent events across the fleet: the newest page without `since`, or the events after
+    /// `since` (oldest first) for polling.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn list_events(&self, params: ListEventsParams) -> Result<FleetEventList, ClientError> {
+        let request = Request::ListEvents {
+            board: params.board,
+            channel: params.channel,
+            kinds: params.kinds,
+            since: params.since,
+            limit: params.limit,
+        };
+        match self.call(request)? {
+            Response::Events { events, cursor } => Ok(FleetEventList { events, cursor }),
+            other => Err(unexpected("events", &other)),
+        }
+    }
+
+    /// Approve a schedule.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn add_schedule(&self, params: AddScheduleParams) -> Result<Schedule, ClientError> {
+        let request = Request::AddSchedule {
+            board: params.board,
+            name: params.name,
+            every_secs: params.every_secs,
+            cron: params.cron,
+            timezone: params.timezone,
+            script_name: params.script_name,
+            script_revision: params.script_revision,
+        };
+        match self.call(request)? {
+            Response::Schedule { schedule } => Ok(schedule),
+            other => Err(unexpected("schedule", &other)),
+        }
+    }
+
+    /// List schedules and their recent runs: a board's (or, with `board: None`, the
+    /// fleet-wide ones), or every schedule when `all` is set.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn list_schedules(
+        &self,
+        board: Option<&str>,
+        all: bool,
+    ) -> Result<ScheduleList, ClientError> {
+        let request = Request::ListSchedules {
+            board: board.map(str::to_owned),
+            all,
+        };
+        match self.call(request)? {
+            Response::Schedules {
+                schedules,
+                recent_runs,
+            } => Ok(ScheduleList {
+                schedules,
+                recent_runs,
+            }),
+            other => Err(unexpected("schedules", &other)),
+        }
+    }
+
+    /// Pause (`enabled: false`) or resume a schedule.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn set_schedule_enabled(
+        &self,
+        board: Option<&str>,
+        name: &str,
+        enabled: bool,
+    ) -> Result<Schedule, ClientError> {
+        let request = Request::SetScheduleEnabled {
+            board: board.map(str::to_owned),
+            name: name.to_owned(),
+            enabled,
+        };
+        match self.call(request)? {
+            Response::Schedule { schedule } => Ok(schedule),
+            other => Err(unexpected("schedule", &other)),
+        }
+    }
+
+    /// Remove a schedule.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn remove_schedule(
+        &self,
+        board: Option<&str>,
+        name: &str,
+    ) -> Result<Schedule, ClientError> {
+        let request = Request::RemoveSchedule {
+            board: board.map(str::to_owned),
+            name: name.to_owned(),
+        };
+        match self.call(request)? {
+            Response::Schedule { schedule } => Ok(schedule),
+            other => Err(unexpected("schedule", &other)),
+        }
+    }
+
     /// Ask the daemon to shut down.
     ///
     /// # Errors
@@ -1173,6 +1293,9 @@ const fn is_mutation(request: &Request) -> bool {
         | Request::RemoveLatchrunAlias { .. }
         | Request::ExecLatchrun { .. }
         | Request::SendSessionMessage { .. }
+        | Request::AddSchedule { .. }
+        | Request::SetScheduleEnabled { .. }
+        | Request::RemoveSchedule { .. }
         | Request::Shutdown => true,
         Request::Ping
         | Request::ListBoards
@@ -1188,6 +1311,9 @@ const fn is_mutation(request: &Request) -> bool {
         | Request::ListHooks { .. }
         | Request::ListLatchrunAliases { .. }
         | Request::ListLatchrunSessions
+        | Request::ListSchedules { .. }
+        | Request::ListFleetThreads { .. }
+        | Request::ListEvents { .. }
         | Request::Doctor => false,
     }
 }
@@ -1227,6 +1353,12 @@ const fn expected_kind(request: &Request) -> &'static str {
         Request::RemoveLatchrunAlias { .. } => "latchrun_alias_removed",
         Request::ListLatchrunSessions => "latchrun_sessions",
         Request::ExecLatchrun { .. } => "latchrun_executed",
+        Request::AddSchedule { .. }
+        | Request::SetScheduleEnabled { .. }
+        | Request::RemoveSchedule { .. } => "schedule",
+        Request::ListSchedules { .. } => "schedules",
+        Request::ListFleetThreads { .. } => "fleet_threads",
+        Request::ListEvents { .. } => "events",
     }
 }
 
@@ -1265,6 +1397,10 @@ const fn response_kind(response: &Response) -> &'static str {
         Response::LatchrunAliasRemoved { .. } => "latchrun_alias_removed",
         Response::LatchrunSessions { .. } => "latchrun_sessions",
         Response::LatchrunExecuted { .. } => "latchrun_executed",
+        Response::Schedule { .. } => "schedule",
+        Response::Schedules { .. } => "schedules",
+        Response::FleetThreads { .. } => "fleet_threads",
+        Response::Events { .. } => "events",
     }
 }
 

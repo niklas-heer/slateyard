@@ -344,3 +344,65 @@ pub struct LatchrunExec {
     /// The secret-free card posted when Latchrun refused the command.
     pub policy_denied_card: Option<Card>,
 }
+
+/// Parameters for `add_schedule`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddScheduleParams {
+    /// Board name, or `None` for a fleet-wide schedule (which cannot run a script).
+    pub board: Option<String>,
+    /// Unique live name per board (or among fleet-wide schedules).
+    pub name: String,
+    /// Fire every this many seconds. Exclusive with `cron`.
+    pub every_secs: Option<u64>,
+    /// Fire on this 5-field cron expression. Exclusive with `every_secs`.
+    pub cron: Option<String>,
+    /// Cron time zone: `UTC` (the default), `local`, or an IANA name.
+    pub timezone: Option<String>,
+    /// Runnable package to run on every tick.
+    pub script_name: Option<String>,
+    /// Revision to pin, or `None` for the latest.
+    pub script_revision: Option<u32>,
+}
+
+/// Schedules and their most recent runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleList {
+    /// Live schedules ordered by board, then name.
+    pub schedules: Vec<slateyard_model::Schedule>,
+    /// Most recent runs, newest first.
+    pub recent_runs: Vec<slateyard_model::ScheduleRun>,
+}
+
+/// Threads across every board plus the snapshot event cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetThreadList {
+    /// Threads, most recently updated first.
+    pub threads: Vec<slateyard_api::FleetThread>,
+    /// Snapshot event cursor.
+    pub cursor: slateyard_model::EventSeq,
+}
+
+/// Parameters for `list_events`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListEventsParams {
+    /// Optional board name filter.
+    pub board: Option<String>,
+    /// Optional channel name filter.
+    pub channel: Option<String>,
+    /// Event kinds to match (empty matches all).
+    pub kinds: Vec<String>,
+    /// Return events strictly after this cursor, oldest first; `None` returns the newest
+    /// page, newest first.
+    pub since: Option<slateyard_model::EventSeq>,
+    /// Most events to return (the daemon defaults to 80).
+    pub limit: Option<u32>,
+}
+
+/// Events across the fleet plus the snapshot event cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetEventList {
+    /// Matching events (newest first without `since`, oldest first with it).
+    pub events: Vec<slateyard_api::FleetEvent>,
+    /// Snapshot event cursor.
+    pub cursor: slateyard_model::EventSeq,
+}

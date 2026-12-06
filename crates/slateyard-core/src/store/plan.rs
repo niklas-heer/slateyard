@@ -3,7 +3,7 @@
 use rusqlite::Transaction;
 use slateyard_model::{
     Board, Card, EffectIntent, HookRunId, LeaseAttempt, LeaseProof, PROGRESS_CARD_TYPES,
-    ProposedMutation, ScriptPlan, ThreadNumber,
+    ProposedMutation, ScheduleRun, ScriptPlan, ThreadNumber,
 };
 
 use super::BoardStore;
@@ -11,11 +11,13 @@ use super::boards::{validate_label, validate_name};
 use super::hooks::{NewHookRun, extend_ancestry, insert_hook_run, live_hook, stamp_events};
 use super::leases::{release_in_tx, renew_in_tx, ttl_ms, verify_live_proof};
 use super::rows::{TxEnv, board_by_name, board_cursor, current_cursor, resolve_schema, thread_row};
+use super::schedules::{finish_run_in_tx, live_schedule};
 use super::threads::{label_in_tx, post_in_tx};
 use crate::error::{CoreError, CoreResult};
 use crate::schemas::validate_payload;
 use crate::types::{
-    ApplyScriptPlan, CausalAncestry, LabelThread, PlanApplied, PostCard, ReleaseLease, WriteContext,
+    ApplyScriptPlan, CausalAncestry, LabelThread, PlanApplied, PostCard, ReleaseLease,
+    ScheduleTrigger, WriteContext,
 };
 
 /// Most mutations one plan may propose.
@@ -41,7 +43,11 @@ fn proof_for(input: &ApplyScriptPlan, thread: ThreadNumber) -> Option<&LeaseProo
 }
 
 fn needs_proof(input: &ApplyScriptPlan, thread: ThreadNumber, what: &str) -> CoreError {
-    if input.is_hook() {
+    if input.schedule.is_some() {
+        CoreError::invalid(format!(
+            "schedules run as a non-holder identity and cannot {what} on thread {thread}"
+        ))
+    } else if input.is_hook() {
         CoreError::invalid(format!(
             "hooks run as a non-holder identity and cannot {what} on thread {thread}"
         ))
@@ -152,6 +158,45 @@ fn apply_mutation(
     Ok(())
 }
 
+/// Check that a schedule's plan ran its pinned revision, then mark the run `succeeded`.
+fn finish_scheduled_run(
+    tx: &Transaction<'_>,
+    env: &TxEnv<'_>,
+    board: &Board,
+    input: &ApplyScriptPlan,
+    trigger: &ScheduleTrigger,
+    mutations_applied: u32,
+) -> CoreResult<ScheduleRun> {
+    let schedule = live_schedule(tx, &trigger.schedule_id)?
+        .ok_or_else(|| CoreError::not_found("schedule", trigger.schedule_id.as_str()))?;
+    let pinned = (
+        schedule.board_id.as_ref(),
+        schedule.script_name.as_deref(),
+        schedule.script_revision,
+        schedule.script_digest.as_deref(),
+    );
+    let ran = (
+        Some(&board.id),
+        Some(input.script_name.as_str()),
+        Some(input.script_revision),
+        Some(input.script_digest.as_str()),
+    );
+    if pinned != ran {
+        return Err(CoreError::invalid(format!(
+            "schedule `{}` is not pinned to {}@{} on board `{}`",
+            schedule.name, input.script_name, input.script_revision, board.name
+        )));
+    }
+    finish_run_in_tx(
+        tx,
+        env,
+        &trigger.run_id,
+        "succeeded",
+        None,
+        mutations_applied,
+    )
+}
+
 fn apply_in_tx(
     tx: &Transaction<'_>,
     env: &TxEnv<'_>,
@@ -168,6 +213,11 @@ fn apply_in_tx(
         ));
     }
     let run_id = HookRunId::new(env.ids.next_ulid())?;
+    // Events of a scheduled run carry the schedule run as their cause.
+    let causal_id = input.schedule.as_ref().map_or_else(
+        || run_id.as_str().to_owned(),
+        |t| t.run_id.as_str().to_owned(),
+    );
     let ancestry = match &input.hook {
         Some(trigger) => extend_ancestry(&trigger.ancestry, &trigger.hook_id)?,
         None => CausalAncestry::default(),
@@ -228,7 +278,12 @@ fn apply_in_tx(
         }
         None => None,
     };
-    stamp_events(tx, start, run_id.as_str(), &ancestry)?;
+    let schedule_run = input
+        .schedule
+        .as_ref()
+        .map(|trigger| finish_scheduled_run(tx, env, &board, input, trigger, mutations_applied))
+        .transpose()?;
+    stamp_events(tx, start, &causal_id, &ancestry)?;
     Ok(PlanApplied {
         script_name: input.script_name.clone(),
         script_revision: input.script_revision,
@@ -239,8 +294,9 @@ fn apply_in_tx(
         cards: applied.cards,
         released: applied.released,
         effects: applied.effects,
-        causal_id: run_id.as_str().to_owned(),
+        causal_id,
         hook_run,
+        schedule_run,
     })
 }
 

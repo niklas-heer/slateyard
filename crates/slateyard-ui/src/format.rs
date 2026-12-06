@@ -106,7 +106,7 @@ pub fn session_state_badge(state: Option<&SessionState>) -> (String, &'static st
 pub fn attention_badge(kind: &str) -> (String, &'static str) {
     let class = match kind {
         "question" => "badge-question",
-        "policy_denied" | "hook_failed" => "badge-danger",
+        "policy_denied" | "hook_failed" | "schedule_failed" => "badge-danger",
         "unresolved_effect" | "expired_dirty" => "badge-warn",
         _ => "badge-muted",
     };

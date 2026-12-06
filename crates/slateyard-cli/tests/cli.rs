@@ -651,7 +651,7 @@ fn wait_converts_durations_and_exits_4_on_timeout() {
             seq: EventSeq::new(1_842),
             event_version: 1,
             kind: "thread.opened".to_owned(),
-            board_id: BoardId::new("board-1").expect("id"),
+            board_id: Some(BoardId::new("board-1").expect("id")),
             channel_name: Some("backend".to_owned()),
             thread_number: Some(number(43)),
             actor: "human".to_owned(),
@@ -1672,6 +1672,238 @@ fn script_publish_reads_the_file_and_hook_add_names_the_hook() {
             script_revision: None,
             event_kind: "card.posted".to_owned(),
             channel_filter: Some("ops".to_owned()),
+        }
+    );
+}
+
+fn schedule(
+    name: &str,
+    board: Option<&str>,
+    spec: slateyard_model::ScheduleSpec,
+) -> slateyard_model::Schedule {
+    slateyard_model::Schedule {
+        id: slateyard_model::ScheduleId::new("01J00000000000000000000SC1").expect("schedule id"),
+        board_id: board.map(|_| BoardId::new("board-1").expect("board id")),
+        board: board.map(str::to_owned),
+        name: name.to_owned(),
+        spec,
+        script_name: None,
+        script_revision: None,
+        script_digest: None,
+        enabled: true,
+        next_run_at_ms: 1_790_000_000_000,
+        last_tick_at_ms: None,
+        last_run_status: None,
+        last_error: None,
+        approved_by: "niklas".to_owned(),
+        created_at_ms: 0,
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "one request per schedule subcommand")]
+fn schedule_commands_parse_intervals_and_scope_to_the_board_or_fleet() {
+    let every = |seconds| slateyard_model::ScheduleSpec::Every { seconds };
+    let mut paused = schedule("digest", None, every(30));
+    paused.enabled = false;
+    let mut report = schedule(
+        "report",
+        Some("app"),
+        slateyard_model::ScheduleSpec::Cron {
+            expr: "0 3 * * 1-5".to_owned(),
+            timezone: "Europe/Berlin".to_owned(),
+        },
+    );
+    report.script_name = Some("report".to_owned());
+    report.script_revision = Some(2);
+    let listed = || {
+        Ok(Response::Schedules {
+            schedules: vec![schedule("sweep", Some("app"), every(5_400))],
+            recent_runs: Vec::new(),
+        })
+    };
+    let sandbox = Sandbox::configured(vec![
+        Ok(Response::Schedule {
+            schedule: schedule("sweep", Some("app"), every(5_400)),
+        }),
+        Ok(Response::Schedule { schedule: report }),
+        Ok(Response::Schedule {
+            schedule: schedule("digest", None, every(30)),
+        }),
+        listed(),
+        listed(),
+        Ok(Response::Schedule { schedule: paused }),
+        Ok(Response::Schedule {
+            schedule: schedule("sweep", Some("app"), every(5_400)),
+        }),
+        Ok(Response::Schedule {
+            schedule: schedule("sweep", Some("app"), every(5_400)),
+        }),
+    ]);
+    let added = sandbox
+        .run(&["schedule", "add", "sweep", "--every", "1h30m"])
+        .ok();
+    assert!(
+        added
+            .stdout
+            .contains("schedule sweep on app fires every 5400s; next 2026-09-21T"),
+        "{added:?}"
+    );
+    let cron = sandbox
+        .run(&[
+            "schedule",
+            "add",
+            "report",
+            "--cron",
+            "0 3 * * 1-5",
+            "--tz",
+            "Europe/Berlin",
+            "--script",
+            "report@2",
+        ])
+        .ok();
+    assert!(
+        cron.stdout
+            .contains("fires cron \"0 3 * * 1-5\" (Europe/Berlin), runs report@2"),
+        "{cron:?}"
+    );
+    let fleet = sandbox
+        .run(&["schedule", "add", "digest", "--every", "30", "--all"])
+        .ok();
+    assert!(fleet.stdout.contains("on * (fleet)"), "{fleet:?}");
+    let table = sandbox.run(&["schedule", "list"]).ok();
+    assert!(table.stdout.contains("every 5400s"), "{table:?}");
+    sandbox.run(&["--json", "schedule", "list", "--all"]).ok();
+    let paused = sandbox.run(&["schedule", "pause", "digest", "--all"]).ok();
+    assert!(paused.stdout.contains("(paused)"), "{paused:?}");
+    sandbox.run(&["schedule", "resume", "sweep"]).ok();
+    sandbox.run(&["schedule", "remove", "sweep"]).ok();
+
+    let requests: Vec<_> = sandbox
+        .requests()
+        .into_iter()
+        .map(|envelope| envelope.request)
+        .collect();
+    let app = || Some("app".to_owned());
+    assert_eq!(
+        requests,
+        vec![
+            Request::AddSchedule {
+                board: app(),
+                name: "sweep".to_owned(),
+                every_secs: Some(5_400),
+                cron: None,
+                timezone: None,
+                script_name: None,
+                script_revision: None,
+            },
+            Request::AddSchedule {
+                board: app(),
+                name: "report".to_owned(),
+                every_secs: None,
+                cron: Some("0 3 * * 1-5".to_owned()),
+                timezone: Some("Europe/Berlin".to_owned()),
+                script_name: Some("report".to_owned()),
+                script_revision: Some(2),
+            },
+            Request::AddSchedule {
+                board: None,
+                name: "digest".to_owned(),
+                every_secs: Some(30),
+                cron: None,
+                timezone: None,
+                script_name: None,
+                script_revision: None,
+            },
+            Request::ListSchedules {
+                board: app(),
+                all: false,
+            },
+            Request::ListSchedules {
+                board: None,
+                all: true,
+            },
+            Request::SetScheduleEnabled {
+                board: None,
+                name: "digest".to_owned(),
+                enabled: false,
+            },
+            Request::SetScheduleEnabled {
+                board: app(),
+                name: "sweep".to_owned(),
+                enabled: true,
+            },
+            Request::RemoveSchedule {
+                board: app(),
+                name: "sweep".to_owned(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn schedule_usage_errors_exit_2_without_contacting_the_daemon() {
+    let sandbox = Sandbox::configured(vec![]);
+    let cases: &[&[&str]] = &[
+        &["schedule", "add", "x"],
+        &["schedule", "add", "x", "--every", "0"],
+        &["schedule", "add", "x", "--every", "0s"],
+        &["schedule", "add", "x", "--every", "5m1h"],
+        &["schedule", "add", "x", "--every", "1h1h"],
+        &["schedule", "add", "x", "--every", "1h30"],
+        &["schedule", "add", "x", "--every", "1w"],
+        &["schedule", "add", "x", "--every", "soon"],
+        &[
+            "schedule",
+            "add",
+            "x",
+            "--every",
+            "5m",
+            "--cron",
+            "* * * * *",
+        ],
+        &["schedule", "add", "x", "--every", "5m", "--tz", "UTC"],
+        &["schedule", "add", "x", "--every", "5m", "--script", "a@0"],
+        &[
+            "schedule", "add", "x", "--every", "5m", "--all", "--board", "b",
+        ],
+        &["schedule", "list", "--all", "--board", "b"],
+        &["schedule", "pause", "x", "--all", "--board", "b"],
+        &["schedule", "remove"],
+        &["wait", "--all", "--board", "b"],
+    ];
+    for args in cases {
+        let run = sandbox.run(args);
+        assert_eq!(run.code, Some(2), "{args:?}: {run:?}");
+        assert!(!run.stderr.is_empty(), "{args:?}");
+    }
+    assert!(sandbox.requests().is_empty());
+}
+
+#[test]
+fn wait_all_listens_for_fleet_events_without_a_board() {
+    let sandbox = Sandbox::configured(vec![Err(ApiError::new(
+        ErrorCode::Timeout,
+        "no matching event",
+    ))]);
+    sandbox
+        .run(&[
+            "wait",
+            "--all",
+            "--event",
+            "schedule.tick",
+            "--timeout",
+            "1s",
+        ])
+        .exits(4);
+    assert_eq!(
+        sandbox.requests()[0].request,
+        Request::WaitEvent {
+            board: None,
+            channel: None,
+            kinds: vec!["schedule.tick".to_owned()],
+            since: None,
+            timeout_ms: 1_000,
         }
     );
 }

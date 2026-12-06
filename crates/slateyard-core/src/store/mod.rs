@@ -8,6 +8,7 @@ mod leases;
 mod migrations;
 mod plan;
 mod rows;
+mod schedules;
 mod scripts;
 mod snapshot;
 mod status;
@@ -29,8 +30,10 @@ use rows::TxEnv;
 
 pub use hooks::MAX_HOOK_RUN_PAGE;
 pub use migrations::SCHEMA_VERSION;
+pub use schedules::{MAX_SCHEDULE_EVERY_SECS, MAX_SCHEDULE_RUN_PAGE};
 pub use scripts::MAX_BUNDLE_SOURCE_BYTES;
 pub use snapshot::ReadSnapshot;
+pub use status::{DEFAULT_FLEET_EVENTS, DEFAULT_FLEET_THREADS, MAX_FLEET_THREADS};
 
 /// Busy timeout applied to every connection.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);

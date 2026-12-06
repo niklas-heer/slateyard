@@ -2,15 +2,19 @@
 
 use rusqlite::{Connection, params};
 use serde_json::Value;
-use slateyard_model::{BoardEvent, BoardId, EventSeq};
+use slateyard_model::{BoardEvent, BoardId, ThreadState};
 
 use super::BoardStore;
 use super::rows::{
-    THREAD_COLUMN_COUNT, THREAD_COLUMNS, THREAD_FROM, board_by_name, build_thread, current_cursor,
-    thread_from_raw, thread_from_row, thread_number, to_i64, to_u64,
+    EVENT_COLUMN_COUNT, EVENT_COLUMNS, THREAD_COLUMN_COUNT, THREAD_COLUMNS, THREAD_FROM,
+    board_by_name, build_thread, current_cursor, event_from_raw, event_from_row, thread_from_raw,
+    thread_from_row, thread_number, to_i64,
 };
-use crate::error::{CoreError, CoreResult};
-use crate::types::{ActiveLease, AttentionItem, AttentionKind, EventQuery, StatusSnapshot};
+use crate::error::CoreResult;
+use crate::types::{
+    ActiveLease, AttentionItem, AttentionKind, EventQuery, FLEET_BOARD_LABEL, FleetEvent,
+    FleetEventList, FleetThread, FleetThreadList, StatusSnapshot,
+};
 
 /// Largest event page returned by [`BoardStore::list_events_since`].
 pub const MAX_EVENT_PAGE: usize = 1_000;
@@ -31,7 +35,9 @@ impl BoardStore {
     /// Attention items are `question` cards with no later card from a different actor in
     /// the same thread, `unresolved` effect intents, failed runs of live hooks that have
     /// not succeeded since, and `policy_denied` cards on open threads with no later card from
-    /// a different actor (someone other than the refused agent has to look at them).
+    /// a different actor (someone other than the refused agent has to look at them), and
+    /// live schedules whose last finished run failed. Without a board filter, fleet-wide
+    /// schedules are included under the board label [`FLEET_BOARD_LABEL`].
     ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] for an unknown board filter.
@@ -133,6 +139,7 @@ impl BoardStore {
 
             attention.extend(failed_hook_runs(conn, board_param)?);
             attention.extend(policy_denials(conn, board_param)?);
+            attention.extend(failed_schedules(conn, board_param)?);
 
             Ok(StatusSnapshot {
                 cursor: current_cursor(conn)?,
@@ -144,6 +151,9 @@ impl BoardStore {
 
     /// Events strictly after `query.since`, filtered by board, channel, and kinds.
     ///
+    /// Without a board filter, fleet-wide events (which belong to no board, such as the
+    /// `schedule.tick` of a schedule added with `--all`) are included.
+    ///
     /// # Errors
     /// Returns [`CoreError::NotFound`] for an unknown board filter.
     pub fn list_events_since(&self, query: &EventQuery) -> CoreResult<Vec<BoardEvent>> {
@@ -151,25 +161,17 @@ impl BoardStore {
         let since = query
             .since
             .map_or(Ok(0), |seq| to_i64(seq.get(), "event cursor"))?;
-        let kinds = (!query.kinds.is_empty())
-            .then(|| serde_json::to_string(&query.kinds))
-            .transpose()?;
+        let kinds = event_kinds(query)?;
         self.read(|conn, _| {
-            let board_id: Option<BoardId> = query
-                .board
-                .as_deref()
-                .map(|name| board_by_name(conn, name).map(|b| b.id))
-                .transpose()?;
-            let mut stmt = conn.prepare(
-                "SELECT seq, event_version, kind, board_id, channel_name, thread_number, actor,
-                        entity_id, causal_id, payload_json, created_at_ms
-                 FROM events
-                 WHERE seq > ?1
-                   AND (?2 IS NULL OR board_id = ?2)
-                   AND (?3 IS NULL OR channel_name = ?3)
-                   AND (?4 IS NULL OR kind IN (SELECT value FROM json_each(?4)))
-                 ORDER BY seq LIMIT ?5",
-            )?;
+            let board_id = event_board(conn, query)?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {EVENT_COLUMNS} FROM events e
+                 WHERE e.seq > ?1
+                   AND (?2 IS NULL OR e.board_id = ?2)
+                   AND (?3 IS NULL OR e.channel_name = ?3)
+                   AND (?4 IS NULL OR e.kind IN (SELECT value FROM json_each(?4)))
+                 ORDER BY e.seq LIMIT ?5"
+            ))?;
             let raws = stmt
                 .query_map(
                     params![
@@ -179,57 +181,145 @@ impl BoardStore {
                         kinds,
                         i64::try_from(limit).unwrap_or(i64::MAX),
                     ],
+                    event_from_row,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            raws.into_iter().map(event_from_raw).collect()
+        })
+    }
+
+    /// Recent events across the fleet with their board names, for live activity views.
+    ///
+    /// Without `query.since`, returns the newest `query.limit` matching events, newest
+    /// first. With `query.since`, returns matching events strictly after it, oldest first,
+    /// so a caller can poll for new activity. The limit is clamped to `1..=1000`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] for an unknown board filter.
+    pub fn list_fleet_events(&self, query: &EventQuery) -> CoreResult<FleetEventList> {
+        let limit = i64::try_from(query.limit.clamp(1, MAX_EVENT_PAGE)).unwrap_or(i64::MAX);
+        let since = query
+            .since
+            .map(|seq| to_i64(seq.get(), "event cursor"))
+            .transpose()?;
+        let kinds = event_kinds(query)?;
+        self.read(|conn, _| {
+            let board_id = event_board(conn, query)?;
+            let order = if since.is_some() { "ASC" } else { "DESC" };
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {EVENT_COLUMNS}, b.name FROM events e
+                 LEFT JOIN boards b ON b.id = e.board_id
+                 WHERE (?1 IS NULL OR e.seq > ?1)
+                   AND (?2 IS NULL OR e.board_id = ?2)
+                   AND (?3 IS NULL OR e.channel_name = ?3)
+                   AND (?4 IS NULL OR e.kind IN (SELECT value FROM json_each(?4)))
+                 ORDER BY e.seq {order} LIMIT ?5"
+            ))?;
+            let raws = stmt
+                .query_map(
+                    params![
+                        since,
+                        board_id.as_ref().map(BoardId::as_str),
+                        query.channel,
+                        kinds,
+                        limit,
+                    ],
                     |row| {
                         Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?,
-                            row.get::<_, Option<String>>(4)?,
-                            row.get::<_, Option<i64>>(5)?,
-                            row.get::<_, String>(6)?,
-                            row.get::<_, String>(7)?,
-                            row.get::<_, Option<String>>(8)?,
-                            row.get::<_, String>(9)?,
-                            row.get::<_, i64>(10)?,
+                            event_from_row(row)?,
+                            row.get::<_, Option<String>>(EVENT_COLUMN_COUNT)?,
                         ))
                     },
                 )?
                 .collect::<Result<Vec<_>, _>>()?;
-            raws.into_iter()
-                .map(
-                    |(
-                        seq,
-                        version,
-                        kind,
-                        board_id,
-                        channel_name,
-                        number,
-                        actor,
-                        entity_id,
-                        causal_id,
-                        payload,
-                        created_at_ms,
-                    )| {
-                        Ok(BoardEvent {
-                            seq: EventSeq::new(to_u64(seq, "event seq")?),
-                            event_version: u32::try_from(version)
-                                .map_err(|_| CoreError::internal("event version out of range"))?,
-                            kind,
-                            board_id: BoardId::new(board_id)?,
-                            channel_name,
-                            thread_number: number.map(thread_number).transpose()?,
-                            actor,
-                            entity_id,
-                            causal_id,
-                            payload: serde_json::from_str(&payload)?,
-                            created_at_ms,
-                        })
-                    },
-                )
-                .collect()
+            let events = raws
+                .into_iter()
+                .map(|(raw, board)| {
+                    Ok(FleetEvent {
+                        board,
+                        event: event_from_raw(raw)?,
+                    })
+                })
+                .collect::<CoreResult<_>>()?;
+            Ok(FleetEventList {
+                events,
+                cursor: current_cursor(conn)?,
+            })
         })
     }
+
+    /// Threads across every board, most recently updated first (ties by board name, then
+    /// newest thread number), with their board names. `limit` defaults to
+    /// [`DEFAULT_FLEET_THREADS`] and is clamped to `1..=1000`.
+    ///
+    /// # Errors
+    /// Returns a storage error.
+    pub fn list_fleet_threads(
+        &self,
+        state: Option<ThreadState>,
+        limit: Option<u32>,
+    ) -> CoreResult<FleetThreadList> {
+        let limit = i64::from(
+            limit
+                .unwrap_or(DEFAULT_FLEET_THREADS)
+                .clamp(1, MAX_FLEET_THREADS),
+        );
+        self.read(|conn, now| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {THREAD_COLUMNS}, b.name FROM {THREAD_FROM}
+                 JOIN boards b ON b.id = t.board_id
+                 WHERE (?1 IS NULL OR t.state = ?1)
+                 ORDER BY t.updated_at_ms DESC, b.name ASC, t.number DESC
+                 LIMIT ?2"
+            ))?;
+            let rows = stmt
+                .query_map(params![state.map(ThreadState::as_str), limit], |row| {
+                    Ok((
+                        thread_from_row(row)?,
+                        row.get::<_, String>(THREAD_COLUMN_COUNT)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let threads = rows
+                .into_iter()
+                .map(|(raw, board)| {
+                    Ok(FleetThread {
+                        board,
+                        thread: build_thread(conn, &thread_from_raw(raw)?, now)?,
+                    })
+                })
+                .collect::<CoreResult<_>>()?;
+            Ok(FleetThreadList {
+                threads,
+                cursor: current_cursor(conn)?,
+            })
+        })
+    }
+}
+
+/// Default page of [`BoardStore::list_fleet_events`] callers use when they name no limit.
+pub const DEFAULT_FLEET_EVENTS: usize = 80;
+
+/// Default page of [`BoardStore::list_fleet_threads`].
+pub const DEFAULT_FLEET_THREADS: u32 = 200;
+
+/// Largest page of [`BoardStore::list_fleet_threads`].
+pub const MAX_FLEET_THREADS: u32 = 1_000;
+
+/// The kinds filter of an event query as a JSON array, or `None` to match every kind.
+fn event_kinds(query: &EventQuery) -> CoreResult<Option<String>> {
+    Ok((!query.kinds.is_empty())
+        .then(|| serde_json::to_string(&query.kinds))
+        .transpose()?)
+}
+
+/// The board an event query is limited to, if any.
+fn event_board(conn: &Connection, query: &EventQuery) -> CoreResult<Option<BoardId>> {
+    query
+        .board
+        .as_deref()
+        .map(|name| board_by_name(conn, name).map(|b| b.id))
+        .transpose()
 }
 
 /// Failed runs of live hooks with no later successful run of the same hook.
@@ -276,6 +366,58 @@ fn failed_hook_runs(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<At
             },
         )
         .collect()
+}
+
+/// Live schedules whose latest finished run failed, with the failures since the last success.
+fn failed_schedules(conn: &Connection, board: Option<&str>) -> CoreResult<Vec<AttentionItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT b.name, s.name, r.tick_slot_ms, r.event_seq, r.error, r.created_at_ms,
+                (SELECT count(*) FROM schedule_runs f
+                 WHERE f.schedule_id = r.schedule_id AND f.status = 'failed'
+                   AND f.rowid > ifnull((SELECT max(rowid) FROM schedule_runs g
+                                         WHERE g.schedule_id = r.schedule_id
+                                           AND g.status = 'succeeded'), 0))
+         FROM schedule_runs r
+         JOIN schedules s ON s.id = r.schedule_id
+         LEFT JOIN boards b ON b.id = s.board_id
+         WHERE r.status = 'failed' AND s.removed_at_ms IS NULL
+           AND (?1 IS NULL OR s.board_id = ?1)
+           AND NOT EXISTS (
+               SELECT 1 FROM schedule_runs x
+               WHERE x.schedule_id = r.schedule_id AND x.status IN ('succeeded', 'failed')
+                 AND x.rowid > r.rowid)
+         ORDER BY r.rowid",
+    )?;
+    let rows = stmt
+        .query_map([board], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(board_name, schedule, slot, seq, error, created_at_ms, failures)| AttentionItem {
+                board: board_name.unwrap_or_else(|| FLEET_BOARD_LABEL.to_owned()),
+                thread: None,
+                kind: AttentionKind::ScheduleFailed,
+                summary: truncate(&format!(
+                    "schedule {schedule} failed on its tick at {slot} (event {seq}, {failures} \
+                     failure{} since the last success): {}",
+                    if failures == 1 { "" } else { "s" },
+                    error.as_deref().unwrap_or("unknown error")
+                )),
+                created_at_ms,
+            },
+        )
+        .collect())
 }
 
 /// `policy_denied` cards on open threads that nobody but the refused actor has answered.

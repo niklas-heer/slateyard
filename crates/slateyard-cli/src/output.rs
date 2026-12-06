@@ -3,12 +3,14 @@
 use std::fmt::Write as _;
 
 use serde::Serialize;
-use slateyard_api::{ActiveThreadStatus, ApiError, AttentionItem, DoctorCheck, Response};
+use slateyard_api::{
+    ActiveThreadStatus, ApiError, AttentionItem, DoctorCheck, FleetEvent, FleetThread, Response,
+};
 use slateyard_model::{
     Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, EventSeq, Hook, HookRun,
     LatchrunAliasRecord, LatchrunExecResult, LatchrunSessionInfo, LeaseAttempt, LeaseProof,
-    RunnerKind, ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle, SessionState, Thread,
-    ThreadNumber, WorktreeBinding,
+    RunnerKind, Schedule, ScheduleRun, ScheduleSpec, ScriptPackage, ScriptPlan, ScriptRevision,
+    SessionHandle, SessionState, Thread, ThreadNumber, WorktreeBinding,
 };
 
 use crate::duration::format_millis;
@@ -217,6 +219,10 @@ pub fn response_text(response: &Response) -> String {
         | Response::LatchrunAliasRemoved { .. }
         | Response::LatchrunSessions { .. }
         | Response::LatchrunExecuted { .. } => latchrun_response_text(response),
+        Response::Schedule { .. }
+        | Response::Schedules { .. }
+        | Response::FleetThreads { .. }
+        | Response::Events { .. } => fleet_response_text(response),
     }
 }
 
@@ -251,6 +257,25 @@ fn script_response_text(response: &Response) -> String {
         Response::Hook { hook } => hook_text(hook),
         Response::Hooks { hooks, recent_runs } => hooks_text(hooks, recent_runs),
         Response::HookRemoved { name } => format!("removed hook {}", clean(name)),
+        _ => String::new(),
+    }
+}
+
+/// Text for the schedule and fleet responses; other responses are rendered by
+/// [`response_text`].
+fn fleet_response_text(response: &Response) -> String {
+    match response {
+        Response::Schedule { schedule } => schedule_text(schedule),
+        Response::Schedules {
+            schedules,
+            recent_runs,
+        } => schedules_text(schedules, recent_runs),
+        Response::FleetThreads { threads, cursor } => {
+            format!("{}\ncursor: {cursor}", fleet_threads_text(threads))
+        }
+        Response::Events { events, cursor } => {
+            format!("{}\ncursor: {cursor}", fleet_events_text(events))
+        }
         _ => String::new(),
     }
 }
@@ -836,6 +861,150 @@ fn event_text(event: &BoardEvent) -> String {
     }
     let _ = write!(text, "\npayload: {}", compact(&event.payload));
     text
+}
+
+fn spec_text(spec: &ScheduleSpec) -> String {
+    match spec {
+        ScheduleSpec::Every { seconds } => format!("every {seconds}s"),
+        ScheduleSpec::Cron { expr, timezone } => {
+            format!("cron \"{}\" ({})", clean(expr), clean(timezone))
+        }
+    }
+}
+
+fn scope_text(board: Option<&str>) -> String {
+    board.map_or_else(|| "* (fleet)".to_owned(), clean)
+}
+
+fn utc_text(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms).map_or_else(
+        |_| ms.to_string(),
+        |time| time.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+    )
+}
+
+fn schedule_script_text(schedule: &Schedule) -> Option<String> {
+    schedule.script_name.as_deref().map(|name| {
+        format!(
+            "{}@{}",
+            clean(name),
+            schedule
+                .script_revision
+                .map_or_else(|| "?".to_owned(), |revision| revision.to_string())
+        )
+    })
+}
+
+fn schedule_text(schedule: &Schedule) -> String {
+    let script = schedule_script_text(schedule)
+        .map(|script| format!(", runs {script}"))
+        .unwrap_or_default();
+    let state = if schedule.enabled { "" } else { " (paused)" };
+    format!(
+        "schedule {} on {} fires {}{script}{state}; next {}",
+        clean(&schedule.name),
+        scope_text(schedule.board.as_deref()),
+        spec_text(&schedule.spec),
+        utc_text(schedule.next_run_at_ms)
+    )
+}
+
+fn schedules_text(schedules: &[Schedule], runs: &[ScheduleRun]) -> String {
+    let rows: Vec<_> = schedules
+        .iter()
+        .map(|schedule| {
+            vec![
+                scope_text(schedule.board.as_deref()),
+                clean(&schedule.name),
+                spec_text(&schedule.spec),
+                dash(schedule_script_text(schedule)),
+                if schedule.enabled { "on" } else { "paused" }.to_owned(),
+                utc_text(schedule.next_run_at_ms),
+                dash(schedule.last_run_status.as_deref().map(clean)),
+            ]
+        })
+        .collect();
+    let mut text = table_or(
+        "no schedules",
+        &["BOARD", "NAME", "WHEN", "SCRIPT", "STATE", "NEXT", "LAST"],
+        &rows,
+    );
+    if !runs.is_empty() {
+        let rows: Vec<_> = runs
+            .iter()
+            .map(|run| {
+                let schedule = schedules
+                    .iter()
+                    .find(|schedule| schedule.id == run.schedule_id)
+                    .map_or_else(
+                        || clean(run.schedule_id.as_str()),
+                        |schedule| clean(&schedule.name),
+                    );
+                vec![
+                    schedule,
+                    utc_text(run.tick_slot_ms),
+                    run.event_seq.to_string(),
+                    clean(&run.status),
+                    run.mutations_applied.to_string(),
+                    dash(run.error.as_deref().map(clean)),
+                ]
+            })
+            .collect();
+        let _ = write!(
+            text,
+            "\n\nrecent runs:\n{}",
+            table(
+                &["SCHEDULE", "SLOT", "EVENT", "STATUS", "CHANGES", "ERROR"],
+                &rows
+            )
+        );
+    }
+    text
+}
+
+fn fleet_threads_text(threads: &[FleetThread]) -> String {
+    let rows: Vec<_> = threads
+        .iter()
+        .map(|item| {
+            vec![
+                clean(&item.board),
+                item.thread.number.to_string(),
+                item.thread.state.as_str().to_owned(),
+                dash(
+                    item.thread
+                        .active_lease
+                        .as_ref()
+                        .map(|lease| clean(&lease.actor)),
+                ),
+                clean(&item.thread.title),
+            ]
+        })
+        .collect();
+    table_or(
+        "no threads",
+        &["BOARD", "#", "STATE", "ACTOR", "TITLE"],
+        &rows,
+    )
+}
+
+fn fleet_events_text(events: &[FleetEvent]) -> String {
+    let rows: Vec<_> = events
+        .iter()
+        .map(|item| {
+            vec![
+                item.event.seq.to_string(),
+                scope_text(item.board.as_deref()),
+                clean(&item.event.kind),
+                clean(&item.event.actor),
+                dash(item.event.thread_number.map(|n| n.to_string())),
+            ]
+        })
+        .collect();
+    table_or(
+        "no events",
+        &["SEQ", "BOARD", "KIND", "ACTOR", "THREAD"],
+        &rows,
+    )
 }
 
 fn doctor_text(checks: &[DoctorCheck]) -> String {

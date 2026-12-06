@@ -309,6 +309,76 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_threads_board_open_external_key
     ON threads(board_id, external_key)
     WHERE state = 'open' AND external_key IS NOT NULL;
 ",
+    // Fleet-wide events and the built-in scheduler. `events.board_id` becomes nullable so a
+    // schedule that belongs to no board can still emit `schedule.tick`. The rebuild keeps
+    // every row and copies the AUTOINCREMENT high-water mark, so `seq` never goes back.
+    r"
+CREATE TABLE events_v6 (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_version INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    board_id TEXT REFERENCES boards(id),
+    channel_name TEXT,
+    thread_number INTEGER,
+    actor TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    causal_id TEXT,
+    payload_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    causal_depth INTEGER NOT NULL DEFAULT 0,
+    causal_hooks TEXT
+) STRICT;
+INSERT INTO events_v6 (seq, event_version, kind, board_id, channel_name, thread_number, actor,
+    entity_id, causal_id, payload_json, created_at_ms, causal_depth, causal_hooks)
+SELECT seq, event_version, kind, board_id, channel_name, thread_number, actor, entity_id,
+    causal_id, payload_json, created_at_ms, causal_depth, causal_hooks FROM events;
+DELETE FROM sqlite_sequence WHERE name = 'events_v6';
+INSERT INTO sqlite_sequence (name, seq)
+SELECT 'events_v6', max(ifnull((SELECT seq FROM sqlite_sequence WHERE name = 'events'), 0),
+                        ifnull((SELECT max(seq) FROM events_v6), 0));
+DROP TABLE events;
+ALTER TABLE events_v6 RENAME TO events;
+CREATE INDEX events_board_seq ON events(board_id, seq);
+
+CREATE TABLE schedules (
+    id TEXT PRIMARY KEY NOT NULL,
+    board_id TEXT REFERENCES boards(id),
+    name TEXT NOT NULL,
+    spec_kind TEXT NOT NULL CHECK (spec_kind IN ('every', 'cron')),
+    every_secs INTEGER CHECK (every_secs IS NULL OR every_secs > 0),
+    cron_expr TEXT,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    script_name TEXT,
+    script_revision INTEGER CHECK (script_revision IS NULL OR script_revision > 0),
+    script_digest TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    next_run_at_ms INTEGER NOT NULL,
+    last_tick_at_ms INTEGER,
+    last_run_status TEXT
+        CHECK (last_run_status IS NULL OR last_run_status IN ('emitted', 'succeeded', 'failed')),
+    last_error TEXT,
+    approved_by TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    removed_at_ms INTEGER
+) STRICT;
+CREATE UNIQUE INDEX schedules_live_name
+    ON schedules(ifnull(board_id, ''), name) WHERE removed_at_ms IS NULL;
+CREATE INDEX schedules_due
+    ON schedules(next_run_at_ms) WHERE enabled = 1 AND removed_at_ms IS NULL;
+
+CREATE TABLE schedule_runs (
+    id TEXT PRIMARY KEY NOT NULL,
+    schedule_id TEXT NOT NULL REFERENCES schedules(id),
+    tick_slot_ms INTEGER NOT NULL,
+    event_seq INTEGER NOT NULL REFERENCES events(seq),
+    status TEXT NOT NULL CHECK (status IN ('emitted', 'succeeded', 'failed')),
+    error TEXT,
+    mutations_applied INTEGER NOT NULL DEFAULT 0 CHECK (mutations_applied >= 0),
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE (schedule_id, tick_slot_ms)
+) STRICT;
+CREATE INDEX schedule_runs_failed ON schedule_runs(status) WHERE status = 'failed';
+",
 ];
 
 /// Number of migrations shipped with this build.
@@ -477,6 +547,152 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn version_five_databases_gain_fleet_events_and_schedules() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for script in &MIGRATIONS[..5] {
+            conn.execute_batch(script).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 5).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "INSERT INTO boards (id, name, created_at_ms) VALUES ('b', 'app', 1);
+             INSERT INTO events (event_version, kind, board_id, actor, entity_id, payload_json,
+                                 created_at_ms)
+             VALUES (1, 'board.created', 'b', 'ada', 'b', '{}', 1),
+                    (1, 'thread.opened', 'b', 'ada', 't', '{}', 2),
+                    (1, 'card.posted', 'b', 'ada', 'c', '{}', 3);
+             UPDATE events SET causal_depth = 1, causal_hooks = '[\"h\"]' WHERE seq = 2;
+             INSERT INTO script_packages (id, board_id, name, kind, latest_revision,
+                                          created_at_ms)
+             VALUES ('p', 'b', 'tidy', 'runnable', 1, 1);
+             INSERT INTO hooks (id, board_id, name, script_name, script_revision, script_digest,
+                                event_kind, approved_by, created_at_ms)
+             VALUES ('h', 'b', 'tidy', 'tidy', 1, 'd', 'thread.opened', 'ada', 1);
+             INSERT INTO hook_runs (id, hook_id, event_seq, status, created_at_ms)
+             VALUES ('r', 'h', 2, 'succeeded', 2);
+             DELETE FROM events WHERE seq = 3;",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, i64::try_from(SCHEMA_VERSION).unwrap());
+        let enforced: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(enforced, 1, "foreign key enforcement is restored");
+        // Existing events keep their sequence numbers and causal columns.
+        let kept: Vec<(i64, String, i64, Option<String>)> = conn
+            .prepare("SELECT seq, kind, causal_depth, causal_hooks FROM events ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            kept,
+            [
+                (1, "board.created".to_owned(), 0, None),
+                (2, "thread.opened".to_owned(), 1, Some("[\"h\"]".to_owned())),
+            ]
+        );
+        // Hook runs still reference their events.
+        assert!(
+            conn.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .query([])
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            conn.execute_batch(
+                "INSERT INTO hook_runs (id, hook_id, event_seq, status, created_at_ms)
+                 VALUES ('r2', 'h', 99, 'failed', 3);"
+            )
+            .is_err(),
+            "hook runs must reference an existing event"
+        );
+        // The sequence never reuses the number of the deleted newest event.
+        conn.execute_batch(
+            "INSERT INTO events (event_version, kind, actor, entity_id, payload_json,
+                                 created_at_ms)
+             VALUES (1, 'schedule.tick', 'slateyard', 's', '{}', 4);",
+        )
+        .unwrap();
+        let (seq, board): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT seq, board_id FROM events WHERE kind = 'schedule.tick'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((seq, board), (4, None), "fleet events have no board");
+        let index: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'events_board_seq'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
+
+        // Schedules: unique live names per scope, including the fleet scope.
+        let schedule = |id: &str, board: Option<&str>, name: &str| {
+            conn.execute(
+                "INSERT INTO schedules (id, board_id, name, spec_kind, every_secs,
+                                        next_run_at_ms, approved_by, created_at_ms)
+                 VALUES (?1, ?2, ?3, 'every', 60, 0, 'ada', 1)",
+                rusqlite::params![id, board, name],
+            )
+        };
+        schedule("s1", Some("b"), "nightly").unwrap();
+        schedule("s2", None, "nightly").unwrap();
+        assert!(schedule("s3", Some("b"), "nightly").is_err());
+        assert!(schedule("s4", None, "nightly").is_err());
+        assert!(schedule("s5", Some("missing"), "other").is_err());
+        conn.execute_batch("UPDATE schedules SET removed_at_ms = 5 WHERE id = 's2'")
+            .unwrap();
+        schedule("s6", None, "nightly").unwrap();
+        assert!(
+            conn.execute_batch(
+                "INSERT INTO schedules (id, name, spec_kind, every_secs, next_run_at_ms,
+                                        approved_by, created_at_ms)
+                 VALUES ('s7', 'zero', 'every', 0, 0, 'ada', 1);"
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute_batch(
+                "INSERT INTO schedules (id, name, spec_kind, next_run_at_ms, approved_by,
+                                        created_at_ms)
+                 VALUES ('s8', 'bogus', 'hourly', 0, 'ada', 1);"
+            )
+            .is_err()
+        );
+        // Schedule runs: one per slot, valid statuses, and real events.
+        let run = |id: &str, slot: i64, seq: i64, status: &str| {
+            conn.execute(
+                "INSERT INTO schedule_runs (id, schedule_id, tick_slot_ms, event_seq, status,
+                                            created_at_ms)
+                 VALUES (?1, 's1', ?2, ?3, ?4, 1)",
+                rusqlite::params![id, slot, seq, status],
+            )
+        };
+        run("r1", 60, 4, "emitted").unwrap();
+        assert!(run("r2", 60, 4, "emitted").is_err(), "duplicate slot");
+        assert!(run("r3", 120, 4, "running").is_err(), "unknown status");
+        assert!(run("r4", 180, 999, "emitted").is_err(), "missing event");
+        migrate(&mut conn).unwrap();
     }
 
     #[test]

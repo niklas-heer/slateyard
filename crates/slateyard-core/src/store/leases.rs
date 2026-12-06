@@ -651,13 +651,17 @@ pub fn release_in_tx(
     } else {
         AttemptDisposition::Released
     };
+    // A T3 Code agent that completes its own work with `release --done` has already
+    // finished its turn; sending it a stop notice would only wake it for a wasted turn.
+    // Unfinished releases, expiry, and invalidation still notify it.
+    let stop_runner = !input.keep_session && (!input.done || attempt.runner != RunnerKind::T3);
     let (closed, effects) = close_attempt(
         tx,
         env,
         &thread,
         &attempt,
         disposition,
-        !input.keep_session,
+        stop_runner,
         disposition.as_str(),
     )?;
     let state = if input.done {
@@ -913,7 +917,7 @@ fn rotate_in_tx(tx: &Connection, env: &TxEnv<'_>) -> CoreResult<RestoreReport> {
             &env.now,
             &NewEvent {
                 kind: "instance.rotated",
-                board_id: &board.id,
+                board_id: Some(&board.id),
                 channel_name: None,
                 thread_number: None,
                 actor: env.actor,

@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 use slateyard_model::{
     AttemptId, Board, BoardEvent, Card, Channel, EffectId, EffectIntent, Epoch, EventSeq, Hook,
     HookId, HookRun, InstanceId, LatchrunAliasRecord, LeaseAttempt, LeaseProof, LockedDependency,
-    ProposedMutation, RequestId, RunnerKind, RunnerOptions, SchemaId, ScriptKind, ScriptPackage,
-    ScriptPlan, ScriptRevision, Thread, ThreadNumber, ThreadState,
+    ProposedMutation, RequestId, RunnerKind, RunnerOptions, Schedule, ScheduleId, ScheduleRun,
+    ScheduleRunId, SchemaId, ScriptKind, ScriptPackage, ScriptPlan, ScriptRevision, Thread,
+    ThreadNumber, ThreadState,
 };
 
 use crate::error::{CoreError, CoreResult};
@@ -460,6 +461,8 @@ pub enum AttentionKind {
     HookFailed,
     /// Latchrun refused an alias and nobody else has replied in the thread since.
     PolicyDenied,
+    /// The last finished run of a live schedule's pinned script failed.
+    ScheduleFailed,
 }
 
 impl AttentionKind {
@@ -471,14 +474,18 @@ impl AttentionKind {
             Self::UnresolvedEffect => "unresolved_effect",
             Self::HookFailed => "hook_failed",
             Self::PolicyDenied => "policy_denied",
+            Self::ScheduleFailed => "schedule_failed",
         }
     }
 }
 
+/// Board label of attention items that belong to no board (fleet-wide schedules).
+pub const FLEET_BOARD_LABEL: &str = "*";
+
 /// An item waiting for human attention.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionItem {
-    /// Board name.
+    /// Board name ([`FLEET_BOARD_LABEL`] for a fleet-wide schedule).
     pub board: String,
     /// Thread number, when the item belongs to a thread.
     pub thread: Option<ThreadNumber>,
@@ -661,6 +668,10 @@ pub struct ApplyScriptPlan {
     /// renew or release a lease.
     #[serde(skip)]
     pub hook: Option<HookTrigger>,
+    /// Set when a schedule tick runs the plan: like a hook, it acts as a non-holder identity,
+    /// and the schedule run is marked `succeeded` in the plan's transaction.
+    #[serde(skip)]
+    pub schedule: Option<ScheduleTrigger>,
     /// Event cursor of the read-only snapshot the script evaluated against. When the plan
     /// proposes mutations, the commit fails with a conflict if any newer event on the board
     /// committed after it, so two concurrent runs cannot both act on the same stale view.
@@ -669,10 +680,10 @@ pub struct ApplyScriptPlan {
 }
 
 impl ApplyScriptPlan {
-    /// Whether the plan runs as a hook.
+    /// Whether the plan runs as a non-holder identity (a hook or a schedule).
     #[must_use]
     pub const fn is_hook(&self) -> bool {
-        self.hook.is_some()
+        self.hook.is_some() || self.schedule.is_some()
     }
 }
 
@@ -695,6 +706,9 @@ pub struct PlanApplied {
     pub causal_id: String,
     /// The recorded hook run, when the plan ran as a hook.
     pub hook_run: Option<HookRun>,
+    /// The finished schedule run, when a schedule tick ran the plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_run: Option<ScheduleRun>,
 }
 
 /// Approve a Latchrun alias: one exact command in one Latchrun session.
@@ -778,4 +792,88 @@ pub struct LatchrunCompleted {
     pub effect: EffectIntent,
     /// The secret-free card posted when Latchrun refused the command.
     pub policy_denied_card: Option<Card>,
+}
+
+/// The schedule run a plan belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleTrigger {
+    /// Schedule that fired.
+    pub schedule_id: ScheduleId,
+    /// Run recorded for the tick.
+    pub run_id: ScheduleRunId,
+}
+
+/// Approve a schedule that emits `schedule.tick` events and may run a pinned script.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddSchedule {
+    /// Board name, or `None` for a fleet-wide schedule (which cannot run a script).
+    pub board: Option<String>,
+    /// Unique live name per board (or among fleet-wide schedules).
+    pub name: String,
+    /// Fire every this many seconds (`1..=31_622_400`). Exclusive with `cron`.
+    pub every_secs: Option<u64>,
+    /// Fire on this 5-field cron expression. Exclusive with `every_secs`.
+    pub cron: Option<String>,
+    /// Cron time zone: `UTC` (the default), `local`, or an IANA name.
+    pub timezone: Option<String>,
+    /// Runnable package to run on every tick.
+    pub script_name: Option<String>,
+    /// Revision to pin, or `None` for the latest.
+    pub script_revision: Option<u32>,
+}
+
+/// Schedules and their most recent runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleList {
+    /// Live schedules ordered by board, then name.
+    pub schedules: Vec<Schedule>,
+    /// Most recent runs, newest first.
+    pub recent_runs: Vec<ScheduleRun>,
+}
+
+/// A fired schedule tick whose pinned script (if any) still has to run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DueScheduleTick {
+    /// The schedule, as it is after the tick.
+    pub schedule: Schedule,
+    /// The recorded run (`emitted`).
+    pub run: ScheduleRun,
+    /// The `schedule.tick` event.
+    pub event: BoardEvent,
+}
+
+/// A thread together with the name of its board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetThread {
+    /// Board name.
+    pub board: String,
+    /// Thread summary.
+    pub thread: Thread,
+}
+
+/// Threads across every board plus the event cursor from the same read snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetThreadList {
+    /// Threads, most recently updated first.
+    pub threads: Vec<FleetThread>,
+    /// Event cursor of the snapshot.
+    pub cursor: EventSeq,
+}
+
+/// An event together with the name of its board (`None` for a fleet-wide event).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetEvent {
+    /// Board name, or `None` for a fleet-wide event.
+    pub board: Option<String>,
+    /// The event.
+    pub event: BoardEvent,
+}
+
+/// Events across the fleet plus the event cursor from the same read snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetEventList {
+    /// Matching events (newest first without `since`, oldest first with it).
+    pub events: Vec<FleetEvent>,
+    /// Event cursor of the snapshot.
+    pub cursor: EventSeq,
 }

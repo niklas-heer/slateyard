@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 use slateyard_model::{
     AttachSpec, AttemptId, Board, BoardEvent, Card, CardSchema, Channel, ErrorCode, EventSeq, Hook,
     HookRun, InstanceId, LatchrunAliasRecord, LatchrunExecResult, LatchrunSessionInfo,
-    LeaseAttempt, LeaseProof, RequestId, RunnerKind, RunnerOptions, SchemaId, ScriptKind,
-    ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle, SessionState, Thread, ThreadNumber,
-    ThreadState, WorktreeBinding,
+    LeaseAttempt, LeaseProof, RequestId, RunnerKind, RunnerOptions, Schedule, ScheduleRun,
+    SchemaId, ScriptKind, ScriptPackage, ScriptPlan, ScriptRevision, SessionHandle, SessionState,
+    Thread, ThreadNumber, ThreadState, WorktreeBinding,
 };
 
 /// Wire protocol version.
@@ -425,16 +425,114 @@ pub enum Request {
         /// The caller's live lease proof for `thread`.
         proof: LeaseProof,
     },
+    /// Approve a schedule that emits `schedule.tick` events and may run a pinned script.
+    AddSchedule {
+        /// Board name, or `None` for a fleet-wide schedule (which cannot run a script).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<String>,
+        /// Unique live name per board (or among fleet-wide schedules).
+        name: String,
+        /// Fire every this many seconds. Exclusive with `cron`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        every_secs: Option<u64>,
+        /// Fire on this 5-field cron expression. Exclusive with `every_secs`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cron: Option<String>,
+        /// Cron time zone: `UTC` (the default), `local`, or an IANA name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<String>,
+        /// Runnable package to run on every tick (board-scoped schedules only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        script_name: Option<String>,
+        /// Revision to pin, or `None` for the latest.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        script_revision: Option<u32>,
+    },
+    /// List schedules and their recent runs.
+    ListSchedules {
+        /// Board name, or `None` for the fleet-wide schedules.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<String>,
+        /// List every schedule on every board plus the fleet-wide ones.
+        #[serde(default)]
+        all: bool,
+    },
+    /// Pause or resume a schedule.
+    SetScheduleEnabled {
+        /// Board name, or `None` for a fleet-wide schedule.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<String>,
+        /// Schedule name.
+        name: String,
+        /// `false` pauses, `true` resumes.
+        enabled: bool,
+    },
+    /// Remove a schedule so it never fires again.
+    RemoveSchedule {
+        /// Board name, or `None` for a fleet-wide schedule.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<String>,
+        /// Schedule name.
+        name: String,
+    },
+    /// Threads across every board, most recently updated first.
+    ListFleetThreads {
+        /// Optional lifecycle state filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<ThreadState>,
+        /// Most threads to return (default 200, at most 1000).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// Recent events across the fleet: the newest page (newest first) without `since`, or
+    /// the events after `since` (oldest first) for polling.
+    ListEvents {
+        /// Optional board name filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<String>,
+        /// Optional channel name filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+        /// Event kinds to match (empty matches all).
+        #[serde(default)]
+        kinds: Vec<String>,
+        /// Return events strictly after this cursor, oldest first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<EventSeq>,
+        /// Most events to return (default 80, clamped to `1..=1000`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+}
+
+/// A thread together with the name of its board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetThread {
+    /// Board name.
+    pub board: String,
+    /// Thread summary (including any active lease).
+    pub thread: Thread,
+}
+
+/// An event together with the name of its board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetEvent {
+    /// Board name, or `None` for a fleet-wide event (such as a `--all` schedule tick).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
+    /// The event.
+    pub event: BoardEvent,
 }
 
 /// Summary of an item requiring human attention.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttentionItem {
-    /// Board name.
+    /// Board name (`*` for a fleet-wide schedule).
     pub board: String,
     /// Board-local thread number, when the item belongs to a thread.
     pub thread: Option<ThreadNumber>,
-    /// Category (`question`, `unresolved_effect`, `hook_failed`, `policy_denied`).
+    /// Category (`question`, `unresolved_effect`, `hook_failed`, `policy_denied`,
+    /// `schedule_failed`).
     pub kind: String,
     /// Human-readable summary.
     pub summary: String,
@@ -684,6 +782,32 @@ pub enum Response {
         /// The secret-free card posted when Latchrun refused the command.
         #[serde(default)]
         policy_denied_card: Option<Card>,
+    },
+    /// A new, paused, resumed, or removed schedule.
+    Schedule {
+        /// The schedule.
+        schedule: Schedule,
+    },
+    /// Schedules and their recent runs.
+    Schedules {
+        /// Live schedules ordered by board, then name.
+        schedules: Vec<Schedule>,
+        /// Most recent runs, newest first.
+        recent_runs: Vec<ScheduleRun>,
+    },
+    /// Threads across every board.
+    FleetThreads {
+        /// Threads, most recently updated first.
+        threads: Vec<FleetThread>,
+        /// Snapshot event cursor.
+        cursor: EventSeq,
+    },
+    /// Events across the fleet.
+    Events {
+        /// Matching events (newest first without `since`, oldest first with it).
+        events: Vec<FleetEvent>,
+        /// Snapshot event cursor.
+        cursor: EventSeq,
     },
 }
 

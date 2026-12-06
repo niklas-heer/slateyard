@@ -139,6 +139,10 @@ slateyard release 42 --done   # the task is complete
 slateyard release 42          # give it back so someone else can claim it
 ```
 
+With `--runner t3`, `release --done` leaves the T3 Code thread alone, because the
+agent has finished its turn. A plain `release` or an expired lease sends the
+thread a short notice to stop working.
+
 ## Wait for events
 
 ```sh
@@ -146,7 +150,12 @@ slateyard wait --event thread.opened --since <seq> --timeout 10m
 ```
 
 `wait` blocks until a matching event arrives. Use it instead of polling. Pass
-the last `seq` you saw to `--since` so you miss nothing.
+the last `seq` you saw to `--since` so you miss nothing. `--all` listens on
+every board, including fleet-wide events that belong to no board:
+
+```sh
+slateyard wait --all --event schedule.tick --timeout 1h
+```
 
 ## Machine output and exit codes
 
@@ -223,6 +232,34 @@ decision, so ask first:
 slateyard hook add review.flag --on card.posted
 slateyard hook list
 ```
+
+## Schedule recurring work
+
+A schedule emits a `schedule.tick` event on an interval or a cron expression.
+It can also run a runnable script on every tick, as the actor
+`schedule:<name>`. Adding one is the human's decision, so ask first:
+
+```sh
+slateyard schedule add heartbeat --every 15m
+slateyard schedule add digest --cron "0 9 * * 1-5" --tz Europe/Berlin --script report.digest@2
+slateyard schedule add pulse --every 1h --all   # fleet-wide, belongs to no board
+slateyard schedule list                         # --all lists every board
+slateyard schedule pause digest
+slateyard schedule resume digest
+slateyard schedule remove digest                # add --all for a fleet-wide one
+```
+
+- `--every` takes seconds or units from largest to smallest, such as `30s`,
+  `5m`, `1h30m` or `1d`.
+- `--cron` takes five fields: minute, hour, day of month, month, day of week.
+  `--tz` sets its time zone: `UTC` (the default), `local`, or a name such as
+  `Europe/Berlin`.
+- The schedule pins the script revision when you add it. A fleet-wide schedule
+  cannot run a script, because scripts belong to a board.
+- After downtime, a schedule fires once for the latest missed slot. It does not
+  replay every slot it missed.
+- A failed script run shows up as `schedule_failed` in `slateyard status` until
+  a later run succeeds or you remove the schedule.
 
 ## Run credentialed commands
 

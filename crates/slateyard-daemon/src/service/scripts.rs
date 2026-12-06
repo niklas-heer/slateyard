@@ -39,7 +39,7 @@ const MAX_HOOKS_PER_EVENT: usize = 16;
 const HOOK_EVENT_PAGE: usize = 64;
 
 /// Times a hook re-reads the board and runs again when the board changed while it ran.
-const HOOK_CONFLICT_ATTEMPTS: u32 = 3;
+pub(super) const HOOK_CONFLICT_ATTEMPTS: u32 = 3;
 
 /// A `RunScript` request after the writer identity was resolved.
 #[derive(Debug)]
@@ -53,20 +53,20 @@ pub(super) struct RunRequest {
 
 /// A digest-checked revision ready to run.
 #[derive(Debug, Clone)]
-struct Prepared {
-    name: String,
-    revision: u32,
-    digest: String,
+pub(super) struct Prepared {
+    pub(super) name: String,
+    pub(super) revision: u32,
+    pub(super) digest: String,
     source: String,
     libraries: BTreeMap<String, String>,
 }
 
 /// What a worker run produced, checked against the snapshot it read.
 #[derive(Debug)]
-struct Executed {
-    plan: ScriptPlan,
-    pinned_schemas: BTreeMap<String, SchemaId>,
-    cursor: EventSeq,
+pub(super) struct Executed {
+    pub(super) plan: ScriptPlan,
+    pub(super) pinned_schemas: BTreeMap<String, SchemaId>,
+    pub(super) cursor: EventSeq,
 }
 
 /// Serves worker snapshot reads from a pinned [`ReadSnapshot`].
@@ -159,7 +159,7 @@ fn lua_error(error: &LuaRuntimeError) -> ApiError {
 }
 
 /// Check the kind and every digest of a loaded bundle before it runs.
-fn prepare(bundle: ScriptBundle) -> Result<Prepared, ApiError> {
+pub(super) fn prepare(bundle: ScriptBundle) -> Result<Prepared, ApiError> {
     if bundle.package.kind != ScriptKind::Runnable {
         return Err(invalid(format!(
             "`{}` is a library; only runnable packages can run",
@@ -406,6 +406,7 @@ impl Service {
             mutations: executed.plan.mutations,
             pinned_schemas: executed.pinned_schemas,
             hook: None,
+            schedule: None,
             expected_board_seq: Some(executed.cursor),
         };
         let applied = self
@@ -423,7 +424,7 @@ impl Service {
 
     /// Effects of a committed plan run outside `SQLite`: released leases drop their proof
     /// files and stop their runner sessions.
-    async fn finish_plan(&self, applied: &PlanApplied) {
+    pub(super) async fn finish_plan(&self, applied: &PlanApplied) {
         for attempt in &applied.released {
             self.forget_proof(&attempt.attempt_id);
         }
@@ -432,7 +433,7 @@ impl Service {
 
     /// Evaluate a prepared revision in a fresh worker against a pinned read-only snapshot,
     /// then check its proposed cards against that snapshot's schemas.
-    async fn execute(
+    pub(super) async fn execute(
         &self,
         board: &str,
         actor: &str,
@@ -500,7 +501,10 @@ impl Service {
     }
 
     async fn dispatch_event(&self, event: &HookEvent) -> Result<(), ApiError> {
-        let board_id = event.event.board_id.clone();
+        // Hooks belong to a board, so fleet-wide events never trigger one.
+        let Some(board_id) = event.event.board_id.clone() else {
+            return Ok(());
+        };
         let kind = event.event.kind.clone();
         let channel = event.event.channel_name.clone();
         let event_seq = event.event.seq;
@@ -648,6 +652,7 @@ impl Service {
                 event_seq: event.event.seq,
                 ancestry: event.ancestry.clone(),
             }),
+            schedule: None,
             expected_board_seq: Some(executed.cursor),
         };
         let ctx = ctx.clone();

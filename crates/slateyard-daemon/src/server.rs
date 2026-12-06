@@ -171,6 +171,11 @@ impl Daemon {
             shutdown.subscribe(),
         ));
         let mut hooks = tokio::spawn(hook_loop(Arc::clone(&service), shutdown.subscribe()));
+        let mut scheduler = tokio::spawn(schedule_loop(
+            Arc::clone(&service),
+            sweep_interval,
+            shutdown.subscribe(),
+        ));
         let mut connections = JoinSet::new();
         tokio::pin!(stop);
         loop {
@@ -224,6 +229,15 @@ impl Daemon {
                 let _ = hooks.await;
             }
         }
+        // A scheduled script in flight finishes within its worker timeout too.
+        match tokio::time::timeout(SHUTDOWN_GRACE, &mut scheduler).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "scheduler task failed"),
+            Err(_) => {
+                scheduler.abort();
+                let _ = scheduler.await;
+            }
+        }
         // Dropping the last handle ends the store thread, which closes the database.
         drop(service);
         tokio::task::spawn_blocking(move || store_thread.join())
@@ -246,6 +260,29 @@ async fn sweep_loop(
             _ = ticker.tick() => {
                 if let Err(error) = service.sweep().await {
                     tracing::warn!(error = %error.message, "expiry sweep failed");
+                }
+            }
+            _ = stopping.changed() => return,
+        }
+        if *stopping.borrow() {
+            return;
+        }
+    }
+}
+
+/// Fire due schedules and run their scripts every `interval`, until shutdown.
+async fn schedule_loop(
+    service: Arc<Service>,
+    interval: Duration,
+    mut stopping: watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                if let Err(error) = service.tick_schedules().await {
+                    tracing::warn!(error = %error.message, "schedule tick failed");
                 }
             }
             _ = stopping.changed() => return,

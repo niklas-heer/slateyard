@@ -366,7 +366,7 @@ fn publish_in_tx(
         &env.now,
         &NewEvent {
             kind: "script.published",
-            board_id: &board.id,
+            board_id: Some(&board.id),
             channel_name: None,
             thread_number: None,
             actor: env.actor,

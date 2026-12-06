@@ -22,6 +22,55 @@ pub fn parse_duration(text: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("duration `{text}` is too large"))
 }
 
+/// Parse a schedule interval in whole seconds: plain seconds (`60`) or units in descending
+/// order (`30s`, `5m`, `2h`, `1d`, `1h30m`, `1d12h`). The interval must be at least 1 second.
+pub fn parse_interval(text: &str) -> Result<u64, String> {
+    let invalid = || {
+        format!(
+            "invalid interval `{text}`: use whole seconds, or units such as 30s, 5m, 2h, 1d, or \
+             1h30m"
+        )
+    };
+    let total = if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        text.parse::<u64>().map_err(|_| invalid())?
+    } else {
+        let mut total = 0_u64;
+        let mut digits = String::new();
+        let mut last_unit = u64::MAX;
+        for character in text.chars() {
+            if character.is_ascii_digit() {
+                digits.push(character);
+                continue;
+            }
+            let unit = match character {
+                'd' => 86_400,
+                'h' => 3_600,
+                'm' => 60,
+                's' => 1,
+                _ => return Err(invalid()),
+            };
+            if digits.is_empty() || unit >= last_unit {
+                return Err(invalid());
+            }
+            let value = digits.parse::<u64>().map_err(|_| invalid())?;
+            total = value
+                .checked_mul(unit)
+                .and_then(|seconds| total.checked_add(seconds))
+                .ok_or_else(|| format!("interval `{text}` is too large"))?;
+            digits.clear();
+            last_unit = unit;
+        }
+        if !digits.is_empty() || last_unit == u64::MAX {
+            return Err(invalid());
+        }
+        total
+    };
+    if total == 0 {
+        return Err(format!("interval `{text}` must be at least 1 second"));
+    }
+    Ok(total)
+}
+
 /// Render remaining milliseconds as `1h02m03s`, `19m59s`, or `42s`.
 pub fn format_millis(millis: u64) -> String {
     let total = millis / 1_000;
@@ -66,6 +115,28 @@ mod tests {
         assert!(parse_duration(&format!("{max}m")).is_err());
         assert!(parse_duration(&format!("{max}h")).is_err());
         assert!(parse_duration("99999999999999999999").is_err());
+    }
+
+    #[test]
+    fn parses_schedule_intervals() {
+        for (text, seconds) in [
+            ("60", 60),
+            ("30s", 30),
+            ("5m", 300),
+            ("2h", 7_200),
+            ("1d", 86_400),
+            ("1h30m", 5_400),
+            ("1d12h", 129_600),
+            ("2m5s", 125),
+        ] {
+            assert_eq!(parse_interval(text), Ok(seconds), "{text}");
+        }
+        for text in [
+            "", "0", "0s", "s", "1x", "1m1h", "1h1h", "5m3", "1.5h", "-1m", " 1m", "1h 30m",
+        ] {
+            assert!(parse_interval(text).is_err(), "{text:?} should fail");
+        }
+        assert!(parse_interval("99999999999999999999d").is_err());
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! state machine deterministic under simulation.
 
 pub mod clock;
+pub mod cron;
 pub mod error;
 pub mod schemas;
 mod store;
@@ -15,15 +16,18 @@ pub mod types;
 pub use clock::SystemClock;
 pub use error::{CoreError, CoreResult};
 pub use store::{
-    BoardStore, MAX_BUNDLE_SOURCE_BYTES, MAX_HOOK_RUN_PAGE, ReadSnapshot, SCHEMA_VERSION,
+    BoardStore, DEFAULT_FLEET_EVENTS, DEFAULT_FLEET_THREADS, MAX_BUNDLE_SOURCE_BYTES,
+    MAX_FLEET_THREADS, MAX_HOOK_RUN_PAGE, MAX_SCHEDULE_EVERY_SECS, MAX_SCHEDULE_RUN_PAGE,
+    ReadSnapshot, SCHEMA_VERSION,
 };
 pub use types::{
-    ActiveLease, AddHook, AddLatchrunAlias, AddSchema, Admission, AdmitLatchrunExec,
+    ActiveLease, AddHook, AddLatchrunAlias, AddSchedule, AddSchema, Admission, AdmitLatchrunExec,
     ApplyScriptPlan, AttemptRecord, AttentionItem, AttentionKind, BoardInit, CardPosted,
     CausalAncestry, ClaimThread, Claimed, CompleteLatchrunExec, CreateChannel, CreateThread,
-    CreateThreadResult, EventQuery, HookEvent, HookList, HookTrigger, InitBoard, LabelThread,
+    CreateThreadResult, DueScheduleTick, EventQuery, FLEET_BOARD_LABEL, FleetEvent, FleetEventList,
+    FleetThread, FleetThreadList, HookEvent, HookList, HookTrigger, InitBoard, LabelThread,
     LatchrunAdmission, LatchrunCompleted, LatchrunCompletion, PlanApplied, PostCard, PublishScript,
     ReconcileReport, ReleaseLease, Released, RenewLease, Renewed, RestoreReport, SYSTEM_ACTOR,
-    ScriptBundle, ScriptDetail, StatusSnapshot, SweepReport, ThreadDetail, ThreadFilter,
-    ThreadList, WriteContext,
+    ScheduleList, ScheduleTrigger, ScriptBundle, ScriptDetail, StatusSnapshot, SweepReport,
+    ThreadDetail, ThreadFilter, ThreadList, WriteContext,
 };

@@ -261,7 +261,7 @@ pub fn insert_hook_run(
             &env.now,
             &NewEvent {
                 kind: "hook.ran",
-                board_id: &hook.board_id,
+                board_id: Some(&hook.board_id),
                 channel_name: channel.as_deref(),
                 thread_number: number.map(thread_number).transpose()?,
                 actor: env.actor,
@@ -373,7 +373,7 @@ impl BoardStore {
                 &env.now,
                 &NewEvent {
                     kind: "hook.added",
-                    board_id: &board.id,
+                    board_id: Some(&board.id),
                     channel_name: hook.channel_filter.as_deref(),
                     thread_number: None,
                     actor: env.actor,
@@ -461,7 +461,7 @@ impl BoardStore {
                 &env.now,
                 &NewEvent {
                     kind: "hook.removed",
-                    board_id: &board.id,
+                    board_id: Some(&board.id),
                     channel_name: hook.channel_filter.as_deref(),
                     thread_number: None,
                     actor: env.actor,
@@ -612,6 +612,9 @@ impl BoardStore {
 
     /// Events strictly after `after` with their causal ancestry, oldest first.
     ///
+    /// Fleet-wide events (`board_id: None`) are included so the dispatcher cursor moves
+    /// past them; no hook ever matches them, since hooks belong to a board.
+    ///
     /// # Errors
     /// Returns a storage error.
     pub fn hook_events_since(&self, after: EventSeq, limit: usize) -> CoreResult<Vec<HookEvent>> {
@@ -633,7 +636,7 @@ impl BoardStore {
                                 row.get::<_, i64>(0)?,
                                 row.get::<_, i64>(1)?,
                                 row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
+                                row.get::<_, Option<String>>(3)?,
                                 row.get::<_, Option<String>>(4)?,
                                 row.get::<_, Option<i64>>(5)?,
                             ),
@@ -663,7 +666,7 @@ impl BoardStore {
                                     CoreError::internal("event version out of range")
                                 })?,
                                 kind,
-                                board_id: BoardId::new(board_id)?,
+                                board_id: board_id.map(BoardId::new).transpose()?,
                                 channel_name,
                                 thread_number: number.map(thread_number).transpose()?,
                                 actor,

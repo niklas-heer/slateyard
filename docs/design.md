@@ -63,9 +63,10 @@ Slateyard is a single Cargo workspace pinned to stable Rust `1.97.1` and edition
 - **Board structure:** `boards`, `channels`, `threads` (lifecycle state `open`, `done`, or `cancelled`, plus an optional `external_key` that a partial unique index keeps unique among a board's open threads, so `create_thread` with a key is create-or-get and a closed thread frees its key for the next cycle), `cards`, append-only `card_revisions`, `labels`, `thread_labels`, and `card_schemas` (immutable JSON Schema Draft 2020-12 revisions).
 - **Ownership and leases:** `lease_attempts` stored separately from `threads`. Each thread tracks `last_epoch` and `current_attempt_id`. Each attempt records `attempt_id` (ULID), `actor`, `epoch`, `clock_id`, `deadline_ns`, `disposition` (`active`, `released`, `completed`, `expired`, `invalidated`), `grant_revoked_at`, and bindings to its worktree and runner session.
 - **Durability and streaming:**
-  - `events`: strictly increasing `seq`, `event_version`, `kind`, `actor`, `entity_id`, `causal_id`, and JSON payload.
+  - `events`: strictly increasing `seq`, `event_version`, `kind`, `actor`, `entity_id`, `causal_id`, and JSON payload. `board_id` is nullable since migration v6: fleet-wide events such as the ticks of a fleet-wide schedule belong to no board. The v6 rebuild keeps the `AUTOINCREMENT` counter, so a deleted newest `seq` is never reused.
   - `request_receipts`: keyed by `(actor, client_request_id)`. An identical retry returns the saved receipt without re-running side effects or extending leases. Reusing a request ID with different arguments returns a conflict.
   - `script_packages`, `script_revisions`, `hooks`, `jobs`, and `effect_intents`: durable records for Lua packages, hook runs, worktree/runner provisioning, and Latchrun dispatches.
+  - `schedules` and `schedule_runs`: approved schedules (see [Schedules](#schedules)) and one row per fired tick. `UNIQUE(schedule_id, tick_slot_ms)` makes each slot fire at most once, even across restarts.
 
 ### SQLite Runtime Discipline
 
@@ -193,6 +194,19 @@ return function(args)
 end
 ```
 
+## Schedules
+
+A schedule emits a `schedule.tick` event on a fixed interval (`--every`) or a 5-field cron expression (`--cron`, with `--tz` for `UTC`, `local`, or an IANA zone). It belongs to one board, or to no board when added with `--all`.
+
+- **Evaluation:** `slateyard-core::cron` evaluates cron expressions with `jiff`. When both day fields are restricted, a day matches either one (Vixie cron rule). A local time skipped by a daylight saving change does not fire, and a repeated local time fires once at the earlier instant.
+- **Firing:** The daemon's schedule loop fires every due schedule in one store transaction. Each tick writes the event and an `emitted` run row together. After downtime, a schedule fires once for the latest missed slot, then moves to the next slot after now. Resuming a paused schedule also skips the slots it missed.
+- **Scripts:** A board schedule can pin a runnable script revision and its digest. Each tick runs that script through the same confined worker, read-only snapshot, and `apply_script_plan` path as a hook, as the non-holder actor `schedule:<name>`. A board change during the run triggers a retry. The plan's transaction marks the run `succeeded` and carries the run id as the `causal_id` of its events. A failed run is marked `failed` and appears as a `schedule_failed` Attention item until a later run succeeds or the schedule is removed. Runs left `emitted` by a crash are retried on the next pass. Fleet-wide schedules cannot run scripts, because scripts are board-scoped.
+- **Hooks:** Hooks never match fleet-wide events.
+
+### Fleet-Wide Reads
+
+`ListFleetThreads` returns threads across every board, newest update first (default 200, at most 1000). `ListEvents` returns recent events across the fleet with their board name, newest first, or oldest first after a `since` cursor (default 80, at most 1000). `wait --all` waits on every board, including fleet-wide events. A fleet-wide Attention item uses the board label `*`.
+
 ## Latchrun Integration (0.3)
 
 Latchrun's security model relies on process separation: its daemon holds cached credentials in memory and enforces exact-command allowlists over a private Unix socket. Slateyard preserves that boundary.
@@ -248,14 +262,14 @@ A `SessionHandle` may carry a `link`, a clickable URL to the session. The T3 Cod
 Implementations:
 - **`tmux` (0.1):** Dedicated tmux server socket (`-L slateyard`) with stable session and pane IDs so Slateyard never touches a user's personal tmux server. Launched with `slateyard claim 42 --agent claude-1 --runner tmux -- <command>...`.
 - **`none` (0.1):** Self-managed mode where an already-running agent claims a thread and works in the provisioned worktree without Slateyard spawning a terminal. Shipping both `tmux` and `none` in 0.1 keeps the runner trait honest.
-- **`t3`:** Starts a T3 Code thread through the `t3` CLI. `start` registers the worktree as a T3 Code project (`t3 project add`, where an existing project is fine), then runs `t3 thread start --json <worktree> -` with optional `--provider`, `--model`, and `--option id=value` from `claim --t3-provider/--t3-model/--t3-option`. The agent runs inside the T3 Code server, not under Slateyard, so the first message (sent on standard input) carries the request words after `--`, the board, thread, worktree, `SLATEYARD_PROOF_PATH`, and `SLATEYARD_SOCKET`, and tells the agent to report with `slateyard post` and finish with `slateyard release`. The session id is the T3 Code thread id. `observe` and `preview` read `t3 thread show --json` (`running`, `queued`, `starting`, `active`, and `waiting` are `Alive`; `idle`, `completed`, `settled`, and `done` are `Exited(0)`, or `Exited(1)` when the thread reports an error; `failed`, `error`, and `cancelled` are `Exited(1)`; an unknown thread is `Missing`). `attach` prints the thread with `t3 thread show --messages 20`. `request_stop` cannot kill a T3 Code thread, so it queues a lease-closed notice with `t3 thread send`. Every `t3` call has a time limit. The daemon takes `--t3-bin <path>` and `--t3-base-dir <dir>`.
+- **`t3`:** Starts a T3 Code thread through the `t3` CLI. `start` registers the worktree as a T3 Code project (`t3 project add`, where an existing project is fine), then runs `t3 thread start --json <worktree> -` with optional `--provider`, `--model`, and `--option id=value` from `claim --t3-provider/--t3-model/--t3-option`. The agent runs inside the T3 Code server, not under Slateyard, so the first message (sent on standard input) carries the request words after `--`, the board, thread, worktree, `SLATEYARD_PROOF_PATH`, and `SLATEYARD_SOCKET`, and tells the agent to report with `slateyard post` and finish with `slateyard release`. The session id is the T3 Code thread id. `observe` and `preview` read `t3 thread show --json` (`running`, `queued`, `starting`, `active`, and `waiting` are `Alive`; `idle`, `completed`, `settled`, and `done` are `Exited(0)`, or `Exited(1)` when the thread reports an error; `failed`, `error`, and `cancelled` are `Exited(1)`; an unknown thread is `Missing`). `attach` prints the thread with `t3 thread show --messages 20`. `request_stop` cannot kill a T3 Code thread, so it queues a lease-closed notice with `t3 thread send`. A clean `release --done` sends no notice, since the agent has finished its turn. A plain release, expiry, and invalidation still send it. Other runners still stop their session on `release --done` unless `--keep-session` is set. Every `t3` call has a time limit. The daemon takes `--t3-bin <path>` and `--t3-base-dir <dir>`.
 - **`herdr` (later):** Added once it maps cleanly onto the same ownership and `observe` contract.
 
 ## CLI and Agent Ergonomics
 
 - **Hot-path verbs, setup nouns:**
   - Top-level verbs: `init`, `claim`, `post`, `renew`, `release`, `wait`, `run` (0.2), `exec` (0.3), `status`, `show`, `attach`, `send` (T3 Code runner), `ui` (0.4), `doctor`, `agent-guide`.
-  - Setup groups: `board`, `channel`, `thread`, `schema`, `script` (0.2), `hook` (0.2), `daemon`.
+  - Setup groups: `board`, `channel`, `thread`, `schema`, `script` (0.2), `hook` (0.2), `schedule`, `daemon`.
 - **Short numeric thread IDs** per board (`42`, avoiding `#42` shell comments).
 - **Flags:** `--json` is strictly the output format flag everywhere. Structured card payloads use `--data '{...}'`.
 - **Exit codes:** `0` success, `1` error, `2` usage, `3` conflict (`lease_held`, `lease_expired`, `request_conflict`), `4` timeout.

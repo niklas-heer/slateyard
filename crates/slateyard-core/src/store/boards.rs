@@ -83,7 +83,7 @@ fn insert_channel(
         &env.now,
         &NewEvent {
             kind: "channel.created",
-            board_id: &board.id,
+            board_id: Some(&board.id),
             channel_name: Some(&channel.name),
             thread_number: None,
             actor: env.actor,
@@ -142,7 +142,7 @@ impl BoardStore {
                 &env.now,
                 &NewEvent {
                     kind: "board.created",
-                    board_id: &board.id,
+                    board_id: Some(&board.id),
                     channel_name: None,
                     thread_number: None,
                     actor: env.actor,
@@ -270,7 +270,7 @@ impl BoardStore {
                 &env.now,
                 &NewEvent {
                     kind: "schema.added",
-                    board_id: &board.id,
+                    board_id: Some(&board.id),
                     channel_name: None,
                     thread_number: None,
                     actor: env.actor,

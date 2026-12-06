@@ -14,9 +14,9 @@ pub use paths::{
     parse_lease_proof, read_lease_proof,
 };
 pub use types::{
-    AddHookParams, AddLatchrunAliasParams, AttachInfo, BoardInit, CardPosted, ClaimParams, Claimed,
-    CreateThreadParams, ExecLatchrunParams, HookList, InitBoardParams, LatchrunExec, Pong,
-    PostCardParams, Released, Renewed, RunScriptParams, ScriptDetail, ScriptRun,
-    SessionMessageSent, StatusSnapshot, ThreadCreated, ThreadDetail, ThreadFilter, ThreadList,
-    WaitParams,
+    AddHookParams, AddLatchrunAliasParams, AddScheduleParams, AttachInfo, BoardInit, CardPosted,
+    ClaimParams, Claimed, CreateThreadParams, ExecLatchrunParams, FleetEventList, FleetThreadList,
+    HookList, InitBoardParams, LatchrunExec, ListEventsParams, Pong, PostCardParams, Released,
+    Renewed, RunScriptParams, ScheduleList, ScriptDetail, ScriptRun, SessionMessageSent,
+    StatusSnapshot, ThreadCreated, ThreadDetail, ThreadFilter, ThreadList, WaitParams,
 };

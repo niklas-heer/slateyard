@@ -231,7 +231,7 @@ impl BoardStore {
                 &env.now,
                 &NewEvent {
                     kind: "latchrun.alias_added",
-                    board_id: &board.id,
+                    board_id: Some(&board.id),
                     channel_name: None,
                     thread_number: None,
                     actor: env.actor,
@@ -315,7 +315,7 @@ impl BoardStore {
                 &env.now,
                 &NewEvent {
                     kind: "latchrun.alias_removed",
-                    board_id: &board.id,
+                    board_id: Some(&board.id),
                     channel_name: None,
                     thread_number: None,
                     actor: env.actor,

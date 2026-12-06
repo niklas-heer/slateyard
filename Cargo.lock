@@ -4649,6 +4649,7 @@ name = "slateyard-cli"
 version = "0.1.0"
 dependencies = [
  "clap 4.6.10",
+ "jiff",
  "serde",
  "serde_json",
  "slateyard-api",
@@ -4694,6 +4695,7 @@ name = "slateyard-daemon"
 version = "0.1.0"
 dependencies = [
  "clap 4.6.10",
+ "rusqlite",
  "serde",
  "serde_json",
  "slateyard-api",

@@ -116,6 +116,14 @@ string_id!(
 string_id!(HookId, "Unique identifier of an operator-approved hook.");
 string_id!(HookRunId, "Unique identifier of a single hook execution.");
 string_id!(
+    ScheduleId,
+    "Unique identifier of an operator-approved schedule."
+);
+string_id!(
+    ScheduleRunId,
+    "Unique identifier of one fired schedule tick."
+);
+string_id!(
     LatchrunAliasId,
     "Unique identifier of an operator-approved Latchrun command alias."
 );
@@ -708,8 +716,10 @@ pub struct BoardEvent {
     pub event_version: u32,
     /// Dot-separated event kind (for example, `thread.opened`, `lease.claimed`, `lease.expired`).
     pub kind: String,
-    /// Board ULID.
-    pub board_id: BoardId,
+    /// Board ULID, or `None` for a fleet-wide event that belongs to no board (for example,
+    /// the `schedule.tick` of a schedule added with `--all`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_id: Option<BoardId>,
     /// Optional channel name for filtering.
     pub channel_name: Option<String>,
     /// Optional thread number for filtering.
@@ -940,6 +950,80 @@ pub struct HookRun {
     /// Error message when the run failed or its plan was rejected.
     pub error: Option<String>,
     /// Number of mutations committed from the plan.
+    pub mutations_applied: u32,
+    /// Creation timestamp (UTC epoch milliseconds).
+    pub created_at_ms: i64,
+}
+
+/// When a schedule fires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduleSpec {
+    /// Fire every `seconds` seconds.
+    Every {
+        /// Interval in seconds.
+        seconds: u64,
+    },
+    /// Fire on a standard 5-field cron expression evaluated in `timezone`.
+    Cron {
+        /// Cron expression (`minute hour day-of-month month day-of-week`).
+        expr: String,
+        /// `UTC`, `local`, or an IANA time zone name.
+        timezone: String,
+    },
+}
+
+/// Operator-approved schedule that emits `schedule.tick` events and may run a pinned script.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Schedule {
+    /// Schedule identifier.
+    pub id: ScheduleId,
+    /// Owning board, or `None` for a fleet-wide schedule.
+    pub board_id: Option<BoardId>,
+    /// Owning board name, or `None` for a fleet-wide schedule.
+    pub board: Option<String>,
+    /// Unique live name per board (or among fleet-wide schedules).
+    pub name: String,
+    /// When the schedule fires.
+    pub spec: ScheduleSpec,
+    /// Package name of the pinned runnable script, if any.
+    pub script_name: Option<String>,
+    /// Pinned script revision, if any.
+    pub script_revision: Option<u32>,
+    /// Digest of the pinned revision, checked before every run.
+    pub script_digest: Option<String>,
+    /// Whether the schedule currently fires.
+    pub enabled: bool,
+    /// Next due time (UTC epoch milliseconds).
+    pub next_run_at_ms: i64,
+    /// Slot time of the last fired tick (UTC epoch milliseconds).
+    pub last_tick_at_ms: Option<i64>,
+    /// Status of the last run (`emitted`, `succeeded`, or `failed`).
+    pub last_run_status: Option<String>,
+    /// Error of the last run when it failed.
+    pub last_error: Option<String>,
+    /// Operator who approved the schedule.
+    pub approved_by: String,
+    /// Creation timestamp (UTC epoch milliseconds).
+    pub created_at_ms: i64,
+}
+
+/// Record of one fired schedule tick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRun {
+    /// Run identifier.
+    pub id: ScheduleRunId,
+    /// Schedule that fired.
+    pub schedule_id: ScheduleId,
+    /// Due slot the tick stands for (UTC epoch milliseconds).
+    pub tick_slot_ms: i64,
+    /// Sequence number of the `schedule.tick` event.
+    pub event_seq: EventSeq,
+    /// `emitted` (no script, or script still running), `succeeded`, or `failed`.
+    pub status: String,
+    /// Error message when the pinned script failed.
+    pub error: Option<String>,
+    /// Number of mutations the pinned script committed.
     pub mutations_applied: u32,
     /// Creation timestamp (UTC epoch milliseconds).
     pub created_at_ms: i64,

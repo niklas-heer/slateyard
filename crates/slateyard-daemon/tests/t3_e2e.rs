@@ -18,7 +18,7 @@ use std::thread;
 use slateyard_api::Response;
 use slateyard_model::{ErrorCode, RunnerKind, SessionState, ThreadState};
 use slateyard_workbench::T3_STOP_NOTICE;
-use support::{Harness, POLL, cli_binary, path_str};
+use support::{Harness, POLL, cli_binary, deadline, path_str};
 
 const FAKE_T3: &str = r#"#!/bin/sh
 state='@STATE@'
@@ -257,7 +257,9 @@ fn claim_status_send_and_release_drive_a_t3_code_thread() {
         "Please also add a regression test\n--\n"
     );
 
-    // Release: completing the thread sends the lease-closed notice to the T3 Code thread.
+    // Release: the agent completed its own work, so the finished T3 Code thread is not
+    // woken with a lease-closed notice.
+    let sends_before = read(&state, "calls").matches("thread send").count();
     let Response::Released {
         state: thread_state,
         ..
@@ -272,7 +274,12 @@ fn claim_status_send_and_release_drive_a_t3_code_thread() {
     assert_eq!(thread_state, ThreadState::Done);
     assert_eq!(
         read(&state, "sent"),
-        format!("Please also add a regression test\n--\n{T3_STOP_NOTICE}\n--\n")
+        "Please also add a regression test\n--\n"
+    );
+    assert_eq!(
+        read(&state, "calls").matches("thread send").count(),
+        sends_before,
+        "release --done must not call `t3 thread send`"
     );
     assert!(worktree_path.is_dir(), "release must preserve the worktree");
 
@@ -292,6 +299,96 @@ fn claim_status_send_and_release_drive_a_t3_code_thread() {
         ),
         "{calls}"
     );
+}
+
+/// Number of lease-closed notices the fake `t3` received.
+fn notices(state: &Path) -> usize {
+    read(state, "sent").matches(T3_STOP_NOTICE).count()
+}
+
+/// Claim `thread` with the T3 Code runner and return its worktree.
+fn claim_t3(harness: &Harness, cli: &Path, repo: &Path, agent: &str, thread: &str) -> PathBuf {
+    let Response::Claimed { worktree, .. } = harness.cli(
+        cli,
+        repo,
+        &[
+            "--agent", agent, "claim", thread, "--runner", "t3", "--", "Work",
+        ],
+    ) else {
+        panic!("claim did not return a claim");
+    };
+    PathBuf::from(worktree.expect("worktree provisioned").path)
+}
+
+#[test]
+fn only_unfinished_releases_and_expiry_send_the_t3_stop_notice() {
+    let Some(cli) = cli_binary() else {
+        return;
+    };
+    let mut harness = Harness::new();
+    let (fake_t3, state) = install_fake_t3(&harness.root());
+    harness.extra_flags = vec![
+        "--t3-bin".to_owned(),
+        path_str(&fake_t3),
+        "--t3-base-dir".to_owned(),
+        path_str(&harness.root().join("t3-home")),
+    ];
+    let repo = harness.init_repo();
+    harness.spawn_daemon();
+    let Response::Board { .. } = harness.cli(&cli, &repo, &["init"]) else {
+        panic!("init did not return a board");
+    };
+    for title in ["Done cleanly", "Handed back", "Abandoned"] {
+        let Response::Thread { .. } = harness.cli(&cli, &repo, &["thread", "new", title]) else {
+            panic!("thread new did not return a thread");
+        };
+    }
+
+    // `release --done`: the agent finished; no `t3 thread send` at all.
+    let done = claim_t3(&harness, &cli, &repo, "claude-1", "1");
+    let Response::Released { .. } = harness.cli(
+        &cli,
+        &done,
+        &["--agent", "claude-1", "release", "1", "--done"],
+    ) else {
+        panic!("release did not return a release");
+    };
+    assert_eq!(notices(&state), 0);
+    assert!(!read(&state, "calls").contains("thread send"));
+
+    // A release without `--done` hands unfinished work back: the agent is told to stop.
+    let handed_back = claim_t3(&harness, &cli, &repo, "claude-2", "2");
+    let Response::Released { .. } =
+        harness.cli(&cli, &handed_back, &["--agent", "claude-2", "release", "2"])
+    else {
+        panic!("release did not return a release");
+    };
+    assert_eq!(notices(&state), 1);
+
+    // Expiry: the lease deadline passes (simulated by moving it into the past while the
+    // daemon is down), and the sweep tells the agent its lease is gone.
+    claim_t3(&harness, &cli, &repo, "claude-3", "3");
+    harness.stop_daemon();
+    let db = rusqlite::Connection::open(&harness.db).expect("open board database");
+    let changed = db
+        .execute(
+            "UPDATE lease_attempts SET deadline_ns = 0 WHERE disposition = 'active'",
+            [],
+        )
+        .expect("age the lease");
+    assert_eq!(changed, 1);
+    drop(db);
+    harness.spawn_daemon();
+    let until = deadline(std::time::Duration::from_secs(20));
+    while notices(&state) < 2 {
+        assert!(
+            std::time::Instant::now() < until,
+            "expiry sent no stop notice:\n{}",
+            harness.log()
+        );
+        thread::sleep(POLL);
+    }
+    assert_eq!(notices(&state), 2);
 }
 
 #[test]

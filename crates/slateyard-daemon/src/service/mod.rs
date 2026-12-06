@@ -19,7 +19,7 @@ use slateyard_api::{
     RequestEnvelope, Response,
 };
 use slateyard_core::{
-    AddHook, AddLatchrunAlias, AddSchema, Admission, BoardStore, ClaimThread, Claimed,
+    AddHook, AddLatchrunAlias, AddSchedule, AddSchema, Admission, BoardStore, ClaimThread, Claimed,
     CreateChannel, CreateThread, EventQuery, InitBoard, LabelThread, PostCard, ReleaseLease,
     RenewLease, SYSTEM_ACTOR, SystemClock, ThreadFilter, WriteContext,
 };
@@ -39,10 +39,12 @@ use crate::error::{core_error, internal, invalid, unavailable, workbench_error};
 use crate::store::StoreHandle;
 
 mod latchrun;
+mod schedules;
 mod scripts;
 
 use latchrun::ExecRequest;
 pub use latchrun::LatchrunHandle;
+use schedules::fleet_event_query;
 use scripts::RunRequest;
 
 /// Everything a request handler needs. Shared by all connections.
@@ -631,6 +633,53 @@ impl Service {
                     proof,
                 };
                 self.exec_latchrun(ctx, request).await
+            }
+            Request::AddSchedule {
+                board,
+                name,
+                every_secs,
+                cron,
+                timezone,
+                script_name,
+                script_revision,
+            } => {
+                let ctx = self.context(actor, request_id, None)?;
+                let input = AddSchedule {
+                    board,
+                    name,
+                    every_secs,
+                    cron,
+                    timezone,
+                    script_name,
+                    script_revision,
+                };
+                self.add_schedule(ctx, input).await
+            }
+            Request::ListSchedules { board, all } => self.list_schedules(board, all).await,
+            Request::SetScheduleEnabled {
+                board,
+                name,
+                enabled,
+            } => {
+                let ctx = self.context(actor, request_id, None)?;
+                self.set_schedule_enabled(ctx, board, name, enabled).await
+            }
+            Request::RemoveSchedule { board, name } => {
+                let ctx = self.context(actor, request_id, None)?;
+                self.remove_schedule(ctx, board, name).await
+            }
+            Request::ListFleetThreads { state, limit } => {
+                self.list_fleet_threads(state, limit).await
+            }
+            Request::ListEvents {
+                board,
+                channel,
+                kinds,
+                since,
+                limit,
+            } => {
+                self.list_events(fleet_event_query(board, channel, kinds, since, limit))
+                    .await
             }
         }
     }

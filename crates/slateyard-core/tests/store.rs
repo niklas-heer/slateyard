@@ -13,13 +13,14 @@ use std::time::Duration;
 
 use serde_json::json;
 use slateyard_core::{
-    AddSchema, Admission, AttentionKind, BoardStore, ClaimThread, Claimed, CreateChannel,
-    CreateThread, EventQuery, InitBoard, LabelThread, PostCard, ReleaseLease, RenewLease,
-    SystemClock, ThreadFilter,
+    AddSchedule, AddSchema, Admission, AttentionKind, BoardStore, ClaimThread, Claimed,
+    CreateChannel, CreateThread, EventQuery, FLEET_BOARD_LABEL, InitBoard, LabelThread, PostCard,
+    PublishScript, ReleaseLease, RenewLease, SystemClock, ThreadFilter,
 };
 use slateyard_model::{
     AttemptDisposition, EffectKind, EffectStatus, ErrorCode, EventSeq, LeaseProof, RunnerKind,
-    RunnerOptions, SessionHandle, SystemIdSource, ThreadNumber, ThreadState, WorktreeBinding,
+    RunnerOptions, ScheduleSpec, ScriptKind, SessionHandle, SystemIdSource, ThreadNumber,
+    ThreadState, WorktreeBinding,
 };
 use support::{SimClock, SimIds, ctx, ctx_req, memory_store};
 
@@ -1084,7 +1085,7 @@ fn t3_claims_carry_runner_options_and_bind_a_linked_session() {
     let lease = detail.thread.active_lease.unwrap();
     assert_eq!(lease.session, Some(session));
 
-    // Releasing asks the runner to stop the T3 Code thread.
+    // Releasing unfinished work asks the runner to stop the T3 Code thread.
     let released = store
         .release_lease(
             &ctx("claude-1"),
@@ -1092,7 +1093,7 @@ fn t3_claims_carry_runner_options_and_bind_a_linked_session() {
                 board: BOARD.into(),
                 thread: n(1),
                 proof: claimed.proof,
-                done: true,
+                done: false,
                 keep_session: false,
             },
         )
@@ -1671,4 +1672,734 @@ fn concurrent_keyed_creates_open_exactly_one_thread() {
     let store = open();
     assert_eq!(by_key(&store, "maint/weekly").len(), 1);
     assert_eq!(events(&store, "thread.opened").len(), 1);
+}
+
+fn release(
+    store: &mut BoardStore,
+    proof: &LeaseProof,
+    done: bool,
+    keep_session: bool,
+) -> Vec<EffectKind> {
+    store
+        .release_lease(
+            &ctx(&proof.actor),
+            &ReleaseLease {
+                board: BOARD.into(),
+                thread: proof.thread_number,
+                proof: proof.clone(),
+                done,
+                keep_session,
+            },
+        )
+        .unwrap()
+        .effects
+        .into_iter()
+        .map(|effect| effect.kind)
+        .collect()
+}
+
+fn runner_stops(store: &BoardStore) -> usize {
+    store
+        .list_events_since(&EventQuery {
+            kinds: vec!["effect.enqueued".into()],
+            limit: 1_000,
+            ..EventQuery::default()
+        })
+        .unwrap()
+        .iter()
+        .filter(|event| event.payload["kind"] == "runner_stop")
+        .count()
+}
+
+#[test]
+fn clean_t3_completion_never_wakes_the_finished_agent() {
+    let (clock, mut store) = setup();
+    // `release --done` on a T3 Code attempt enqueues no stop: the agent already finished.
+    let done = store
+        .claim_thread(&ctx("claude-1"), &claim_input(1, RunnerKind::T3))
+        .unwrap();
+    assert!(release(&mut store, &done.proof, true, false).is_empty());
+    assert_eq!(runner_stops(&store), 0);
+
+    // An unfinished release still tells the T3 Code thread to stop.
+    let paused = store
+        .claim_thread(&ctx("claude-2"), &claim_input(2, RunnerKind::T3))
+        .unwrap();
+    assert_eq!(
+        release(&mut store, &paused.proof, false, false),
+        [EffectKind::RunnerStop]
+    );
+    assert_eq!(runner_stops(&store), 1);
+
+    // So does expiry.
+    store
+        .claim_thread(&ctx("claude-3"), &claim_input(3, RunnerKind::T3))
+        .unwrap();
+    clock.advance(Duration::from_secs(TTL_SECS));
+    let swept = store.sweep_expired().unwrap();
+    assert_eq!(swept.effects.len(), 1);
+    assert_eq!(swept.effects[0].kind, EffectKind::RunnerStop);
+    assert_eq!(swept.effects[0].payload["runner"], "t3");
+    assert_eq!(runner_stops(&store), 2);
+}
+
+#[test]
+fn completing_a_tmux_attempt_still_stops_its_session_unless_kept() {
+    let (_clock, mut store) = setup();
+    let first = claim(&mut store, "claude-1", 1);
+    assert_eq!(
+        release(&mut store, &first.proof, true, false),
+        [EffectKind::RunnerStop]
+    );
+    let second = claim(&mut store, "claude-2", 2);
+    assert!(release(&mut store, &second.proof, true, true).is_empty());
+    // A T3 Code attempt released unfinished with `--keep-session` is left alone too.
+    let third = store
+        .claim_thread(&ctx("claude-3"), &claim_input(3, RunnerKind::T3))
+        .unwrap();
+    assert!(release(&mut store, &third.proof, false, true).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Fleet reads
+// ---------------------------------------------------------------------------
+
+fn second_board(store: &mut BoardStore) {
+    store
+        .init_board(
+            &ctx("human"),
+            &InitBoard {
+                name: "alpha".into(),
+                repo_root: None,
+                git_common_dir: None,
+                default_channel: None,
+            },
+        )
+        .unwrap();
+    store
+        .create_thread(
+            &ctx("human"),
+            &CreateThread {
+                board: "alpha".into(),
+                channel: "general".into(),
+                title: "alpha one".into(),
+                labels: Vec::new(),
+                external_key: None,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn fleet_threads_span_boards_newest_update_first() {
+    let (clock, mut store) = setup();
+    clock.advance(Duration::from_secs(1));
+    second_board(&mut store);
+    clock.advance(Duration::from_secs(1));
+    let a = claim(&mut store, "claude-1", 3);
+    release(&mut store, &a.proof, true, true);
+
+    let all = store.list_fleet_threads(None, None).unwrap();
+    let order: Vec<(String, u64)> = all
+        .threads
+        .iter()
+        .map(|t| (t.board.clone(), t.thread.number.get()))
+        .collect();
+    // Thread 3 was updated last (released), then the alpha thread; the untouched demo
+    // threads tie on time and sort by board name, newest number first.
+    assert_eq!(order[0], (BOARD.to_owned(), 3));
+    assert_eq!(order[1], ("alpha".to_owned(), 1));
+    assert_eq!(order[2..], [(BOARD.to_owned(), 2), (BOARD.to_owned(), 1)]);
+    assert_eq!(all.cursor, store.cursor().unwrap());
+
+    let open = store
+        .list_fleet_threads(Some(ThreadState::Open), None)
+        .unwrap();
+    assert!(
+        open.threads
+            .iter()
+            .all(|t| t.thread.state == ThreadState::Open)
+    );
+    assert_eq!(open.threads.len(), 3);
+    let done = store
+        .list_fleet_threads(Some(ThreadState::Done), None)
+        .unwrap();
+    assert_eq!(done.threads.len(), 1);
+    assert_eq!(
+        store
+            .list_fleet_threads(None, Some(2))
+            .unwrap()
+            .threads
+            .len(),
+        2
+    );
+    assert_eq!(
+        store
+            .list_fleet_threads(None, Some(0))
+            .unwrap()
+            .threads
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn fleet_events_page_newest_first_then_poll_oldest_first() {
+    let (_clock, mut store) = setup();
+    second_board(&mut store);
+    let latest = store
+        .list_fleet_events(&EventQuery {
+            limit: 2,
+            ..EventQuery::default()
+        })
+        .unwrap();
+    assert_eq!(latest.events.len(), 2);
+    assert!(latest.events[0].event.seq > latest.events[1].event.seq);
+    assert_eq!(latest.events[0].event.kind, "thread.opened");
+    assert_eq!(latest.events[0].board.as_deref(), Some("alpha"));
+    assert_eq!(latest.events[0].event.seq, latest.cursor);
+
+    // Polling after a cursor returns only newer events, oldest first.
+    let cursor = latest.cursor;
+    post(&mut store, "human", 1, "note", None).unwrap();
+    post(&mut store, "human", 2, "note", None).unwrap();
+    let newer = store
+        .list_fleet_events(&EventQuery {
+            since: Some(cursor),
+            limit: 80,
+            ..EventQuery::default()
+        })
+        .unwrap();
+    assert_eq!(newer.events.len(), 2);
+    assert!(newer.events[0].event.seq < newer.events[1].event.seq);
+    assert!(
+        newer
+            .events
+            .iter()
+            .all(|e| e.board.as_deref() == Some(BOARD))
+    );
+
+    // Board and kind filters apply to both modes.
+    let alpha = store
+        .list_fleet_events(&EventQuery {
+            board: Some("alpha".into()),
+            kinds: vec!["board.created".into()],
+            limit: 80,
+            ..EventQuery::default()
+        })
+        .unwrap();
+    assert_eq!(alpha.events.len(), 1);
+    assert_eq!(
+        store
+            .list_fleet_events(&EventQuery {
+                board: Some("nope".into()),
+                ..EventQuery::default()
+            })
+            .unwrap_err()
+            .code(),
+        ErrorCode::NotFound
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Schedules
+// ---------------------------------------------------------------------------
+
+fn every(board: Option<&str>, name: &str, seconds: u64) -> AddSchedule {
+    AddSchedule {
+        board: board.map(str::to_owned),
+        name: name.into(),
+        every_secs: Some(seconds),
+        ..AddSchedule::default()
+    }
+}
+
+fn publish_runnable(store: &mut BoardStore, name: &str) {
+    let source = "return function(input)\n\treturn { ok = true }\nend\n".to_owned();
+    let digest = {
+        use sha2::Digest as _;
+        use std::fmt::Write as _;
+        sha2::Sha256::digest(source.as_bytes())
+            .iter()
+            .fold(String::new(), |mut hex, byte| {
+                write!(hex, "{byte:02x}").unwrap();
+                hex
+            })
+    };
+    store
+        .publish_script_revision(
+            &ctx("human"),
+            &PublishScript {
+                board: BOARD.into(),
+                name: name.into(),
+                kind: ScriptKind::Runnable,
+                source,
+                digest,
+                dependencies: Vec::new(),
+            },
+        )
+        .unwrap();
+}
+
+fn store_err(store: &mut BoardStore, input: &AddSchedule) -> ErrorCode {
+    store.add_schedule(&ctx("human"), input).unwrap_err().code()
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn schedule_crud_validates_scope_names_and_specs() {
+    let (_clock, mut store) = setup();
+    let now = store.now().utc_ms;
+    let added = store
+        .add_schedule(&ctx("human"), &every(Some(BOARD), "nightly", 60))
+        .unwrap();
+    assert_eq!(added.board.as_deref(), Some(BOARD));
+    assert_eq!(added.spec, ScheduleSpec::Every { seconds: 60 });
+    assert_eq!(added.next_run_at_ms, now + 60_000);
+    assert!(added.enabled);
+    assert_eq!(added.approved_by, "human");
+    // The same name may live once per board and once fleet-wide.
+    let fleet = store
+        .add_schedule(&ctx("human"), &every(None, "nightly", 60))
+        .unwrap();
+    assert_eq!(fleet.board, None);
+    assert_eq!(
+        store
+            .add_schedule(&ctx("human"), &every(Some(BOARD), "nightly", 30))
+            .unwrap_err()
+            .code(),
+        ErrorCode::AlreadyExists
+    );
+
+    for input in [
+        every(Some(BOARD), "zero", 0),
+        every(Some(BOARD), "too-long", 31_622_401),
+        every(Some(BOARD), "bad name", 60),
+        AddSchedule {
+            cron: Some("* * * *".into()),
+            ..every(Some(BOARD), "both", 60)
+        },
+        AddSchedule {
+            name: "neither".into(),
+            board: Some(BOARD.into()),
+            ..AddSchedule::default()
+        },
+        AddSchedule {
+            board: Some(BOARD.into()),
+            name: "bad-cron".into(),
+            cron: Some("61 * * * *".into()),
+            ..AddSchedule::default()
+        },
+        AddSchedule {
+            board: Some(BOARD.into()),
+            name: "bad-tz".into(),
+            cron: Some("0 9 * * *".into()),
+            timezone: Some("Nowhere/Land".into()),
+            ..AddSchedule::default()
+        },
+        AddSchedule {
+            timezone: Some("UTC".into()),
+            ..every(Some(BOARD), "tz-on-every", 60)
+        },
+        AddSchedule {
+            script_name: Some("tidy".into()),
+            ..every(None, "fleet-script", 60)
+        },
+    ] {
+        assert_eq!(
+            store_err(&mut store, &input),
+            ErrorCode::InvalidInput,
+            "{input:?}"
+        );
+    }
+    assert_eq!(
+        store_err(&mut store, &every(Some("nope"), "x", 60)),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        store_err(
+            &mut store,
+            &AddSchedule {
+                script_name: Some("missing".into()),
+                ..every(Some(BOARD), "x", 60)
+            }
+        ),
+        ErrorCode::NotFound
+    );
+
+    let board_list = store.list_schedules(Some(BOARD), false).unwrap();
+    assert_eq!(board_list.schedules.len(), 1);
+    let fleet_list = store.list_schedules(None, false).unwrap();
+    assert_eq!(fleet_list.schedules.len(), 1);
+    assert_eq!(fleet_list.schedules[0].id, fleet.id);
+    assert_eq!(store.list_schedules(None, true).unwrap().schedules.len(), 2);
+
+    let removed = store
+        .remove_schedule(&ctx("human"), Some(BOARD), "nightly")
+        .unwrap();
+    assert!(!removed.enabled);
+    assert_eq!(store.list_schedules(None, true).unwrap().schedules.len(), 1);
+    assert_eq!(
+        store
+            .remove_schedule(&ctx("human"), Some(BOARD), "nightly")
+            .unwrap_err()
+            .code(),
+        ErrorCode::NotFound
+    );
+    // A removed name can be reused.
+    store
+        .add_schedule(&ctx("human"), &every(Some(BOARD), "nightly", 60))
+        .unwrap();
+    let kinds: Vec<String> = store
+        .list_events_since(&EventQuery {
+            kinds: vec!["schedule.added".into(), "schedule.removed".into()],
+            limit: 100,
+            ..EventQuery::default()
+        })
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "schedule.added",
+            "schedule.added",
+            "schedule.removed",
+            "schedule.added"
+        ]
+    );
+}
+
+#[test]
+fn scripts_are_pinned_and_must_be_runnable() {
+    let (_clock, mut store) = setup();
+    publish_runnable(&mut store, "tidy");
+    publish_runnable(&mut store, "tidy");
+    let latest = store
+        .add_schedule(
+            &ctx("human"),
+            &AddSchedule {
+                script_name: Some("tidy".into()),
+                ..every(Some(BOARD), "latest", 60)
+            },
+        )
+        .unwrap();
+    assert_eq!(latest.script_name.as_deref(), Some("tidy"));
+    assert_eq!(latest.script_revision, Some(2));
+    assert!(latest.script_digest.is_some());
+    let pinned = store
+        .add_schedule(
+            &ctx("human"),
+            &AddSchedule {
+                script_name: Some("tidy".into()),
+                script_revision: Some(1),
+                ..every(Some(BOARD), "pinned", 60)
+            },
+        )
+        .unwrap();
+    assert_eq!(pinned.script_revision, Some(1));
+}
+
+#[test]
+fn ticks_fire_once_per_slot_and_coalesce_missed_slots() {
+    let (clock, mut store) = setup();
+    let added = store
+        .add_schedule(&ctx("human"), &every(Some(BOARD), "pulse", 60))
+        .unwrap();
+    assert!(
+        store.tick_due_schedules().unwrap().is_empty(),
+        "not due yet"
+    );
+
+    clock.advance(Duration::from_mins(1));
+    let ticks = store.tick_due_schedules().unwrap();
+    assert_eq!(ticks.len(), 1);
+    let tick = &ticks[0];
+    assert_eq!(tick.run.tick_slot_ms, added.next_run_at_ms);
+    assert_eq!(tick.run.status, "emitted");
+    assert_eq!(tick.event.kind, "schedule.tick");
+    assert_eq!(tick.event.board_id.as_ref(), added.board_id.as_ref());
+    assert_eq!(tick.event.entity_id, added.id.as_str());
+    assert_eq!(tick.event.actor, "schedule:pulse");
+    assert_eq!(tick.event.payload["name"], "pulse");
+    assert_eq!(tick.event.payload["tick_slot_ms"], tick.run.tick_slot_ms);
+    assert_eq!(tick.schedule.next_run_at_ms, added.next_run_at_ms + 60_000);
+    assert_eq!(tick.schedule.last_run_status.as_deref(), Some("emitted"));
+    assert!(store.tick_due_schedules().unwrap().is_empty(), "fired once");
+
+    // Ten minutes of downtime fire one tick for the latest slot, not ten.
+    clock.advance(Duration::from_secs(10 * 60 + 30));
+    let ticks = store.tick_due_schedules().unwrap();
+    assert_eq!(ticks.len(), 1);
+    let slot = ticks[0].run.tick_slot_ms;
+    let now = store.now().utc_ms;
+    assert!(slot <= now && now - slot < 60_000);
+    assert_eq!(
+        (slot - added.next_run_at_ms) % 60_000,
+        0,
+        "stays on the grid"
+    );
+    assert!(ticks[0].schedule.next_run_at_ms > now);
+    assert_eq!(events(&store, "schedule.tick").len(), 2);
+    let runs = store
+        .list_schedules(Some(BOARD), false)
+        .unwrap()
+        .recent_runs;
+    assert_eq!(runs.len(), 2);
+    assert!(runs[0].tick_slot_ms > runs[1].tick_slot_ms, "newest first");
+}
+
+#[test]
+fn a_slot_that_already_fired_only_advances_the_schedule() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board.db");
+    let clock = SimClock::new();
+    let ids = SimIds::new();
+    let mut store = BoardStore::open(&path, clock.clone(), ids).unwrap();
+    store
+        .add_schedule(&ctx("human"), &every(None, "pulse", 60))
+        .unwrap();
+    clock.advance(Duration::from_mins(1));
+    let fired = store.tick_due_schedules().unwrap();
+    assert_eq!(fired.len(), 1);
+    // Simulate a crash that lost the schedule's advance but kept the run: the slot is due
+    // again, yet it must not emit a second tick.
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute(
+        "UPDATE schedules SET next_run_at_ms = ?1",
+        [fired[0].run.tick_slot_ms],
+    )
+    .unwrap();
+    drop(raw);
+    assert!(store.tick_due_schedules().unwrap().is_empty());
+    assert_eq!(events(&store, "schedule.tick").len(), 1);
+    let schedule = &store.list_schedules(None, false).unwrap().schedules[0];
+    assert_eq!(schedule.next_run_at_ms, fired[0].run.tick_slot_ms + 60_000);
+}
+
+#[test]
+fn resuming_skips_slots_missed_while_paused() {
+    let (clock, mut store) = setup();
+    store
+        .add_schedule(&ctx("human"), &every(Some(BOARD), "pulse", 60))
+        .unwrap();
+    let paused = store
+        .set_schedule_enabled(&ctx("human"), Some(BOARD), "pulse", false)
+        .unwrap();
+    assert!(!paused.enabled);
+    clock.advance(Duration::from_hours(1));
+    assert!(store.tick_due_schedules().unwrap().is_empty(), "paused");
+    let resumed = store
+        .set_schedule_enabled(&ctx("human"), Some(BOARD), "pulse", true)
+        .unwrap();
+    assert_eq!(resumed.next_run_at_ms, store.now().utc_ms + 60_000);
+    assert!(
+        store.tick_due_schedules().unwrap().is_empty(),
+        "no stale tick right after resuming"
+    );
+    // Resuming again changes nothing.
+    let again = store
+        .set_schedule_enabled(&ctx("human"), Some(BOARD), "pulse", true)
+        .unwrap();
+    assert_eq!(again, resumed);
+    assert_eq!(events(&store, "schedule.paused").len(), 1);
+    assert_eq!(events(&store, "schedule.resumed").len(), 1);
+    assert_eq!(
+        store
+            .set_schedule_enabled(&ctx("human"), None, "pulse", false)
+            .unwrap_err()
+            .code(),
+        ErrorCode::NotFound,
+        "the board schedule is not in the fleet scope"
+    );
+}
+
+#[test]
+fn cron_schedules_fire_on_their_civil_slots() {
+    let (clock, mut store) = setup();
+    // The simulated clock starts at 2026-09-21T10:13:20Z.
+    let added = store
+        .add_schedule(
+            &ctx("human"),
+            &AddSchedule {
+                board: Some(BOARD.into()),
+                name: "quarter".into(),
+                cron: Some("*/15  *  * * *".into()),
+                ..AddSchedule::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        added.spec,
+        ScheduleSpec::Cron {
+            expr: "*/15 * * * *".into(),
+            timezone: "UTC".into(),
+        }
+    );
+    // 10:15:00Z.
+    let quarter_past = 1_790_000_100_000;
+    assert_eq!(added.next_run_at_ms, quarter_past);
+    // An hour later, the 11:00 slot is the latest due one.
+    clock.advance(Duration::from_hours(1));
+    let ticks = store.tick_due_schedules().unwrap();
+    assert_eq!(ticks.len(), 1);
+    assert_eq!(ticks[0].run.tick_slot_ms, quarter_past + 45 * 60_000);
+    assert_eq!(ticks[0].schedule.next_run_at_ms, quarter_past + 60 * 60_000);
+}
+
+#[test]
+fn fleet_ticks_have_no_board_and_reach_unfiltered_queries() {
+    let (clock, mut store) = setup();
+    store
+        .add_schedule(&ctx("human"), &every(None, "fleet", 60))
+        .unwrap();
+    clock.advance(Duration::from_mins(1));
+    let ticks = store.tick_due_schedules().unwrap();
+    assert_eq!(ticks[0].event.board_id, None);
+    // Unfiltered event queries (and so `wait --event schedule.tick`) see the tick.
+    let unfiltered = events(&store, "schedule.tick");
+    assert_eq!(unfiltered.len(), 1);
+    let json = serde_json::to_value(&unfiltered[0]).unwrap();
+    assert!(json.get("board_id").is_none(), "fleet events omit board_id");
+    // A board filter does not.
+    assert!(
+        store
+            .list_events_since(&EventQuery {
+                board: Some(BOARD.into()),
+                kinds: vec!["schedule.tick".into()],
+                ..EventQuery::default()
+            })
+            .unwrap()
+            .is_empty()
+    );
+    let fleet = store
+        .list_fleet_events(&EventQuery {
+            kinds: vec!["schedule.tick".into()],
+            limit: 10,
+            ..EventQuery::default()
+        })
+        .unwrap();
+    assert_eq!(fleet.events[0].board, None);
+    // The hook dispatcher reads past fleet events without failing.
+    let hook_events = store.hook_events_since(EventSeq::new(0), 1_000).unwrap();
+    assert!(hook_events.iter().any(|e| e.event.board_id.is_none()));
+}
+
+#[test]
+fn failed_schedule_runs_need_attention_until_a_run_succeeds() {
+    let (clock, mut store) = setup();
+    publish_runnable(&mut store, "tidy");
+    store
+        .add_schedule(
+            &ctx("human"),
+            &AddSchedule {
+                script_name: Some("tidy".into()),
+                ..every(Some(BOARD), "tidy", 60)
+            },
+        )
+        .unwrap();
+    let failing = |store: &mut BoardStore| {
+        clock.advance(Duration::from_mins(1));
+        let tick = store.tick_due_schedules().unwrap().remove(0);
+        assert_ne!(
+            tick.schedule.last_run_status.as_deref(),
+            Some("emitted"),
+            "scripted ticks wait for the run"
+        );
+        assert_eq!(store.pending_schedule_runs().unwrap().len(), 1);
+        tick.run
+    };
+    let first = failing(&mut store);
+    store
+        .finish_schedule_run(&first.id, "failed", Some("boom"), 0)
+        .unwrap();
+    assert!(store.pending_schedule_runs().unwrap().is_empty());
+    assert_eq!(
+        store
+            .finish_schedule_run(&first.id, "succeeded", None, 0)
+            .unwrap_err()
+            .code(),
+        ErrorCode::AlreadyExists,
+        "a run finishes once"
+    );
+    let second = failing(&mut store);
+    store
+        .finish_schedule_run(&second.id, "failed", Some("boom again"), 0)
+        .unwrap();
+    let attention: Vec<_> = store
+        .status_snapshot(None)
+        .unwrap()
+        .attention
+        .into_iter()
+        .filter(|item| item.kind == AttentionKind::ScheduleFailed)
+        .collect();
+    assert_eq!(attention.len(), 1, "one item per schedule: {attention:?}");
+    assert_eq!(attention[0].board, BOARD);
+    assert!(attention[0].summary.contains("boom again"));
+    assert!(attention[0].summary.contains("2 failures"));
+    assert_eq!(
+        store
+            .status_snapshot(Some(BOARD))
+            .unwrap()
+            .attention
+            .iter()
+            .filter(|item| item.kind == AttentionKind::ScheduleFailed)
+            .count(),
+        1
+    );
+    let schedule = &store.list_schedules(Some(BOARD), false).unwrap().schedules[0];
+    assert_eq!(schedule.last_run_status.as_deref(), Some("failed"));
+    assert_eq!(schedule.last_error.as_deref(), Some("boom again"));
+
+    let third = failing(&mut store);
+    store
+        .finish_schedule_run(&third.id, "succeeded", None, 2)
+        .unwrap();
+    assert!(
+        store
+            .status_snapshot(None)
+            .unwrap()
+            .attention
+            .iter()
+            .all(|item| item.kind != AttentionKind::ScheduleFailed)
+    );
+    assert_eq!(events(&store, "schedule.ran").len(), 3);
+}
+
+#[test]
+fn fleet_schedule_failures_are_labelled_and_removed_schedules_are_quiet() {
+    let (clock, mut store) = setup();
+    store
+        .add_schedule(&ctx("human"), &every(None, "fleet", 60))
+        .unwrap();
+    clock.advance(Duration::from_mins(1));
+    let tick = store.tick_due_schedules().unwrap().remove(0);
+    store
+        .finish_schedule_run(&tick.run.id, "failed", Some("broken"), 0)
+        .unwrap();
+    let attention = store.status_snapshot(None).unwrap().attention;
+    let item = attention
+        .iter()
+        .find(|item| item.kind == AttentionKind::ScheduleFailed)
+        .unwrap();
+    assert_eq!(item.board, FLEET_BOARD_LABEL);
+    assert!(
+        store
+            .status_snapshot(Some(BOARD))
+            .unwrap()
+            .attention
+            .iter()
+            .all(|item| item.kind != AttentionKind::ScheduleFailed),
+        "a board filter leaves fleet schedules out"
+    );
+    store.remove_schedule(&ctx("human"), None, "fleet").unwrap();
+    assert!(
+        store
+            .status_snapshot(None)
+            .unwrap()
+            .attention
+            .iter()
+            .all(|item| item.kind != AttentionKind::ScheduleFailed)
+    );
 }
