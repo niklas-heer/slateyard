@@ -1,6 +1,8 @@
 [tools]
 # Keep this pin in sync with rust-toolchain.toml.
 rust = { version = "1.97.1", profile = "minimal", components = ["clippy", "rustfmt", "rust-analyzer", "rust-src"] }
+dagger = "0.21.9"
+"github:niklas-heer/vrdx" = "0.4.2"
 
 [tasks.fmt]
 description = "Format Rust workspace and vrdx decisions"
@@ -38,6 +40,10 @@ run = [
   "vrdx validate --json",
   "vrdx fmt --check",
 ]
+
+[tasks.ci]
+description = "Run Linux checks in Dagger (requires a running container engine)"
+run = "dagger call ci"
 
 [tasks.clean-debug]
 description = "Remove debug build artifacts to reclaim disk space"

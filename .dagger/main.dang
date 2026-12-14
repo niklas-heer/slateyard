@@ -1,0 +1,55 @@
+"""
+Reproducible Linux checks for Slateyard.
+"""
+type SlateyardCi {
+  pub source: Directory! @defaultPath("/") @ignorePatterns([
+    "*",
+    "!Cargo.toml",
+    "!Cargo.lock",
+    "!rust-toolchain.toml",
+    "!clippy.toml",
+    "!mise.toml",
+    "!crates",
+    "!.agents",
+    "!decisions",
+    "!assets",
+    "!docs",
+    "!README.md",
+    "!AGENTS.md",
+    "!LICENSE",
+  ])
+
+  """
+  Run `mise run check`, build the release binaries, and smoke-test the CLI.
+
+  Pass `githubToken` in CI: mise resolves vrdx through the GitHub API, which
+  rate-limits anonymous requests from shared runner addresses.
+  """
+  pub ci(githubToken: Secret): String! {
+    let base = container
+      .from("ghcr.io/jdx/mise:2026.9.5")
+      .withExec(["apt-get", "update"])
+      # GTK, WebKitGTK and libxdo headers let the Dioxus UI crate check and lint;
+      # Git and tmux let the worktree and runner end-to-end tests run instead of skip.
+      .withExec(["apt-get", "install", "--yes", "--no-install-recommends", "build-essential", "pkg-config", "libssl-dev", "libgtk-3-dev", "libwebkit2gtk-4.1-dev", "libxdo-dev", "git", "tmux"])
+      .withoutFile("/mise/config.toml")
+      .withWorkdir("/src")
+      .withEnvVariable("MISE_TRUSTED_CONFIG_PATHS", "/src")
+      .withEnvVariable("CARGO_TERM_COLOR", "always")
+      .withFile("mise.toml", source.file("mise.toml"))
+      .withFile("rust-toolchain.toml", source.file("rust-toolchain.toml"))
+    let tools = if (githubToken == null) {
+      base
+    } else {
+      base.withSecretVariable(name: "GITHUB_TOKEN", secret: githubToken)
+    }
+    tools
+      .withExec(["mise", "install", "rust", "github:niklas-heer/vrdx"])
+      .withDirectory("/src", source)
+      .withMountedCache("/src/target", cacheVolume("slateyard-rust-1-97-1-target"), sharing: CacheSharingMode.LOCKED)
+      .withExec(["mise", "run", "check"])
+      .withExec(["mise", "run", "build"])
+      .withExec(["./target/release/slateyard", "--version"])
+      .stdout
+  }
+}

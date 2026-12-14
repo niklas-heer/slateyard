@@ -34,7 +34,11 @@ use tempfile::TempDir;
 
 /// A temporary working directory plus a scripted daemon.
 struct Sandbox {
-    dir: TempDir,
+    /// Held so the directory is removed on drop.
+    _dir: TempDir,
+    /// `dir` with symlinks resolved (macOS keeps temp directories under the
+    /// `/var` -> `/private/var` link), so it matches paths the CLI canonicalizes.
+    root: PathBuf,
     socket: PathBuf,
     stop: Arc<AtomicBool>,
     server: Option<JoinHandle<Vec<RequestEnvelope>>>,
@@ -44,6 +48,7 @@ impl Sandbox {
     /// A sandbox whose daemon answers successive connections with `replies`.
     fn new(replies: Vec<Result<Response, ApiError>>) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(dir.path()).expect("canonical tempdir");
         let socket = dir.path().join("d.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         listener.set_nonblocking(true).expect("nonblocking");
@@ -51,7 +56,8 @@ impl Sandbox {
         let flag = Arc::clone(&stop);
         let server = thread::spawn(move || serve(&listener, replies.into(), &flag));
         Self {
-            dir,
+            _dir: dir,
+            root,
             socket,
             stop,
             server: Some(server),
@@ -69,7 +75,7 @@ impl Sandbox {
     }
 
     fn path(&self) -> &Path {
-        self.dir.path()
+        &self.root
     }
 
     fn write(&self, relative: &str, contents: &str) -> PathBuf {

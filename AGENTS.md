@@ -12,6 +12,8 @@ mise run check
 
 Individual tasks: `mise run fmt`, `mise run test`, `mise run build`, `mise run check-decisions`, `mise run clean-debug`, and `mise run clean`.
 
+CI runs the same checks: `.github/workflows/check.yml` calls the Dagger pipeline in `.dagger/main.dang`, which runs `mise run check` and the release build on Linux. Run it locally with `mise run ci` (needs a running container engine).
+
 ## Rust standards
 
 - Target stable Rust `1.97.1` and edition `2024`, matching `rust-toolchain.toml` and `mise.toml`.
