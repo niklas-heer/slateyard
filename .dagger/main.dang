@@ -21,9 +21,12 @@ type SlateyardCi {
 
   """
   Run `mise run check`, build the release binaries, and smoke-test the CLI.
+
+  Pass `githubToken` in CI: mise resolves vrdx through the GitHub API, which
+  rate-limits anonymous requests from shared runner addresses.
   """
-  pub ci: String! {
-    container
+  pub ci(githubToken: Secret): String! {
+    let base = container
       .from("ghcr.io/jdx/mise:2026.9.5")
       .withExec(["apt-get", "update"])
       # GTK, WebKitGTK and libxdo headers let the Dioxus UI crate check and lint;
@@ -35,6 +38,12 @@ type SlateyardCi {
       .withEnvVariable("CARGO_TERM_COLOR", "always")
       .withFile("mise.toml", source.file("mise.toml"))
       .withFile("rust-toolchain.toml", source.file("rust-toolchain.toml"))
+    let tools = if (githubToken == null) {
+      base
+    } else {
+      base.withSecretVariable(name: "GITHUB_TOKEN", secret: githubToken)
+    }
+    tools
       .withExec(["mise", "install", "rust", "github:niklas-heer/vrdx"])
       .withDirectory("/src", source)
       .withMountedCache("/src/target", cacheVolume("slateyard-rust-1-97-1-target"), sharing: CacheSharingMode.LOCKED)
