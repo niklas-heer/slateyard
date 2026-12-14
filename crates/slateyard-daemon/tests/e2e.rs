@@ -698,12 +698,16 @@ fn runner_without_worktree_gets_a_private_proof_file() {
         .create_thread("plain", "general", "No repository", Vec::new())
         .expect("thread");
     let copy = harness.root().join("seen-proof.json");
+    let partial = harness.root().join("seen-proof.json.partial");
     let mut params = claim("plain", 1, "codex-1", RunnerKind::Tmux, true);
+    // Copy, then rename, so the poll below never sees a created but still empty file.
     params.command = vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
         format!(
-            "cp \"$SLATEYARD_PROOF_PATH\" '{}' && echo preview-marker && sleep 30",
+            "cp \"$SLATEYARD_PROOF_PATH\" '{}' && mv '{}' '{}' && echo preview-marker && sleep 30",
+            path_str(&partial),
+            path_str(&partial),
             path_str(&copy)
         ),
     ];
