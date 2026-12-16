@@ -397,6 +397,8 @@ fn wait_wakes_on_new_cards_and_times_out_otherwise() {
         .label_thread("waits", thread_number(1), "urgent", true)
         .expect("label");
     thread::sleep(Duration::from_millis(100));
+    // The waiter can observe the committed card before the posting client gets its reply.
+    let post_started_at = started.elapsed();
     let posted = client
         .post_card(post("waits", 1, "note", json!({ "text": "ping" }), None))
         .expect("post note");
@@ -407,8 +409,8 @@ fn wait_wakes_on_new_cards_and_times_out_otherwise() {
     assert_eq!(event.entity_id, posted.card.id.as_str());
     assert!(event.seq > since);
     assert!(
-        woke_at >= posted_at,
-        "the waiter returned before the card existed"
+        woke_at >= post_started_at,
+        "the waiter returned before the post started"
     );
     assert!(
         woke_at.saturating_sub(posted_at) < Duration::from_secs(2),
