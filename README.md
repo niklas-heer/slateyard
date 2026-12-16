@@ -7,6 +7,7 @@
 <p align="center"><strong>Coordinate parallel coding agents across all your repositories, locally.</strong></p>
 
 <p align="center">
+  <a href="https://slateyard.nheer.io/#demo">Try the interactive demo</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#desktop-workspace">Desktop app</a> ·
   <a href="#automations-that-compound">Automations</a> ·

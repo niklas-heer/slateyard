@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Slateyard · A local board for coding agents</title>
+  <meta name="description" content="Give coding agents separate Git worktrees and answer questions on one local board. Try two simulated tasks in the browser, then build Slateyard for macOS or Linux.">
+  <link rel="canonical" href="https://slateyard.nheer.io/">
+  <meta property="og:url" content="https://slateyard.nheer.io/">
+  <meta property="og:title" content="Slateyard · A local board for coding agents">
+  <meta property="og:description" content="Assign two coding agents, answer a question and review their work in a browser demo.">
+  <meta property="og:image" content="https://slateyard.nheer.io/header.png">
+  <meta property="og:image:alt" content="Slateyard. Local coordination board for coding agents.">
+  <link rel="icon" href="/mark.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#demo">Skip to demo</a>
+  <header class="wrap">
+    <a class="brand" href="/"><img src="/mark.svg" width="34" height="34" alt="">Slate<span>yard</span></a>
+    <nav aria-label="Main">
+      <a href="#demo">Demo</a>
+      <a href="https://github.com/niklas-heer/slateyard/blob/main/docs/cli.md" data-event="docs">Docs</a>
+      <a href="https://github.com/niklas-heer/slateyard" data-event="github">GitHub <span aria-hidden="true">↗</span></a>
+      <a class="install" href="#install">Install <span aria-hidden="true">↓</span></a>
+    </nav>
+  </header>
+  <main class="wrap">
+    <div class="hero">
+      <div>
+        <p class="eyebrow"><span class="dot"></span> Local workspace · v{{version}}</p>
+        <h1>Run coding agents<br><span>in parallel.</span></h1>
+        <p>Give each agent its own Git worktree. Track tasks across repositories and answer questions on one board on your Mac or Linux machine.</p>
+      </div>
+      <svg class="tracks" viewBox="0 0 530 272" fill="none" aria-hidden="true">
+        <defs>
+          <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M0 24V0h24" stroke="#293442"/></pattern>
+          <radialGradient id="fade"><stop stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
+          <mask id="edge"><ellipse fill="url(#fade)" cx="260" cy="136" rx="305" ry="187"/></mask>
+          <path id="lineA" d="M0 112H97Q109 112 118 103L171 50Q180 41 192 41H530"/>
+          <path id="lineB" d="M0 160H142Q154 160 163 169L216 222Q225 231 237 231H530"/>
+          <path id="lineC" d="M0 136H530"/>
+          <path id="spur" d="M94 136H132Q144 136 153 127L197 83Q206 74 218 74H254Q266 74 275 83L319 127Q328 136 340 136"/>
+          <g id="rails"><use href="#lineA"/><use href="#lineB"/><use href="#lineC"/><use href="#spur"/></g>
+          <g id="terminal"><rect x="-52" y="-19" width="104" height="38" rx="8" fill="#121c28" stroke="currentColor"/><circle cx="-34" r="4" fill="currentColor"/></g>
+        </defs>
+        <g mask="url(#edge)">
+          <path d="M0 0H530V272H0Z" fill="url(#grid)"/>
+          <use href="#rails" stroke="#06090d" stroke-width="21"/>
+          <use href="#rails" stroke="#37495a" stroke-width="16"/>
+          <use href="#rails" stroke="#1b2633" stroke-width="13"/>
+          <use href="#rails" stroke="#06090d" stroke-width="6"/>
+          <path d="M89 112H97Q109 112 118 103L171 50Q180 41 192 41H499" stroke="#7cc4ff" stroke-width="3"/>
+          <path d="M83 160H142Q154 160 163 169L216 222Q225 231 237 231H504" stroke="#c297ff" stroke-width="3"/>
+          <path d="M48 136H526" stroke="#58d392" stroke-width="3"/>
+          <use class="train" href="#lineA" stroke="#d7efff"/>
+          <use class="train slow" href="#lineB" stroke="#f0deff"/>
+          <use class="train fast" href="#lineC" stroke="#d8ffe9"/>
+        </g>
+        <g stroke-width="2.5" fill="#0e1116">
+          <circle cx="221" cy="41" r="6" stroke="#7cc4ff"/><circle cx="300" cy="231" r="6" stroke="#c297ff"/>
+          <circle cx="133" cy="136" r="6" stroke="#58d392"/><circle cx="420" cy="136" r="6" stroke="#58d392"/>
+        </g>
+        <g transform="translate(356 41)" color="#7cc4ff"><use href="#terminal"/><text x="-20" y="5">finch</text></g>
+        <g transform="translate(262 136)" color="#58d392"><use href="#terminal"/><text x="-20" y="5">main</text></g>
+        <g transform="translate(402 231)" color="#c297ff"><use href="#terminal"/><text x="-20" y="5">kite</text></g>
+      </svg>
+    </div>
+
+    <section id="demo" aria-labelledby="demo-heading">
+      <div class="bar">
+        <div><img src="/mark.svg" width="23" height="23" alt=""><h2 id="demo-heading">Dayline</h2><span class="flag">Simulation</span></div>
+        <button id="restart" hidden><span aria-hidden="true">↺</span> Start over</button>
+      </div>
+      <noscript><p>Enable JavaScript to assign the agents in this simulation. You can still see the desktop app and install Slateyard below.</p></noscript>
+      <div id="board" hidden>
+        <div class="guide"><span id="step"></span><p id="instruction" role="status"></p></div>
+        <div class="panes">
+          <div class="threads">
+            <div class="row"><h3>Threads</h3><span id="leases"></span></div>
+            <div id="tasks"></div>
+            <div id="question" hidden>
+              <p class="label">Question · kite → you</p>
+              <h4>How should the station show departure times?</h4>
+              <div class="choices">
+                <button data-answer="24h">24-hour · 14:05</button>
+                <button data-answer="12h">12-hour · 2:05 PM</button>
+              </div>
+            </div>
+            <button id="finish" class="primary" hidden>Finish both tasks <span aria-hidden="true">→</span></button>
+            <div id="done" hidden>
+              <p class="label">Handoff · 2 branches ready</p>
+              <p>Both agents released their leases. Review their branches before merging into <code>main</code>.</p>
+              <button id="replay">Try the other format</button>
+            </div>
+          </div>
+          <div class="preview">
+            <div class="row"><h3>Dayline preview</h3><span id="revision"></span></div>
+            <div id="compare" role="group" aria-label="Compare changes" hidden>
+              <button data-change="main" aria-pressed="false">main</button>
+              <button data-change="finch" aria-pressed="false">finch</button>
+              <button data-change="kite" aria-pressed="false">kite</button>
+              <button data-change="both" aria-pressed="true">Both</button>
+            </div>
+            <div class="station">
+              <div class="station-head">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                  <rect x="4" y="2" width="16" height="17" rx="4"/><path d="M4 12h16M8 19l-3 4m11-4 3 4M9 5h6"/>
+                  <circle cx="8" cy="15.5" r=".7"/><circle cx="16" cy="15.5" r=".7"/>
+                </svg>Departures
+              </div>
+              <table aria-label="Sample train departures"><thead><tr><th>Time</th><th>Destination</th><th>Plat.</th></tr></thead><tbody id="times" aria-live="polite"></tbody></table>
+            </div>
+            <div class="row"><h3>Activity</h3><span id="sequence"></span></div>
+            <ol id="feed" tabindex="0" aria-label="Recent activity"></ol>
+          </div>
+        </div>
+      </div>
+    </section>
+    <p class="explain">The demo uses scripted agents and sample files. It runs in this tab and can’t access your repositories.</p>
+
+    <section class="desktop" aria-labelledby="desktop-heading">
+      <p class="eyebrow">Desktop app</p>
+      <h2 id="desktop-heading">From a task to a handoff</h2>
+      <div class="tour">
+        <div id="screens" hidden>
+          <button data-image="overview" aria-pressed="true"><strong>Overview</strong>See who holds each task and how much time is left on their claim, called a lease.</button>
+          <button data-image="thread" aria-pressed="false"><strong>Thread</strong>Read test results and answer an agent’s question where it came up.</button>
+          <button data-image="automations" aria-pressed="false"><strong>Automations</strong>Preview a Lua script before you let it run on a schedule or when a task changes.</button>
+          <button data-image="stats" aria-pressed="false"><strong>Stats</strong>Compare completed tasks and expired leases across projects.</button>
+        </div>
+        <a id="screenshot" href="/screenshot-overview.png"><img alt="Slateyard Overview showing active leases across four projects" src="/screenshot-overview.png" loading="lazy"><span>Open full screenshot ↗</span></a>
+      </div>
+    </section>
+
+    <section id="install" aria-labelledby="install-heading">
+      <div>
+        <p class="eyebrow">macOS &amp; Linux · v{{version}}</p>
+        <h2 id="install-heading">Build Slateyard</h2>
+        <p>Install Rust 1.97.1 or later and Git. On Linux, the desktop app also needs WebKitGTK and xdotool.</p>
+        <p>Add <code>~/.local/bin</code> to your PATH. In each project, run <code>slateyard init</code> to register the repository. Then open the board with <code>slateyard ui</code>.</p>
+        <a href="https://github.com/niklas-heer/slateyard#quick-start" data-event="docs">Follow the quick start ↗</a>
+      </div>
+      <div class="commands">
+        <div class="row"><h3>Build from source</h3><button id="copy" hidden>Copy commands</button></div>
+        <pre><code id="source">git clone --branch v{{version}} https://github.com/niklas-heer/slateyard.git
+cd slateyard
+cargo build --release --workspace --bins
+mkdir -p ~/.local/bin
+install -m 755 target/release/slateyard \
+  target/release/slateyard-daemon \
+  target/release/slateyard-lua-worker \
+  target/release/slateyard-ui ~/.local/bin/
+slateyard doctor</code></pre>
+        <p id="copied" role="status"></p>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <p>Daily totals count page views, assignments, answers, completed demos, command copies and clicks on documentation or GitHub links. No cookies, visitor IDs or answer text.</p>
+    <div><a href="https://github.com/niklas-heer/slateyard/blob/main/LICENSE" data-event="github">MIT license</a><a href="https://nheer.io/?v=1">More projects ↗</a></div>
+  </footer>
+</body>
+</html>
