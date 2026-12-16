@@ -620,7 +620,13 @@ fn help_and_version_succeed() {
     for verb in ["init", "claim", "post", "agent-guide", "skill", "daemon"] {
         assert!(help.stdout.contains(verb), "{verb}");
     }
-    assert!(sandbox.run(&["--version"]).ok().stdout.contains("0.1.0"));
+    assert!(
+        sandbox
+            .run(&["--version"])
+            .ok()
+            .stdout
+            .contains(env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
