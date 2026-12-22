@@ -27,13 +27,13 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use serde_json::json;
 use slateyard_core::{
-    BoardStore, CardPosted, ClaimThread, Claimed, CoreError, CreateChannel, CreateThread,
-    CreateThreadResult, EventQuery, InitBoard, PostCard, ReleaseLease, RenewLease, Renewed,
-    ThreadFilter, WriteContext,
+    BoardStore, CancelThread, Cancelled, CardPosted, ClaimThread, Claimed, CoreError,
+    CreateChannel, CreateThread, CreateThreadResult, EventQuery, InitBoard, PostCard, ReleaseLease,
+    RenewLease, Renewed, ReopenThread, ThreadFilter, WriteContext,
 };
 use slateyard_model::{
     AttemptDisposition, AttemptId, BoardEvent, EffectKind, EffectStatus, ErrorCode, EventSeq,
-    InstanceId, LeaseProof, RunnerKind, ThreadNumber, ThreadState,
+    InstanceId, LeaseProof, RunnerKind, Thread, ThreadNumber, ThreadState,
 };
 use support::{SimClock, SimIds, ctx};
 
@@ -207,6 +207,8 @@ enum Retry {
     Renew(WriteContext, RenewLease, Renewed),
     Post(WriteContext, PostCard, Box<CardPosted>),
     Create(WriteContext, CreateThread, Box<CreateThreadResult>),
+    Cancel(WriteContext, CancelThread, Box<Cancelled>),
+    Reopen(WriteContext, ReopenThread, Box<Thread>),
 }
 
 struct Sim {
@@ -399,7 +401,7 @@ impl Sim {
         }
         for step in 0..steps {
             self.step = step;
-            let roll = self.rng.random_range(0..100_u32);
+            let roll = self.rng.random_range(0..108_u32);
             match roll {
                 0..=5 => self.op_create(),
                 6..=19 => self.op_claim(false),
@@ -420,7 +422,9 @@ impl Sim {
                 96 => self.op_restart(),
                 97 => self.op_backup(),
                 98 => self.op_restore(),
-                _ => self.op_label(),
+                99 => self.op_label(),
+                100..=103 => self.op_cancel(),
+                _ => self.op_reopen(),
             }
             self.check_invariants();
         }
@@ -563,6 +567,182 @@ impl Sim {
             thread.labels.push(label);
         } else {
             thread.labels.retain(|l| *l != label);
+        }
+    }
+
+    /// Pick any thread, or one whose lease is dead but not swept yet when there is one.
+    fn op_cancel(&mut self) {
+        let dead: Vec<u64> = self
+            .holders()
+            .into_iter()
+            .filter(|(_, lease)| !Model::live(lease, &self.clock))
+            .map(|(number, _)| number)
+            .collect();
+        let number = if !dead.is_empty() && self.rng.random_bool(0.5) {
+            self.pick(&dead)
+        } else {
+            let numbers: Vec<u64> = self.model.threads.iter().map(|t| t.number).collect();
+            self.pick(&numbers)
+        };
+        let reason = self
+            .rng
+            .random_bool(0.5)
+            .then(|| format!("stale at step {}", self.step));
+        let actor = self.pick(&ACTORS);
+        let ctx = self.write_ctx(actor);
+        self.cancel_with(&ctx, number, reason);
+    }
+
+    /// Cancel a thread and check the store against the model: a live lease and a done thread
+    /// refuse, a dead lease expires first, and a cancelled thread stays as it is.
+    fn cancel_with(&mut self, ctx: &WriteContext, number: u64, reason: Option<String>) {
+        let thread = self.model.thread(number).clone();
+        let held = thread
+            .holder
+            .as_ref()
+            .is_some_and(|lease| Model::live(lease, &self.clock));
+        let op = match (thread.state, &thread.holder) {
+            (ThreadState::Done, _) => "cancel_done",
+            (ThreadState::Cancelled, _) => "cancel_again",
+            (ThreadState::Open, Some(_)) if held => "cancel_held",
+            (ThreadState::Open, Some(_)) => "cancel_expired",
+            (ThreadState::Open, None) => "cancel",
+        };
+        self.note(op, &format!("{} #{number} reason={reason:?}", ctx.actor()));
+        let input = CancelThread {
+            board: BOARD.into(),
+            thread: n(number),
+            reason,
+        };
+        self.new_events();
+        let result = self.store.cancel_thread(ctx, &input);
+        let events = self.new_events();
+        if thread.state == ThreadState::Done || held {
+            let code = if held {
+                ErrorCode::LeaseHeld
+            } else {
+                ErrorCode::InvalidInput
+            };
+            self.expect_code(op, result, code);
+            self.check(events.is_empty(), || format!("{op} wrote events"));
+            return;
+        }
+        let cancelled = ok!(self, op, result);
+        self.check(cancelled.thread.state == ThreadState::Cancelled, || {
+            format!("{op} left the thread {:?}", cancelled.thread.state)
+        });
+        self.check(
+            cancelled.expired.as_ref().map(|a| &a.attempt_id)
+                == thread.holder.as_ref().map(|l| &l.proof.attempt_id),
+            || format!("{op} expired {:?}", cancelled.expired),
+        );
+        if let Some(old) = &thread.holder {
+            self.check_expiry_cleanup(old, &cancelled.effects, &events, "cancel");
+            self.model
+                .fates
+                .insert(old.proof.attempt_id.clone(), Fate::Expired);
+        }
+        let reasons: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "thread.cancelled")
+            .map(|event| event.payload.get("reason").and_then(|r| r.as_str()))
+            .collect();
+        if thread.state == ThreadState::Cancelled {
+            self.check(events.is_empty(), || format!("{op} wrote events"));
+        } else {
+            self.check(reasons == [input.reason.as_deref()], || {
+                format!("{op} recorded reasons {reasons:?}")
+            });
+        }
+        let model = self.model.thread_mut(number);
+        model.state = ThreadState::Cancelled;
+        model.holder = None;
+        if ctx.request_id().is_some() {
+            self.retry = Some(Retry::Cancel(ctx.clone(), input, Box::new(cancelled)));
+        }
+    }
+
+    fn op_reopen(&mut self) {
+        let closed: Vec<u64> = self
+            .model
+            .threads
+            .iter()
+            .filter(|t| t.state != ThreadState::Open)
+            .map(|t| t.number)
+            .collect();
+        // Closed threads whose key another thread has taken over are rare, so favour them.
+        let taken: Vec<u64> = closed
+            .iter()
+            .copied()
+            .filter(|number| {
+                self.model
+                    .thread(*number)
+                    .external_key
+                    .is_some_and(|key| self.model.open_with_key(key).is_some())
+            })
+            .collect();
+        let number = if !taken.is_empty() && self.rng.random_bool(0.3) {
+            self.pick(&taken)
+        } else if !closed.is_empty() && self.rng.random_bool(0.8) {
+            self.pick(&closed)
+        } else {
+            let numbers: Vec<u64> = self.model.threads.iter().map(|t| t.number).collect();
+            self.pick(&numbers)
+        };
+        let actor = self.pick(&ACTORS);
+        let ctx = self.write_ctx(actor);
+        self.reopen_with(&ctx, number);
+    }
+
+    /// Reopen a thread and check the store against the model: a closed thread opens unless
+    /// another open thread carries its key, and an open thread stays as it is.
+    fn reopen_with(&mut self, ctx: &WriteContext, number: u64) {
+        let thread = self.model.thread(number).clone();
+        let key_holder = thread
+            .external_key
+            .filter(|_| thread.state != ThreadState::Open)
+            .and_then(|key| self.model.open_with_key(key).map(|t| t.number));
+        let op = match (thread.state, key_holder) {
+            (ThreadState::Open, _) => "reopen_open",
+            (_, Some(_)) => "reopen_key_taken",
+            (_, None) => "reopen",
+        };
+        self.note(op, &format!("{} #{number}", ctx.actor()));
+        let input = ReopenThread {
+            board: BOARD.into(),
+            thread: n(number),
+        };
+        self.new_events();
+        let result = self.store.reopen_thread(ctx, &input);
+        let events = self.new_events();
+        if let Some(holder) = key_holder {
+            let error = self.expect_code(op, result, ErrorCode::AlreadyExists);
+            let details = error.details().unwrap();
+            self.check(details["holder"] == holder, || {
+                format!("key holder details {details}, model #{holder}")
+            });
+            self.check(events.is_empty(), || format!("{op} wrote events"));
+            return;
+        }
+        let reopened = ok!(self, op, result);
+        self.check(reopened.state == ThreadState::Open, || {
+            format!("{op} left the thread {:?}", reopened.state)
+        });
+        let logged: Vec<_> = events
+            .iter()
+            .map(|e| (e.kind.as_str(), e.payload["previous_state"].as_str()))
+            .collect();
+        if thread.state == ThreadState::Open {
+            self.check(logged.is_empty(), || format!("{op} wrote {logged:?}"));
+        } else {
+            self.check(
+                logged == [("thread.reopened", Some(thread.state.as_str()))],
+                || format!("{op} wrote {logged:?}"),
+            );
+        }
+        self.model.thread_mut(number).state = ThreadState::Open;
+        if ctx.request_id().is_some() {
+            self.retry = Some(Retry::Reopen(ctx.clone(), input, Box::new(reopened)));
         }
     }
 
@@ -1243,8 +1423,63 @@ impl Sim {
                     });
                 }
             }
+            Retry::Cancel(ctx, input, saved) => {
+                self.retry_cancel(&ctx, input, &saved, conflicting);
+            }
+            Retry::Reopen(ctx, input, saved) => {
+                self.retry_reopen(&ctx, input, &saved, conflicting);
+            }
         }
         // Invariants then confirm no deadline moved and no card or attempt was added.
+    }
+
+    fn retry_cancel(
+        &mut self,
+        ctx: &WriteContext,
+        mut input: CancelThread,
+        saved: &Cancelled,
+        conflicting: bool,
+    ) {
+        self.note("retry_cancel", &format!("conflicting={conflicting}"));
+        if conflicting {
+            input.reason = Some("changed".into());
+            let result = self.store.cancel_thread(ctx, &input);
+            self.expect_code(
+                "conflicting cancel retry",
+                result,
+                ErrorCode::RequestConflict,
+            );
+        } else {
+            // The invariants then confirm a since reopened thread stays open.
+            let replay = ok!(self, "cancel retry", self.store.cancel_thread(ctx, &input));
+            self.check(replay == *saved, || {
+                "cancel retry returned a different response".into()
+            });
+        }
+    }
+
+    fn retry_reopen(
+        &mut self,
+        ctx: &WriteContext,
+        mut input: ReopenThread,
+        saved: &Thread,
+        conflicting: bool,
+    ) {
+        self.note("retry_reopen", &format!("conflicting={conflicting}"));
+        if conflicting {
+            input.thread = n(input.thread.get().checked_add(1).unwrap());
+            let result = self.store.reopen_thread(ctx, &input);
+            self.expect_code(
+                "conflicting reopen retry",
+                result,
+                ErrorCode::RequestConflict,
+            );
+        } else {
+            let replay = ok!(self, "reopen retry", self.store.reopen_thread(ctx, &input));
+            self.check(replay == *saved, || {
+                "reopen retry returned a different response".into()
+            });
+        }
     }
 
     fn reconcile_and_check(&mut self) {
@@ -1533,6 +1768,10 @@ impl Sim {
         self.check(active.len() <= 1, || {
             format!("#{number} has {} active attempts", active.len())
         });
+        self.check(
+            detail.thread.state == ThreadState::Open || active.is_empty(),
+            || format!("closed thread #{number} has an active attempt"),
+        );
         match (active.first(), &model.holder) {
             (None, None) => {}
             (Some(attempt), Some(lease)) => {
@@ -1628,6 +1867,16 @@ fn lease_state_machine_matches_reference_model() {
         "deadline_race",
         "reboot",
         "restore",
+        "cancel",
+        "cancel_again",
+        "cancel_done",
+        "cancel_held",
+        "cancel_expired",
+        "reopen",
+        "reopen_open",
+        "reopen_key_taken",
+        "retry_cancel",
+        "retry_reopen",
     ] {
         if seeds.len() >= DEFAULT_SEEDS.len() {
             assert!(

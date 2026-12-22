@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use serde_json::json;
 use slateyard_core::{
-    AddSchedule, AddSchema, Admission, AttentionKind, BoardStore, ClaimThread, Claimed,
-    CreateChannel, CreateThread, EventQuery, InitBoard, LabelThread, PostCard, PublishScript,
-    ReleaseLease, RenewLease, SystemClock, ThreadFilter,
+    AddSchedule, AddSchema, Admission, AttentionKind, BoardStore, CancelThread, Cancelled,
+    ClaimThread, Claimed, CreateChannel, CreateThread, EventQuery, InitBoard, LabelThread,
+    PostCard, PublishScript, ReleaseLease, RenewLease, ReopenThread, SystemClock, ThreadFilter,
 };
 use slateyard_model::{
     AttemptDisposition, EffectKind, EffectStatus, ErrorCode, EventSeq, LeaseProof, RunnerKind,
@@ -1569,13 +1569,8 @@ fn a_done_or_cancelled_thread_frees_its_key_for_the_next_cycle() {
     assert_ne!(second.thread.number, first.number);
     assert!(!store.create_thread(&ctx("human"), &week).unwrap().created);
 
-    // Cycle 2 is cancelled (no API cancels yet, so flip the state directly).
-    let raw = rusqlite::Connection::open(&path).unwrap();
-    raw.execute(
-        "UPDATE threads SET state = 'cancelled' WHERE number = ?1",
-        [i64::try_from(second.thread.number.get()).unwrap()],
-    )
-    .unwrap();
+    // Cycle 2 is cancelled.
+    cancel(&mut store, second.thread.number.get(), None).unwrap();
     let third = store.create_thread(&ctx("human"), &week).unwrap();
     assert!(third.created, "a cancelled thread no longer holds the key");
 
@@ -1603,6 +1598,7 @@ fn a_done_or_cancelled_thread_frees_its_key_for_the_next_cycle() {
 
     // The partial unique index backs the transaction check: a second open thread with the
     // same key cannot be written even by hand.
+    let raw = rusqlite::Connection::open(&path).unwrap();
     let duplicate = raw.execute(
         "UPDATE threads SET state = 'open' WHERE number = ?1",
         [i64::try_from(second.thread.number.get()).unwrap()],
@@ -2433,4 +2429,288 @@ fn fleet_schedule_failures_are_labelled_and_removed_schedules_are_quiet() {
             .iter()
             .all(|item| item.kind != AttentionKind::ScheduleFailed)
     );
+}
+
+fn cancel(
+    store: &mut BoardStore,
+    thread: u64,
+    reason: Option<&str>,
+) -> Result<Cancelled, slateyard_core::CoreError> {
+    store.cancel_thread(
+        &ctx("human"),
+        &CancelThread {
+            board: BOARD.into(),
+            thread: n(thread),
+            reason: reason.map(str::to_owned),
+        },
+    )
+}
+
+fn reopen(
+    store: &mut BoardStore,
+    thread: u64,
+) -> Result<slateyard_model::Thread, slateyard_core::CoreError> {
+    store.reopen_thread(
+        &ctx("human"),
+        &ReopenThread {
+            board: BOARD.into(),
+            thread: n(thread),
+        },
+    )
+}
+
+#[test]
+fn cancel_and_reopen_move_a_thread_out_of_and_back_into_the_queue() {
+    let (clock, mut store) = setup();
+    post(&mut store, "claude-1", 1, "question", None).unwrap();
+    clock.advance(Duration::from_secs(1));
+
+    let cancelled = cancel(&mut store, 1, Some("  superseded by #2 ")).unwrap();
+    assert_eq!(cancelled.thread.state, ThreadState::Cancelled);
+    assert_eq!(cancelled.thread.updated_at_ms, store.now().utc_ms);
+    assert!(cancelled.expired.is_none());
+    assert!(cancelled.effects.is_empty());
+    let logged = events(&store, "thread.cancelled");
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0].actor, "human");
+    assert_eq!(logged[0].thread_number, Some(n(1)));
+    assert_eq!(logged[0].payload, json!({ "reason": "superseded by #2" }));
+
+    // The thread leaves the queue, the attention list, and the open count.
+    let refused = store
+        .claim_thread(&ctx("claude-1"), &claim_input(1, RunnerKind::None))
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::InvalidInput);
+    assert!(refused.to_string().contains("cancelled"), "{refused}");
+    let next = ClaimThread {
+        thread: None,
+        ..claim_input(1, RunnerKind::None)
+    };
+    let claimed = store.claim_thread(&ctx("claude-1"), &next).unwrap();
+    assert_eq!(
+        claimed.thread,
+        n(2),
+        "claim --next skips a cancelled thread"
+    );
+    assert!(store.status_snapshot(None).unwrap().attention.is_empty());
+    let totals = store.workspace_stats(&[], 1).unwrap().totals;
+    assert_eq!((totals.threads_open, totals.threads_cancelled), (2, 1));
+
+    // Like a done thread, it still takes notes and labels.
+    post(&mut store, "claude-1", 1, "note", None).unwrap();
+
+    // Cancelling again changes nothing, not even the update time.
+    let before = store.cursor().unwrap();
+    let updated = store.get_thread(BOARD, n(1)).unwrap().thread.updated_at_ms;
+    clock.advance(Duration::from_secs(1));
+    let again = cancel(&mut store, 1, Some("other reason")).unwrap();
+    assert_eq!(again.thread.state, ThreadState::Cancelled);
+    assert_eq!(again.thread.updated_at_ms, updated);
+    assert_eq!(store.cursor().unwrap(), before);
+
+    let reopened = reopen(&mut store, 1).unwrap();
+    assert_eq!(reopened.state, ThreadState::Open);
+    assert_eq!(reopened.updated_at_ms, store.now().utc_ms);
+    let logged = events(&store, "thread.reopened");
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0].payload, json!({ "previous_state": "cancelled" }));
+    assert_eq!(
+        store.status_snapshot(None).unwrap().attention.len(),
+        1,
+        "an unanswered question asks for attention again"
+    );
+
+    let before = store.cursor().unwrap();
+    assert_eq!(reopen(&mut store, 1).unwrap(), reopened);
+    assert_eq!(store.cursor().unwrap(), before);
+    let claimed = store.claim_thread(&ctx("codex-2"), &next).unwrap();
+    assert_eq!(claimed.thread, n(1), "a reopened thread is claimable again");
+}
+
+#[test]
+fn cancel_refuses_a_live_lease_and_expires_a_dead_one_first() {
+    let (clock, mut store) = setup();
+    let held = claim(&mut store, "claude-1", 1);
+    let before = store.cursor().unwrap();
+    let error = cancel(&mut store, 1, None).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::LeaseHeld);
+    assert_eq!(error.details().unwrap()["holder"], "claude-1");
+    assert_eq!(store.cursor().unwrap(), before);
+    renew(&mut store, &held.proof).unwrap();
+
+    clock.advance(Duration::from_secs(TTL_SECS));
+    let cancelled = cancel(&mut store, 1, None).unwrap();
+    assert_eq!(cancelled.thread.state, ThreadState::Cancelled);
+    assert!(cancelled.thread.active_lease.is_none());
+    let expired = cancelled.expired.unwrap();
+    assert_eq!(expired.attempt_id, held.proof.attempt_id);
+    assert_eq!(expired.disposition, AttemptDisposition::Expired);
+    assert!(expired.grant_revoked_at_ms.is_some());
+    let kinds: Vec<_> = cancelled.effects.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, [EffectKind::RunnerStop]);
+
+    let log = store
+        .list_events_since(&EventQuery {
+            kinds: vec!["lease.expired".into(), "thread.cancelled".into()],
+            limit: 10,
+            ..EventQuery::default()
+        })
+        .unwrap();
+    let kinds: Vec<_> = log.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(kinds, ["lease.expired", "thread.cancelled"]);
+    assert_eq!(log[0].payload["cause"], "cancel");
+    assert_eq!(log[1].payload, json!({}), "no reason was given");
+    assert!(store.sweep_expired().unwrap().expired.is_empty());
+
+    // Reopening does not revive the old lease, but its holder can resume the work.
+    reopen(&mut store, 1).unwrap();
+    assert_eq!(
+        renew(&mut store, &held.proof).unwrap_err().code(),
+        ErrorCode::LeaseExpired
+    );
+    let resumed = store
+        .claim_thread(
+            &ctx("claude-1"),
+            &ClaimThread {
+                resume: true,
+                ..claim_input(1, RunnerKind::None)
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        resumed.prior_attempt.unwrap().attempt_id,
+        expired.attempt_id
+    );
+    assert!(resumed.proof.epoch > held.proof.epoch);
+}
+
+#[test]
+fn a_done_thread_cannot_be_cancelled_but_can_be_reopened() {
+    let (_clock, mut store) = setup();
+    let held = claim(&mut store, "claude-1", 1);
+    release(&mut store, &held.proof, true, false);
+    let error = cancel(&mut store, 1, None).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidInput);
+    assert!(error.to_string().contains("thread 1 is done"), "{error}");
+    assert!(events(&store, "thread.cancelled").is_empty());
+
+    assert_eq!(reopen(&mut store, 1).unwrap().state, ThreadState::Open);
+    assert_eq!(
+        events(&store, "thread.reopened")[0].payload,
+        json!({ "previous_state": "done" })
+    );
+    assert!(post(&mut store, "claude-1", 1, "status", Some(&held.proof)).is_err());
+    claim(&mut store, "codex-2", 1);
+}
+
+#[test]
+fn cancel_reasons_are_bounded_and_unknown_threads_are_reported() {
+    let (_clock, mut store) = setup();
+    let too_long = "r".repeat(513);
+    for reason in ["", "   ", "two\nlines", too_long.as_str()] {
+        let error = cancel(&mut store, 1, Some(reason)).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidInput, "{reason:?}: {error}");
+    }
+    assert_eq!(
+        store.get_thread(BOARD, n(1)).unwrap().thread.state,
+        ThreadState::Open
+    );
+    cancel(&mut store, 1, Some(&"r".repeat(512))).unwrap();
+    assert_eq!(
+        cancel(&mut store, 99, None).unwrap_err().code(),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        reopen(&mut store, 99).unwrap_err().code(),
+        ErrorCode::NotFound
+    );
+}
+
+#[test]
+fn reopening_names_the_open_thread_that_took_over_the_external_key() {
+    let (_clock, mut store) = setup();
+    let week = keyed("Weekly", "maint/weekly");
+    let first = store.create_thread(&ctx("human"), &week).unwrap().thread;
+    cancel(&mut store, first.number.get(), None).unwrap();
+    let second = store.create_thread(&ctx("human"), &week).unwrap().thread;
+
+    let before = store.cursor().unwrap();
+    let error = reopen(&mut store, first.number.get()).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::AlreadyExists);
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("thread {} is already open", second.number)),
+        "{error}"
+    );
+    assert_eq!(
+        error.details().unwrap(),
+        json!({
+            "thread": first.number,
+            "holder": second.number,
+            "external_key": "maint/weekly",
+        })
+    );
+    assert_eq!(store.cursor().unwrap(), before);
+
+    // Once the newer thread is closed, the key is free and the older one can come back.
+    cancel(&mut store, second.number.get(), None).unwrap();
+    reopen(&mut store, first.number.get()).unwrap();
+    let existing = store.create_thread(&ctx("human"), &week).unwrap();
+    assert!(!existing.created);
+    assert_eq!(existing.thread.number, first.number);
+}
+
+#[test]
+fn cancel_and_reopen_retries_replay_the_saved_result() {
+    let (_clock, mut store) = setup();
+    let input = CancelThread {
+        board: BOARD.into(),
+        thread: n(1),
+        reason: Some("stale".into()),
+    };
+    let cancelled = store
+        .cancel_thread(&ctx_req("human", "cancel-1"), &input)
+        .unwrap();
+    let target = ReopenThread {
+        board: BOARD.into(),
+        thread: n(1),
+    };
+    let reopened = store
+        .reopen_thread(&ctx_req("human", "reopen-1"), &target)
+        .unwrap();
+    let before = store.cursor().unwrap();
+
+    // The late retry reports its own result and does not cancel the reopened thread.
+    let replay = store
+        .cancel_thread(&ctx_req("human", "cancel-1"), &input)
+        .unwrap();
+    assert_eq!(replay, cancelled);
+    assert_eq!(
+        store.get_thread(BOARD, n(1)).unwrap().thread.state,
+        ThreadState::Open
+    );
+    cancel(&mut store, 1, None).unwrap();
+    let replay = store
+        .reopen_thread(&ctx_req("human", "reopen-1"), &target)
+        .unwrap();
+    assert_eq!(replay, reopened);
+    assert_eq!(
+        store.get_thread(BOARD, n(1)).unwrap().thread.state,
+        ThreadState::Cancelled
+    );
+    assert_eq!(
+        store.cursor().unwrap().get(),
+        before.get().checked_add(1).unwrap(),
+        "only the plain cancel wrote an event"
+    );
+
+    let changed = CancelThread {
+        reason: None,
+        ..input
+    };
+    let conflict = store.cancel_thread(&ctx_req("human", "cancel-1"), &changed);
+    assert_eq!(conflict.unwrap_err().code(), ErrorCode::RequestConflict);
+    let conflict = store.reopen_thread(&ctx_req("human", "cancel-1"), &target);
+    assert_eq!(conflict.unwrap_err().code(), ErrorCode::RequestConflict);
 }

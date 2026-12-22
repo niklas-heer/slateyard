@@ -99,6 +99,7 @@ Thread lifecycle state is `open`, `done`, or `cancelled`. "Claimed" is derived f
   - Starting credentialed commands for the attempt (0.3)
 - **Unguarded writes** do not require a lease proof and never extend a lease deadline:
   - Human replies (`note`), answers to `question` cards, and daemon or hook system cards (such as `policy_denied` or expiry notices).
+  - Labels, cancelling a thread, and reopening one. Any named actor may do these, but a cancel never overrides a live lease.
 - Posting an eligible progress card with a live `lease_proof` commits the card, renews the lease deadline from `now`, and writes both events in one SQLite transaction. A stale proof fails with `lease_expired` or `lease_stale`. A duplicate `client_request_id` returns the saved receipt without renewing again.
 
 ### Transitions
@@ -106,7 +107,11 @@ Thread lifecycle state is `open`, `done`, or `cancelled`. "Claimed" is derived f
 1. **Claim (`claim <thread>` or `claim --next`):** Requires an explicit actor name (`--agent` or `SLATEYARD_AGENT`; never defaults silently to `$USER`). Inside one write transaction, if the thread holds an expired attempt, run the shared expiry transition first. Then increment `last_epoch`, generate a new ULID `attempt_id`, insert the active attempt and grant, record worktree/runner intents, and emit `lease.claimed`.
 2. **Renew (`renew` or progress post with live proof):** Check the proof and `now < deadline` under the write lock, then extend `deadline` from `now` within the TTL cap. An expired attempt cannot renew and must claim again.
 3. **Release or complete (`release` / `release --done`):** Verify the live proof, clear `current_attempt_id`, revoke the attempt's grant, mark the attempt `released` or `completed` (setting thread state to `done` on `--done`), and enqueue runner stop (unless `--keep-session` is passed for inspection). A voluntary release of a `t3` attempt, with or without `--done`, never enqueues a stop: the holder proved it is letting go, so there is nothing to tell its thread.
-4. **Unified expiry transition:** Both the periodic expiry sweep and an inline takeover inside `claim` execute the exact same atomic transition: mark the attempt `expired`, clear `current_attempt_id`, revoke its grant, emit `lease.expired`, and enqueue runner-stop and hook jobs. Takeover can never bypass cleanup.
+4. **Unified expiry transition:** The periodic expiry sweep and the inline expiry inside `claim` and `cancel` execute the exact same atomic transition: mark the attempt `expired`, clear `current_attempt_id`, revoke its grant, emit `lease.expired` (whose `cause` is `sweep`, `takeover`, or `cancel`), and enqueue runner-stop and hook jobs. Neither a takeover nor a cancel can bypass cleanup.
+5. **Cancel (`CancelThread`):** Moves an `open` thread to `cancelled` and emits `thread.cancelled`, with the trimmed `reason` (1 to 512 bytes, one line) in the payload when one is given. A live lease refuses the cancel with `lease_held`. If the lease is dead but not swept yet, run the shared expiry transition first. Cancelling a cancelled thread succeeds without an event, and cancelling a done thread fails with `invalid_input`.
+6. **Reopen (`ReopenThread`):** Moves a `done` or `cancelled` thread back to `open` and emits `thread.reopened` with the `previous_state`. Earlier attempts stay closed, so the next claim gets a new epoch. Reopening an open thread succeeds without an event. If another open thread on the board has taken over the external key, the reopen fails with `already_exists` and names that thread.
+
+A cancelled thread behaves like a done one everywhere else: it cannot be claimed, its questions and policy denials leave Attention, its external key is free, and it still accepts notes and labels. Reopening brings unanswered questions and policy denials back into Attention.
 
 ### Clock Continuity and Suspend
 

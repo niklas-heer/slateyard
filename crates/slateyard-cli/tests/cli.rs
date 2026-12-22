@@ -597,6 +597,9 @@ fn usage_errors_exit_2_without_contacting_the_daemon() {
         &["post", "42", "note", "hi", "--data", "{}"],
         &["post", "42", "note", "--data", "{"],
         &["post", "42", "note", "hi", "--proof", "{}", "--no-proof"],
+        &["thread", "cancel"],
+        &["thread", "cancel", "0"],
+        &["thread", "reopen"],
         &["renew", "42"],
         &["release"],
         &["status", "--all", "--board", "x"],
@@ -753,6 +756,112 @@ fn thread_new_prints_only_the_number_and_json_prints_the_response() {
         requests[2].request,
         Request::LabelThread { add: true, .. }
     ));
+}
+
+#[test]
+fn thread_cancel_and_reopen_print_one_line_and_json_prints_the_response() {
+    let reply = |state| {
+        let mut changed = thread(3, "Fix 2 vulnerable\u{1b} dependencies");
+        changed.state = state;
+        Ok(Response::Thread {
+            thread: changed,
+            created: None,
+        })
+    };
+    let sandbox = Sandbox::configured(vec![
+        reply(ThreadState::Cancelled),
+        reply(ThreadState::Open),
+        reply(ThreadState::Cancelled),
+        reply(ThreadState::Open),
+    ]);
+    let cancelled = sandbox
+        .run(&[
+            "thread",
+            "cancel",
+            "3",
+            "--reason",
+            "No longer needed",
+            "--agent",
+            "claude-1",
+            "--request-id",
+            "cancel-3",
+        ])
+        .ok();
+    assert_eq!(
+        cancelled.stdout,
+        "cancelled #3 Fix 2 vulnerable\\u{1b} dependencies\n"
+    );
+    let reopened = sandbox
+        .run(&["thread", "reopen", "3", "--agent", "claude-1"])
+        .ok();
+    assert_eq!(
+        reopened.stdout,
+        "reopened #3 Fix 2 vulnerable\\u{1b} dependencies\n"
+    );
+    let json = sandbox
+        .run(&["thread", "cancel", "3", "--board", "web", "--json"])
+        .ok()
+        .json();
+    assert_eq!(json["kind"], "thread");
+    assert_eq!(json["thread"]["state"], "cancelled");
+    let json = sandbox
+        .run(&["thread", "reopen", "3", "--json"])
+        .ok()
+        .json();
+    assert_eq!(json["kind"], "thread");
+    assert_eq!(json["thread"]["state"], "open");
+
+    let requests = sandbox.requests();
+    assert_eq!(requests[0].actor.as_deref(), Some("claude-1"));
+    assert_eq!(
+        requests[0]
+            .request_id
+            .as_ref()
+            .map(slateyard_model::RequestId::as_str),
+        Some("cancel-3")
+    );
+    assert_eq!(
+        requests[0].request,
+        Request::CancelThread {
+            board: "app".to_owned(),
+            thread: number(3),
+            reason: Some("No longer needed".to_owned()),
+        }
+    );
+    assert_eq!(requests[1].actor.as_deref(), Some("claude-1"));
+    assert_eq!(
+        requests[1].request,
+        Request::ReopenThread {
+            board: "app".to_owned(),
+            thread: number(3),
+        }
+    );
+    assert_eq!(
+        requests[2].request,
+        Request::CancelThread {
+            board: "web".to_owned(),
+            thread: number(3),
+            reason: None,
+        }
+    );
+}
+
+#[test]
+fn thread_cancel_exits_3_while_the_lease_is_held() {
+    let sandbox = Sandbox::configured(vec![Err(ApiError::new(
+        ErrorCode::LeaseHeld,
+        "thread 3 is held",
+    )
+    .with_details(json!({"actor": "codex-2"})))]);
+    let run = sandbox
+        .run(&["thread", "cancel", "3", "--agent", "claude-1", "--json"])
+        .exits(3);
+    assert!(run.stdout.is_empty(), "{run:?}");
+    assert_eq!(
+        run.error_json(),
+        json!({"code": "lease_held", "message": "thread 3 is held", "details": {"actor": "codex-2"}})
+    );
+    assert_eq!(sandbox.requests().len(), 1);
 }
 
 #[test]

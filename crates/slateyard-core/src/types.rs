@@ -230,6 +230,37 @@ pub struct LabelThread {
     pub add: bool,
 }
 
+/// Close an open thread as cancelled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelThread {
+    /// Board name.
+    pub board: String,
+    /// Thread number.
+    pub thread: ThreadNumber,
+    /// Why the thread is cancelled, recorded in the `thread.cancelled` event.
+    pub reason: Option<String>,
+}
+
+/// Result of cancelling a thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cancelled {
+    /// The cancelled thread.
+    pub thread: Thread,
+    /// Dead attempt that the cancellation expired inline first.
+    pub expired: Option<LeaseAttempt>,
+    /// Runner stop persisted by that expiry.
+    pub effects: Vec<EffectIntent>,
+}
+
+/// Open a done or cancelled thread again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReopenThread {
+    /// Board name.
+    pub board: String,
+    /// Thread number.
+    pub thread: ThreadNumber,
+}
+
 /// Post a typed card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostCard {

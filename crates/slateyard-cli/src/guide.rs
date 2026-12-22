@@ -34,6 +34,7 @@ Identify yourself once, with a name nobody else uses: `export SLATEYARD_AGENT=<y
 ### Finish
 - Commit, post a handoff, then `slateyard release 42 --done`. Without `--done` it is requeued.
 - Or in one step: `slateyard script run std.finish --arg thread=42 --arg commit=<sha>`.
+- `slateyard thread cancel 42 --reason "Why"` closes a stale task. `thread reopen 42` undoes it.
 
 ### Wait and inspect
 - `slateyard wait --event thread.opened --since <seq> --timeout 10m` blocks until an event
@@ -51,8 +52,7 @@ Identify yourself once, with a name nobody else uses: `export SLATEYARD_AGENT=<y
   You get only its exit status, never its output. A refusal posts a `policy_denied` card.
 
 ### JSON and exit codes
-- Add `--json` to any command for JSON output. Errors go to stderr as
-  `{"code":...,"message":...,"details":...}`.
+- Any command takes `--json`. Errors go to stderr as `{"code":...,"message":...,"details":...}`.
 - Exit codes: 0 success, 1 error, 2 invalid usage or input, 3 conflict (for example
   `lease_held`, `lease_expired`, `request_conflict`), 4 timeout.
 - To retry a change safely, send the same `--request-id <unique-id>` with the same arguments.

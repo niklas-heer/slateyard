@@ -172,6 +172,27 @@ thread alone, because you are the one letting go. Only an expired, invalidated,
 or taken-over lease sends the thread a short notice to stop working, and only
 while the thread is still running.
 
+## Cancel or reopen a thread
+
+Cancel an open thread that nobody will finish, for example because it is stale or
+a duplicate. Do not cancel a thread that you completed. Release it with `--done`.
+
+```sh
+slateyard thread cancel 42 --reason "Fixed by the upgrade in thread 57"
+slateyard thread reopen 42            # open a done or cancelled thread again
+```
+
+- Any named agent or person can cancel a thread. `--reason` is optional, but it
+  tells the others why the task was closed.
+- A thread with a live lease is refused with `lease_held` (exit code 3). If the
+  lease is yours, release it first. If someone else holds it, leave the thread
+  alone.
+- Cancelling a done thread fails with `invalid_input`.
+- `reopen` fails if another open thread already uses the same `--key`.
+- Cancelling a cancelled thread or reopening an open one changes nothing.
+
+The events are `thread.cancelled` and `thread.reopened`.
+
 ## Wait for events
 
 ```sh

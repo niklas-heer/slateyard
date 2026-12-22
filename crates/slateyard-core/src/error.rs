@@ -82,6 +82,18 @@ pub enum CoreError {
         /// Conflicting key.
         key: String,
     },
+    /// Reopening a thread would leave two open threads with the same external key.
+    #[error(
+        "cannot reopen thread {thread}: thread {holder} is already open with the external key `{key}`"
+    )]
+    ExternalKeyInUse {
+        /// Thread that was to be reopened.
+        thread: ThreadNumber,
+        /// Open thread that carries the key now.
+        holder: ThreadNumber,
+        /// Shared external key.
+        key: String,
+    },
     /// The database is busy or locked by another writer.
     #[error("database unavailable: {0}")]
     Busy(String),
@@ -115,7 +127,7 @@ impl CoreError {
             Self::LeaseExpired { .. } => ErrorCode::LeaseExpired,
             Self::LeaseStale { .. } => ErrorCode::LeaseStale,
             Self::RequestConflict { .. } | Self::Conflict(_) => ErrorCode::RequestConflict,
-            Self::AlreadyExists { .. } => ErrorCode::AlreadyExists,
+            Self::AlreadyExists { .. } | Self::ExternalKeyInUse { .. } => ErrorCode::AlreadyExists,
             Self::Busy(_) => ErrorCode::Unavailable,
             Self::PermissionDenied(_) => ErrorCode::PermissionDenied,
             Self::Io(_) => ErrorCode::Io,
@@ -130,6 +142,11 @@ impl CoreError {
             Self::NotFound { entity, key } | Self::AlreadyExists { entity, key } => {
                 Some(json!({ "entity": entity, "key": key }))
             }
+            Self::ExternalKeyInUse {
+                thread,
+                holder,
+                key,
+            } => Some(json!({ "thread": thread, "holder": holder, "external_key": key })),
             Self::SchemaValidation { card_type, errors } => {
                 Some(json!({ "card_type": card_type, "errors": errors }))
             }

@@ -9,7 +9,7 @@ use slateyard_model::{
 
 use super::BoardStore;
 use super::boards::{validate_label, validate_name};
-use super::leases::{renew_in_tx, verify_live_proof};
+use super::leases::{expire_if_dead, renew_in_tx, verify_live_proof};
 use super::rows::{
     NewEvent, THREAD_COLUMNS, THREAD_FROM, ThreadRow, TxEnv, board_by_name, build_thread,
     current_cursor, find_channel, insert_event, query_attempts, resolve_schema, thread_cards,
@@ -18,11 +18,23 @@ use super::rows::{
 use crate::error::{CoreError, CoreResult};
 use crate::schemas::validate_payload;
 use crate::types::{
-    CardPosted, CreateThread, CreateThreadResult, LabelThread, PostCard, ThreadDetail,
-    ThreadFilter, ThreadList, WriteContext,
+    CancelThread, Cancelled, CardPosted, CreateThread, CreateThreadResult, LabelThread, PostCard,
+    ReopenThread, ThreadDetail, ThreadFilter, ThreadList, WriteContext,
 };
 
 const MAX_TITLE_BYTES: usize = 512;
+
+/// Trim a one-line text (a thread title or a cancel reason) and check it: 1–512 bytes
+/// without control characters.
+fn one_line<'a>(what: &str, text: &'a str) -> CoreResult<&'a str> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_TITLE_BYTES || text.chars().any(char::is_control) {
+        return Err(CoreError::invalid(format!(
+            "{what} must be 1-{MAX_TITLE_BYTES} bytes without control characters"
+        )));
+    }
+    Ok(text)
+}
 
 fn add_label(
     tx: &Transaction<'_>,
@@ -229,6 +241,97 @@ fn open_thread_by_key(
     .transpose()
 }
 
+/// Set a thread's lifecycle state and return the updated thread.
+fn set_state(
+    tx: &Transaction<'_>,
+    env: &TxEnv<'_>,
+    row: &ThreadRow,
+    state: ThreadState,
+) -> CoreResult<Thread> {
+    tx.execute(
+        "UPDATE threads SET state = ?2, updated_at_ms = ?3 WHERE id = ?1",
+        params![row.id.as_str(), state.as_str(), env.now.utc_ms],
+    )?;
+    build_thread(tx, &thread_row(tx, &row.board_id, row.number)?, &env.now)
+}
+
+/// Body of [`BoardStore::cancel_thread`] inside the write transaction.
+fn cancel_in_tx(
+    tx: &Transaction<'_>,
+    env: &TxEnv<'_>,
+    input: &CancelThread,
+    reason: Option<&str>,
+) -> CoreResult<Cancelled> {
+    let board = board_by_name(tx, &input.board)?;
+    let row = thread_row(tx, &board.id, input.thread)?;
+    match row.state {
+        ThreadState::Open => {}
+        ThreadState::Cancelled => {
+            return Ok(Cancelled {
+                thread: build_thread(tx, &row, &env.now)?,
+                expired: None,
+                effects: Vec::new(),
+            });
+        }
+        ThreadState::Done => {
+            return Err(CoreError::invalid(format!(
+                "thread {} is {}; only open threads can be cancelled",
+                row.number,
+                row.state.as_str()
+            )));
+        }
+    }
+    let (expired, effects) = expire_if_dead(tx, env, &row, "cancel")?.unzip();
+    let thread = set_state(tx, env, &row, ThreadState::Cancelled)?;
+    insert_event(
+        tx,
+        &env.now,
+        &NewEvent::thread(
+            "thread.cancelled",
+            &row,
+            env.actor,
+            row.id.as_str(),
+            reason.map_or_else(|| json!({}), |reason| json!({ "reason": reason })),
+        ),
+    )?;
+    Ok(Cancelled {
+        thread,
+        expired,
+        effects: effects.unwrap_or_default(),
+    })
+}
+
+/// Body of [`BoardStore::reopen_thread`] inside the write transaction.
+fn reopen_in_tx(tx: &Transaction<'_>, env: &TxEnv<'_>, input: &ReopenThread) -> CoreResult<Thread> {
+    let board = board_by_name(tx, &input.board)?;
+    let row = thread_row(tx, &board.id, input.thread)?;
+    if row.state == ThreadState::Open {
+        return build_thread(tx, &row, &env.now);
+    }
+    if let Some(key) = &row.external_key
+        && let Some(holder) = open_thread_by_key(tx, &board.id, key)?
+    {
+        return Err(CoreError::ExternalKeyInUse {
+            thread: row.number,
+            holder: holder.number,
+            key: key.clone(),
+        });
+    }
+    let thread = set_state(tx, env, &row, ThreadState::Open)?;
+    insert_event(
+        tx,
+        &env.now,
+        &NewEvent::thread(
+            "thread.reopened",
+            &row,
+            env.actor,
+            row.id.as_str(),
+            json!({ "previous_state": row.state }),
+        ),
+    )?;
+    Ok(thread)
+}
+
 impl BoardStore {
     /// Open a new thread in a channel with the next board-local number.
     ///
@@ -246,13 +349,7 @@ impl BoardStore {
         ctx: &WriteContext,
         input: &CreateThread,
     ) -> CoreResult<CreateThreadResult> {
-        let title = input.title.trim();
-        if title.is_empty() || title.len() > MAX_TITLE_BYTES || title.chars().any(char::is_control)
-        {
-            return Err(CoreError::invalid(format!(
-                "thread title must be 1-{MAX_TITLE_BYTES} bytes without control characters"
-            )));
-        }
+        let title = one_line("thread title", &input.title)?;
         for label in &input.labels {
             validate_label(label)?;
         }
@@ -371,6 +468,49 @@ impl BoardStore {
         validate_label(&input.label)?;
         self.write(ctx, "label_thread", input, |tx, env| {
             label_in_tx(tx, env, input)
+        })
+    }
+
+    /// Close an open thread as cancelled (unguarded).
+    ///
+    /// If the thread holds a dead attempt, the unified expiry transition runs first in the
+    /// same transaction. Emits `thread.cancelled`, with the trimmed reason when one is given.
+    /// Cancelling a cancelled thread succeeds without writing anything.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::LeaseHeld`] while an attempt is live, [`CoreError::NotFound`] for
+    /// an unknown board or thread, and [`CoreError::InvalidInput`] for a done thread or an
+    /// invalid reason.
+    pub fn cancel_thread(
+        &mut self,
+        ctx: &WriteContext,
+        input: &CancelThread,
+    ) -> CoreResult<Cancelled> {
+        let reason = input
+            .reason
+            .as_deref()
+            .map(|reason| one_line("cancel reason", reason))
+            .transpose()?;
+        self.write(ctx, "cancel_thread", input, |tx, env| {
+            cancel_in_tx(tx, env, input, reason)
+        })
+    }
+
+    /// Open a done or cancelled thread again (unguarded), so it can be claimed.
+    ///
+    /// Emits `thread.reopened` with the previous state. Reopening an open thread succeeds
+    /// without writing anything.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::NotFound`] for an unknown board or thread and
+    /// [`CoreError::ExternalKeyInUse`] if another open thread carries the same external key.
+    pub fn reopen_thread(
+        &mut self,
+        ctx: &WriteContext,
+        input: &ReopenThread,
+    ) -> CoreResult<Thread> {
+        self.write(ctx, "reopen_thread", input, |tx, env| {
+            reopen_in_tx(tx, env, input)
         })
     }
 

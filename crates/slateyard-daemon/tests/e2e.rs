@@ -1064,3 +1064,120 @@ fn runner_stop_without_a_session_handle_stops_the_deterministic_session() {
     assert_session_stopped(&harness.tmux(), &live);
     harness.stop_daemon();
 }
+
+#[test]
+fn cancel_and_reopen_through_the_client() {
+    let mut harness = Harness::new();
+    harness.spawn_daemon();
+    let client = harness.client().with_actor(Some("human".to_owned()));
+    client
+        .init_board(InitBoardParams {
+            name: "tidy".to_owned(),
+            repo_root: None,
+            git_common_dir: None,
+            default_channel: None,
+        })
+        .expect("board");
+    let first = thread_number(1);
+    client
+        .create_thread("tidy", "general", "Stale idea", Vec::new())
+        .expect("thread");
+    let since = client.ping().expect("ping").cursor;
+    let wait = |kind: &str| {
+        client
+            .wait_event(WaitParams {
+                board: Some("tidy".to_owned()),
+                channel: None,
+                kinds: vec![kind.to_owned()],
+                since: Some(since),
+                timeout_ms: 10_000,
+            })
+            .expect("event")
+    };
+
+    // A live lease blocks the cancel; releasing it does not.
+    let claimed = client
+        .claim_thread(claim("tidy", 1, "claude-1", RunnerKind::None, false))
+        .expect("claim");
+    let held = client
+        .cancel_thread("tidy", first, None)
+        .expect_err("a held thread cannot be cancelled");
+    assert_eq!(api_code(&held), ErrorCode::LeaseHeld);
+    harness
+        .client()
+        .release_lease("tidy", first, claimed.proof, false, false)
+        .expect("release");
+
+    let keyed = client
+        .clone()
+        .with_request_id(Some(RequestId::new("cancel-1").expect("request id")));
+    let cancelled = keyed
+        .cancel_thread("tidy", first, Some("superseded"))
+        .expect("cancel");
+    assert_eq!(cancelled.state, ThreadState::Cancelled);
+    let event = wait("thread.cancelled");
+    assert_eq!(event.actor, "human");
+    assert_eq!(event.payload, json!({ "reason": "superseded" }));
+    let refused = client
+        .claim_thread(claim("tidy", 1, "claude-1", RunnerKind::None, false))
+        .expect_err("a cancelled thread cannot be claimed");
+    assert_eq!(api_code(&refused), ErrorCode::InvalidInput);
+
+    let reopened = client.reopen_thread("tidy", first).expect("reopen");
+    assert_eq!(reopened.state, ThreadState::Open);
+    assert_eq!(
+        wait("thread.reopened").payload,
+        json!({ "previous_state": "cancelled" })
+    );
+    // A late retry of the cancel replays its answer without closing the thread again.
+    let replay = keyed
+        .cancel_thread("tidy", first, Some("superseded"))
+        .expect("retry");
+    assert_eq!(replay, cancelled);
+    client
+        .claim_thread(claim("tidy", 1, "claude-1", RunnerKind::None, false))
+        .expect("a reopened thread can be claimed");
+    harness.stop_daemon();
+}
+
+#[test]
+fn cancelling_before_the_sweep_stops_the_expired_runner() {
+    if !tmux_available() {
+        return;
+    }
+    let mut harness = Harness::new();
+    // Keep the sweep out of the way, so the cancel itself has to expire the lease.
+    harness.sweep_interval_ms = 600_000;
+    harness.spawn_daemon();
+    let client = harness.client();
+    client
+        .init_board(InitBoardParams {
+            name: "tidy".to_owned(),
+            repo_root: None,
+            git_common_dir: None,
+            default_channel: None,
+        })
+        .expect("board");
+    client
+        .create_thread("tidy", "general", "Abandoned", Vec::new())
+        .expect("thread");
+    let claimed = client
+        .claim_thread(claim("tidy", 1, "claude-1", RunnerKind::Tmux, false))
+        .expect("claim");
+    let session = claimed.session.expect("tmux session");
+    assert_eq!(harness.tmux().observe(&session), SessionState::Alive);
+    let expired = rusqlite::Connection::open(&harness.db)
+        .expect("open database")
+        .execute("UPDATE lease_attempts SET deadline_ns = 0", [])
+        .expect("expire the lease");
+    assert_eq!(expired, 1);
+
+    let cancelled = client
+        .cancel_thread("tidy", thread_number(1), None)
+        .expect("cancel");
+    assert_eq!(cancelled.state, ThreadState::Cancelled);
+    assert_session_stopped(&harness.tmux(), &session);
+    let detail = client.get_thread("tidy", thread_number(1)).expect("thread");
+    assert_eq!(detail.attempts[0].disposition, AttemptDisposition::Expired);
+    harness.stop_daemon();
+}

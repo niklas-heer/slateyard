@@ -10,7 +10,7 @@ use slateyard_client::SlateyardClient;
 use slateyard_client::paths::REPO_CONFIG_FILE;
 use slateyard_model::{
     AttachSpec, ErrorCode, EventSeq, LatchrunExecResult, LeaseProof, PROGRESS_CARD_TYPES,
-    RunnerOptions, ScheduleMode, ScriptKind, ThreadNumber,
+    RunnerOptions, ScheduleMode, ScriptKind, Thread, ThreadNumber,
 };
 
 use crate::cli::{
@@ -689,6 +689,20 @@ fn thread(context: &Context, command: ThreadCommand) -> Result<Outcome, CliError
         }),
         ThreadCommand::Label { thread, label } => set_label(context, thread, label, true),
         ThreadCommand::Unlabel { thread, label } => set_label(context, thread, label, false),
+        ThreadCommand::Cancel { thread, reason } => change_thread(
+            context,
+            |board| Request::CancelThread {
+                board,
+                thread,
+                reason,
+            },
+            |thread| output::thread_change_text("cancelled", thread),
+        ),
+        ThreadCommand::Reopen { thread } => change_thread(
+            context,
+            |board| Request::ReopenThread { board, thread },
+            |thread| output::thread_change_text("reopened", thread),
+        ),
     }
 }
 
@@ -698,18 +712,31 @@ fn set_label(
     label: String,
     add: bool,
 ) -> Result<Outcome, CliError> {
+    change_thread(
+        context,
+        |board| Request::LabelThread {
+            board,
+            thread,
+            label,
+            add,
+        },
+        output::labels_text,
+    )
+}
+
+/// Send a change to an existing thread and confirm it with `text`.
+fn change_thread(
+    context: &Context,
+    build: impl FnOnce(String) -> Request,
+    text: impl FnOnce(&Thread) -> String,
+) -> Result<Outcome, CliError> {
     let client = context.client(context.explicit_agent()?);
     let board = context.board(&client, None)?;
-    let response = client.call(Request::LabelThread {
-        board,
-        thread,
-        label,
-        add,
-    })?;
+    let response = client.call(build(board))?;
     match &response {
-        // `thread new` shares this response and prints only the number, so spell out the labels.
+        // `thread new` shares this response and prints only the number, so say what changed.
         Response::Thread { thread, .. } if !context.global.json => {
-            Ok(Outcome::success(output::labels_text(thread)))
+            Ok(Outcome::success(text(thread)))
         }
         _ => render(context, &response),
     }

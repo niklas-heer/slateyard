@@ -672,6 +672,11 @@ pub fn labels_text(thread: &Thread) -> String {
     format!("thread {} labels: {labels}", thread.number)
 }
 
+/// Confirmation after cancelling or reopening a thread.
+pub fn thread_change_text(change: &str, thread: &Thread) -> String {
+    format!("{change} #{} {}", thread.number, clean(&thread.title))
+}
+
 fn boards_text(boards: &[Board]) -> String {
     let rows: Vec<_> = boards
         .iter()

@@ -7,7 +7,7 @@
     reason = "fixture builders and mock daemon helpers outside #[test] functions should fail loudly"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -34,12 +34,13 @@ use slateyard_ui::activity::{
 };
 use slateyard_ui::automations::{StarterStatus, doc_summary};
 use slateyard_ui::cards::{self, CardView};
+use slateyard_ui::format::event_summary;
 use slateyard_ui::lease::Urgency;
 use slateyard_ui::state::{
     ActivityFilter, ClaimFilter, Connection, GroupBy, KpiSummary, MAX_TOASTS, NewThreadDraft,
     NewThreadRequest, ProjectIndicator, Reaction, ReplyAction, SnapshotRequest, StateFilter, Tab,
-    ThreadRef, UiState, attention_key, default_channel, load_snapshot, open_new_thread,
-    parse_labels,
+    ThreadAction, ThreadRef, UiState, attention_key, default_channel, load_snapshot,
+    open_new_thread, parse_labels,
 };
 
 const PING_CURSOR: u64 = 40;
@@ -497,11 +498,84 @@ struct Mock {
     requests: Mutex<Vec<Request>>,
     /// Attention items added after the fixture ones.
     extra_attention: Mutex<Vec<AttentionItem>>,
+    /// Lifecycle states changed by cancel and reopen requests.
+    states: Mutex<BTreeMap<ThreadRef, ThreadState>>,
     /// Make `workspace_stats` fail, like a daemon without statistics.
     no_stats: std::sync::atomic::AtomicBool,
 }
 
 impl Mock {
+    /// The fixture threads with every cancel and reopen applied.
+    fn threads(&self) -> Vec<FleetThread> {
+        let states = self.states.lock().unwrap();
+        let mut threads = fleet_threads();
+        for item in &mut threads {
+            if let Some(state) = states.get(&ThreadRef::new(&item.board, item.thread.number)) {
+                item.thread.state = *state;
+            }
+        }
+        drop(states);
+        threads
+    }
+
+    /// Move a thread to `to` under the daemon's rules: a live lease or a done thread refuses
+    /// a cancel, and a change logs an event.
+    fn change_state(
+        &self,
+        board: &str,
+        number: ThreadNumber,
+        to: ThreadState,
+    ) -> Result<Response, ApiError> {
+        let mut thread = self
+            .threads()
+            .into_iter()
+            .find(|item| item.board == board && item.thread.number == number)
+            .map(|item| item.thread)
+            .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "no such thread"))?;
+        if to == ThreadState::Cancelled {
+            if thread.active_lease.is_some() {
+                return Err(ApiError::new(
+                    ErrorCode::LeaseHeld,
+                    "thread has a live lease",
+                ));
+            }
+            if thread.state == ThreadState::Done {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidInput,
+                    "thread is already done",
+                ));
+            }
+        }
+        if thread.state != to {
+            let kind = if to == ThreadState::Cancelled {
+                "thread.cancelled"
+            } else {
+                "thread.reopened"
+            };
+            let mut log = self.events.lock().unwrap();
+            let seq = log
+                .last()
+                .map_or(0, |event| event.event.seq.get())
+                .checked_add(1)
+                .unwrap();
+            let mut event = fleet_event(seq, Some(board), kind, Some(number.get()));
+            if to == ThreadState::Open {
+                event.event.payload = json!({ "previous_state": thread.state.as_str() });
+            }
+            log.push(event);
+            drop(log);
+            self.states
+                .lock()
+                .unwrap()
+                .insert(ThreadRef::new(board, number), to);
+            thread.state = to;
+        }
+        Ok(Response::Thread {
+            thread,
+            created: None,
+        })
+    }
+
     fn events_requests(&self) -> Vec<(Option<u64>, Option<u32>)> {
         self.requests
             .lock()
@@ -549,12 +623,14 @@ fn list_events(
 
 /// Fleet threads filtered by state and project before the limit, as the daemon does.
 fn list_fleet_threads(
+    mock: &Mock,
     state: Option<ThreadState>,
     boards: &[String],
     limit: Option<u32>,
     cursor: EventSeq,
 ) -> Response {
-    let matching: Vec<FleetThread> = fleet_threads()
+    let matching: Vec<FleetThread> = mock
+        .threads()
         .into_iter()
         .filter(|item| state.is_none_or(|state| item.thread.state == state))
         .filter(|item| boards.is_empty() || boards.contains(&item.board))
@@ -659,7 +735,7 @@ fn respond(mock: &Mock, request: &Request) -> Result<Response, ApiError> {
             state,
             boards,
             limit,
-        } => Ok(list_fleet_threads(*state, boards, *limit, cursor)),
+        } => Ok(list_fleet_threads(mock, *state, boards, *limit, cursor)),
         Request::Status { .. } => Ok(status_response(mock, cursor)),
         Request::WorkspaceStats { .. }
             if mock.no_stats.load(std::sync::atomic::Ordering::SeqCst) =>
@@ -670,7 +746,14 @@ fn respond(mock: &Mock, request: &Request) -> Result<Response, ApiError> {
             ))
         }
         Request::WorkspaceStats { boards, days } => Ok(stats_response(boards, *days)),
-        Request::GetThread { board, thread, .. } => fleet_threads()
+        Request::CancelThread { board, thread, .. } => {
+            mock.change_state(board, *thread, ThreadState::Cancelled)
+        }
+        Request::ReopenThread { board, thread } => {
+            mock.change_state(board, *thread, ThreadState::Open)
+        }
+        Request::GetThread { board, thread, .. } => mock
+            .threads()
             .into_iter()
             .find(|item| &item.board == board && item.thread.number == *thread)
             .map(|item| Response::ThreadDetail {
@@ -2025,6 +2108,123 @@ fn opening_a_new_thread_resolves_a_blank_channel() {
             "channels ghost",
         ],
         "a named channel skips the lookup, and no project means no thread"
+    );
+}
+
+/// Open `target` in the Thread view and return the loaded thread.
+fn opened(loaded: &mut Loaded, target: &ThreadRef) -> Thread {
+    loaded.state.open_thread(&target.board, target.number);
+    loaded.refresh();
+    loaded.state.selected_detail().unwrap().thread.clone()
+}
+
+#[test]
+fn the_thread_view_offers_the_action_that_fits_the_thread() {
+    let mut loaded = loaded(None);
+    for (target, action, blocked) in [
+        (thread_ref("alpha", 3), ThreadAction::Cancel, None),
+        (
+            thread_ref("beta", 7),
+            ThreadAction::Cancel,
+            Some("claude-1 holds the lease; cancel once it is released or expires"),
+        ),
+        (thread_ref("beta", 9), ThreadAction::Reopen, None),
+        (thread_ref("beta", 10), ThreadAction::Reopen, None),
+    ] {
+        let thread = opened(&mut loaded, &target);
+        let offered = ThreadAction::for_state(thread.state);
+        assert_eq!(offered, action, "{}", target.label());
+        assert_eq!(
+            offered.blocked(&thread).as_deref(),
+            blocked,
+            "{}",
+            target.label()
+        );
+    }
+}
+
+#[test]
+fn cancelling_and_reopening_a_thread_updates_every_view() {
+    let mut loaded = loaded(None);
+    let target = thread_ref("alpha", 3);
+    opened(&mut loaded, &target);
+    loaded.sync_activity();
+    let open_before = loaded.state.open_thread_count();
+
+    let result = ThreadAction::Cancel.run(&loaded.client, &target);
+    assert_eq!(
+        ThreadAction::Cancel.notice(&target, &result),
+        "Cancelled alpha#3."
+    );
+    loaded.refresh();
+    loaded.sync_activity();
+    let thread = loaded.state.selected_detail().unwrap().thread.clone();
+    assert_eq!(thread.state, ThreadState::Cancelled);
+    assert_eq!(ThreadAction::for_state(thread.state), ThreadAction::Reopen);
+    assert_eq!(
+        loaded.state.open_thread_count(),
+        open_before.checked_sub(1).unwrap()
+    );
+    assert!(!thread_refs(&loaded.state, loaded.started_at).contains(&target.label()));
+
+    let result = ThreadAction::Reopen.run(&loaded.client, &target);
+    assert_eq!(
+        ThreadAction::Reopen.notice(&target, &result),
+        "Reopened alpha#3."
+    );
+    loaded.refresh();
+    loaded.sync_activity();
+    let thread = loaded.state.selected_detail().unwrap().thread.clone();
+    assert_eq!(ThreadAction::for_state(thread.state), ThreadAction::Cancel);
+    assert_eq!(loaded.state.open_thread_count(), open_before);
+
+    // Both events reach the feed, under the filter that covers thread events.
+    loaded.state.set_activity_filter(ActivityFilter::Leases);
+    let summaries: Vec<String> = loaded
+        .state
+        .visible_activity()
+        .into_iter()
+        .map(event_summary)
+        .collect();
+    assert_eq!(
+        summaries,
+        [
+            "reopened the thread (was cancelled)",
+            "cancelled the thread"
+        ]
+    );
+
+    let requests = loaded.mock.requests.lock().unwrap();
+    assert!(requests.iter().any(|request| matches!(
+        request,
+        Request::CancelThread { board, thread, reason: None }
+            if board == "alpha" && *thread == number(3)
+    )));
+    drop(requests);
+}
+
+#[test]
+fn refused_thread_actions_explain_themselves() {
+    let loaded = loaded(None);
+    // An agent claimed the thread after the last snapshot, so the button was still enabled.
+    let claimed = thread_ref("beta", 7);
+    let result = ThreadAction::Cancel.run(&loaded.client, &claimed);
+    assert_eq!(result.as_ref().unwrap_err().code(), ErrorCode::LeaseHeld);
+    assert_eq!(
+        ThreadAction::Cancel.notice(&claimed, &result),
+        "Cancelling beta#7 failed: thread has a live lease"
+    );
+
+    // The thread was finished after the last snapshot.
+    let done = thread_ref("beta", 9);
+    let result = ThreadAction::Cancel.run(&loaded.client, &done);
+    assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidInput);
+
+    let missing = thread_ref("beta", 99);
+    let result = ThreadAction::Reopen.run(&loaded.client, &missing);
+    assert_eq!(
+        ThreadAction::Reopen.notice(&missing, &result),
+        "Reopening beta#99 failed: no such thread"
     );
 }
 

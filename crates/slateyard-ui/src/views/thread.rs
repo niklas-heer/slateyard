@@ -1,4 +1,4 @@
-//! Thread view: header, attempt history, typed card timeline, and the human reply box.
+//! Thread view: header with Cancel or Reopen, attempt history, typed card timeline, and the human reply box.
 
 use std::time::Instant;
 
@@ -13,7 +13,7 @@ use super::{AppConfig, app_client, refresh_trigger};
 use crate::cards::{self, CardView};
 use crate::format;
 use crate::live;
-use crate::state::{Countdown, Reaction, ReplyAction, Tab, ThreadRef, UiState};
+use crate::state::{Countdown, Reaction, ReplyAction, Tab, ThreadAction, ThreadRef, UiState};
 
 /// Selected thread with its timeline.
 #[component]
@@ -106,6 +106,8 @@ fn ThreadHeader(
         .and_then(|lease| lease.session.as_ref())
         .and_then(|session| session.link.clone());
     let label = target.label();
+    let action = ThreadAction::for_state(thread.state);
+    let blocked = action.blocked(&thread);
     rsx! {
         section { class: "thread-head",
             h1 {
@@ -116,6 +118,8 @@ fn ThreadHeader(
                 StateBadge { state: thread.state }
                 span { "#{thread.channel_name}" }
                 Labels { labels: thread.labels }
+                div { class: "spacer" }
+                ThreadActionButton { state, target, action, blocked }
             }
             if let (Some(lease), Some(countdown)) = (lease, countdown) {
                 div { class: "kv",
@@ -144,6 +148,53 @@ fn ThreadHeader(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Cancel or Reopen button. `blocked` disables it and explains why in the tooltip. The
+/// outcome shows as a notice, and a refusal reloads too, so the button catches up with
+/// whatever changed on the daemon.
+#[component]
+fn ThreadActionButton(
+    state: Signal<UiState>,
+    target: ThreadRef,
+    action: ThreadAction,
+    blocked: Option<String>,
+) -> Element {
+    // Remembers which thread is busy: the component stays mounted when another opens.
+    let mut pending = use_signal(|| None::<ThreadRef>);
+    let busy = pending.read().as_ref() == Some(&target);
+    let disabled = busy || blocked.is_some();
+    let title = blocked.unwrap_or_else(|| action.hint().to_owned());
+
+    let submit = move |_| {
+        if pending.peek().as_ref() == Some(&target) {
+            return;
+        }
+        pending.set(Some(target.clone()));
+        state.write().notice = None;
+        let client = app_client();
+        let trigger = refresh_trigger();
+        let target = target.clone();
+        spawn(async move {
+            let call_target = target.clone();
+            let result = live::fetch(client, move |client| action.run(client, &call_target)).await;
+            state.write().notice = Some(action.notice(&target, &result));
+            trigger.request();
+            if pending.peek().as_ref() == Some(&target) {
+                pending.set(None);
+            }
+        });
+    };
+
+    rsx! {
+        button {
+            class: "btn small",
+            disabled,
+            title: "{title}",
+            onclick: submit,
+            if busy { "{action.busy_label()}" } else { "{action.label()}" }
         }
     }
 }

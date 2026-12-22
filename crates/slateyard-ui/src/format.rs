@@ -141,6 +141,8 @@ pub fn event_badge(kind: &str) -> (&'static str, &'static str) {
         "card.posted" => ("card", "badge-open"),
         "thread.opened" => ("opened", "badge-open"),
         "thread.done" => ("done", "badge-done"),
+        "thread.cancelled" => ("cancelled", "badge-muted"),
+        "thread.reopened" => ("reopened", "badge-open"),
         "thread.labeled" | "thread.unlabeled" => ("label", "badge-muted"),
         "lease.claimed" => ("claimed", "badge-question"),
         "lease.renewed" => ("renewed", "badge-muted"),
@@ -178,6 +180,19 @@ pub fn event_summary(event: &FleetEvent) -> String {
         "card.posted" => format!("posted a {} card", text("card_type")),
         "thread.opened" => format!("opened \"{}\"", text("title")),
         "thread.done" => "marked the thread done".to_owned(),
+        "thread.cancelled" => payload_str(event, "reason")
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map_or_else(
+                || "cancelled the thread".to_owned(),
+                |reason| format!("cancelled the thread: {reason}"),
+            ),
+        "thread.reopened" => payload_str(event, "previous_state")
+            .filter(|state| !state.is_empty())
+            .map_or_else(
+                || "reopened the thread".to_owned(),
+                |state| format!("reopened the thread (was {state})"),
+            ),
         "thread.labeled" => format!("added label {}", text("label")),
         "thread.unlabeled" => format!("removed label {}", text("label")),
         "lease.claimed" => "claimed the lease".to_owned(),
@@ -210,7 +225,64 @@ pub fn matches_query(query: &str, fields: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+    use slateyard_model::{BoardEvent, EventSeq};
+
     use super::*;
+
+    fn event(kind: &str, payload: serde_json::Value) -> FleetEvent {
+        FleetEvent {
+            board: Some("alpha".to_owned()),
+            event: BoardEvent {
+                seq: EventSeq::new(1),
+                event_version: 1,
+                kind: kind.to_owned(),
+                board_id: None,
+                channel_name: None,
+                thread_number: None,
+                actor: "a".to_owned(),
+                entity_id: "E-1".to_owned(),
+                causal_id: None,
+                payload,
+                created_at_ms: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn cancelled_and_reopened_events_read_as_sentences() {
+        for (kind, payload, summary) in [
+            ("thread.cancelled", json!({}), "cancelled the thread"),
+            (
+                "thread.cancelled",
+                json!({"reason": null}),
+                "cancelled the thread",
+            ),
+            (
+                "thread.cancelled",
+                json!({"reason": " "}),
+                "cancelled the thread",
+            ),
+            (
+                "thread.cancelled",
+                json!({"reason": "superseded by #9"}),
+                "cancelled the thread: superseded by #9",
+            ),
+            ("thread.reopened", json!({}), "reopened the thread"),
+            (
+                "thread.reopened",
+                json!({"previous_state": "done"}),
+                "reopened the thread (was done)",
+            ),
+        ] {
+            assert_eq!(event_summary(&event(kind, payload)), summary);
+        }
+        assert_eq!(
+            event_badge("thread.cancelled"),
+            ("cancelled", "badge-muted")
+        );
+        assert_eq!(event_badge("thread.reopened"), ("reopened", "badge-open"));
+    }
 
     #[test]
     fn query_terms_must_all_match_some_field() {

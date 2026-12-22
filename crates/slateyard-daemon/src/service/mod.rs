@@ -19,9 +19,10 @@ use slateyard_api::{
     RequestEnvelope, Response,
 };
 use slateyard_core::{
-    AddHook, AddLatchrunAlias, AddSchedule, AddSchema, Admission, BoardStore, ClaimThread, Claimed,
-    CreateChannel, CreateThread, EventQuery, InitBoard, LabelThread, PostCard, ReleaseLease,
-    RenewLease, SYSTEM_ACTOR, SystemClock, ThreadFilter, WriteContext,
+    AddHook, AddLatchrunAlias, AddSchedule, AddSchema, Admission, BoardStore, CancelThread,
+    ClaimThread, Claimed, CreateChannel, CreateThread, EventQuery, InitBoard, LabelThread,
+    PostCard, ReleaseLease, RenewLease, ReopenThread, SYSTEM_ACTOR, SystemClock, ThreadFilter,
+    WriteContext,
 };
 use slateyard_model::{
     AttemptDisposition, AttemptId, Board, EffectIntent, EffectKind, EffectStatus, ErrorCode,
@@ -403,8 +404,41 @@ impl Service {
                     created: None,
                 })
             }
-            Request::CancelThread { .. } | Request::ReopenThread { .. } => {
-                Err(unavailable("cancelling and reopening threads"))
+            Request::CancelThread {
+                board,
+                thread,
+                reason,
+            } => {
+                let ctx = self.context(actor, request_id, None)?;
+                let input = CancelThread {
+                    board,
+                    thread,
+                    reason,
+                };
+                let cancelled = self
+                    .store
+                    .run(move |store| store.cancel_thread(&ctx, &input))
+                    .await?;
+                if let Some(expired) = &cancelled.expired {
+                    self.forget_proof(&expired.attempt_id);
+                }
+                self.run_stops(&cancelled.effects).await;
+                Ok(Response::Thread {
+                    thread: cancelled.thread,
+                    created: None,
+                })
+            }
+            Request::ReopenThread { board, thread } => {
+                let ctx = self.context(actor, request_id, None)?;
+                let input = ReopenThread { board, thread };
+                let thread = self
+                    .store
+                    .run(move |store| store.reopen_thread(&ctx, &input))
+                    .await?;
+                Ok(Response::Thread {
+                    thread,
+                    created: None,
+                })
             }
             Request::ClaimThread {
                 board,

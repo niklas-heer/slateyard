@@ -65,6 +65,8 @@ pub struct Harness {
     pub path: Option<PathBuf>,
     /// Flags appended to every daemon invocation, for example `--t3-bin <fake>`.
     pub extra_flags: Vec<String>,
+    /// How often the daemon expires dead leases.
+    pub sweep_interval_ms: u64,
     pub daemon: Option<Child>,
 }
 
@@ -84,6 +86,7 @@ impl Harness {
             lua_worker: lua_worker_path(),
             path: None,
             extra_flags: Vec::new(),
+            sweep_interval_ms: 100,
             dir,
             daemon: None,
         }
@@ -114,7 +117,7 @@ impl Harness {
             "--tmux-config".to_owned(),
             "/dev/null".to_owned(),
             "--sweep-interval-ms".to_owned(),
-            "100".to_owned(),
+            self.sweep_interval_ms.to_string(),
             "--lua-worker".to_owned(),
             path_str(&self.lua_worker),
         ];

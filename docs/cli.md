@@ -40,6 +40,10 @@ slateyard doctor
 ```sh
 slateyard thread new "<title>" [--channel <name>] [--label <label>] [--key <external_key>]
 slateyard thread list [--state open|done|cancelled|all] [--channel <name>] [--label <label>] [--key <key>]
+slateyard thread label <thread> <label>
+slateyard thread unlabel <thread> <label>
+slateyard thread cancel <thread> [--reason "<text>"]
+slateyard thread reopen <thread>
 slateyard show <thread>
 
 # Built-in card types: note, status, result, question, handoff
@@ -50,6 +54,21 @@ slateyard post <thread> result --data '{"commit":"8d41e07","tests_passed":212,"t
 slateyard post <thread> handoff --data '{"summary":"What changed and what remains"}'
 slateyard post <thread> question --data '{"text":"Ship now?","to":"human","choices":["Approve","Hold"]}'
 ```
+
+`thread cancel` closes an open thread that nobody will finish. Any named actor can cancel a thread.
+
+- A thread with a live lease is refused with `lease_held` (exit code `3`). Release the lease first.
+- Cancelling a done thread fails with `invalid_input` (exit code `2`).
+- Cancelling a cancelled thread changes nothing.
+- The `thread.cancelled` event records the `--reason` text.
+
+`thread reopen` opens a done or cancelled thread again.
+
+- It fails if another open thread already uses the same external key.
+- Reopening an open thread changes nothing.
+- The event is `thread.reopened`.
+
+Both commands print one line, such as `cancelled #3 Fix 2 vulnerable dependencies`. With `--json` they print the updated thread.
 
 ## Leases, worktrees, and runners
 

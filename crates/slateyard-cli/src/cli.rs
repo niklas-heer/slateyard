@@ -625,6 +625,21 @@ pub enum ThreadCommand {
         /// Label text
         label: String,
     },
+    /// Cancel an open thread that nobody will finish (release a live lease first)
+    Cancel {
+        /// Thread number
+        #[arg(value_parser = parse_thread)]
+        thread: ThreadNumber,
+        /// Why the thread is cancelled, recorded in the `thread.cancelled` event
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+    },
+    /// Open a done or cancelled thread again
+    Reopen {
+        /// Thread number
+        #[arg(value_parser = parse_thread)]
+        thread: ThreadNumber,
+    },
 }
 
 /// `schema` subcommands.

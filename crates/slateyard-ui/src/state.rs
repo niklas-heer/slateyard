@@ -10,6 +10,7 @@
 //! every bar without asking the daemon again.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::time::Instant;
 
 use serde_json::{Map, Value};
@@ -678,6 +679,92 @@ pub fn open_new_thread(
         &request.title,
         request.labels.clone(),
     )
+}
+
+/// The lifecycle action the Thread view offers for a thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadAction {
+    /// Close an open thread as cancelled.
+    Cancel,
+    /// Open a done or cancelled thread again.
+    Reopen,
+}
+
+impl ThreadAction {
+    /// The action that fits a thread's lifecycle state.
+    #[must_use]
+    pub const fn for_state(state: ThreadState) -> Self {
+        match state {
+            ThreadState::Open => Self::Cancel,
+            ThreadState::Done | ThreadState::Cancelled => Self::Reopen,
+        }
+    }
+
+    /// Why the daemon would refuse this action on `thread` right now, or `None` when it can
+    /// run. Only a live lease blocks a cancel.
+    #[must_use]
+    pub fn blocked(self, thread: &Thread) -> Option<String> {
+        match self {
+            Self::Cancel => thread.active_lease.as_ref().map(|lease| {
+                format!(
+                    "{} holds the lease; cancel once it is released or expires",
+                    lease.actor
+                )
+            }),
+            Self::Reopen => None,
+        }
+    }
+
+    /// Button label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cancel => "Cancel thread",
+            Self::Reopen => "Reopen",
+        }
+    }
+
+    /// Button label while the daemon call runs.
+    #[must_use]
+    pub const fn busy_label(self) -> &'static str {
+        match self {
+            Self::Cancel => "Cancelling…",
+            Self::Reopen => "Reopening…",
+        }
+    }
+
+    /// Button tooltip when the action can run.
+    #[must_use]
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Cancel => "Close this thread as cancelled; you can reopen it later",
+            Self::Reopen => "Open this thread again so it can be claimed",
+        }
+    }
+
+    /// Ask the daemon to apply the action to `target`.
+    ///
+    /// # Errors
+    /// Returns the client error, such as `LeaseHeld` when an agent claimed the thread
+    /// after the last snapshot.
+    pub fn run(self, client: &SlateyardClient, target: &ThreadRef) -> Result<Thread, ClientError> {
+        match self {
+            Self::Cancel => client.cancel_thread(&target.board, target.number, None),
+            Self::Reopen => client.reopen_thread(&target.board, target.number),
+        }
+    }
+
+    /// Notice describing how the action on `target` ended.
+    #[must_use]
+    pub fn notice<E: fmt::Display>(self, target: &ThreadRef, result: &Result<Thread, E>) -> String {
+        let label = target.label();
+        match (self, result) {
+            (Self::Cancel, Ok(_)) => format!("Cancelled {label}."),
+            (Self::Reopen, Ok(_)) => format!("Reopened {label}."),
+            (Self::Cancel, Err(error)) => format!("Cancelling {label} failed: {error}"),
+            (Self::Reopen, Err(error)) => format!("Reopening {label} failed: {error}"),
+        }
+    }
 }
 
 /// One Sessions view row (also a card of the Overview live lease strip).
@@ -1782,6 +1869,18 @@ mod tests {
         assert!(!StateFilter::Open.matches(ThreadState::Done));
         assert!(StateFilter::All.matches(ThreadState::Cancelled));
         assert!(StateFilter::Cancelled.matches(ThreadState::Cancelled));
+    }
+
+    #[test]
+    fn open_threads_cancel_and_closed_threads_reopen() {
+        for (state, action, label) in [
+            (ThreadState::Open, ThreadAction::Cancel, "Cancel thread"),
+            (ThreadState::Done, ThreadAction::Reopen, "Reopen"),
+            (ThreadState::Cancelled, ThreadAction::Reopen, "Reopen"),
+        ] {
+            assert_eq!(ThreadAction::for_state(state), action, "{state:?}");
+            assert_eq!(action.label(), label);
+        }
     }
 
     #[test]

@@ -228,7 +228,8 @@ fn close_attempt(
     Ok((closed.model, effects))
 }
 
-/// The unified expiry transition used by both the sweep and an inline takeover in `claim`.
+/// The unified expiry transition used by the sweep and by the inline expiry in `claim` and
+/// `cancel`.
 ///
 /// Marks the attempt `expired`, revokes its grant, clears the thread's current attempt,
 /// enqueues a runner stop when a runner is bound, and emits `lease.expired`.
@@ -413,10 +414,12 @@ fn prior_attempt(
 }
 
 /// Expire the target's current attempt inline if it is dead, or fail with `LeaseHeld`.
-fn take_over_if_dead(
+/// `cause` is recorded in the `lease.expired` event.
+pub fn expire_if_dead(
     conn: &Connection,
     env: &TxEnv<'_>,
     target: &ThreadRow,
+    cause: &str,
 ) -> CoreResult<Option<(LeaseAttempt, Vec<EffectIntent>)>> {
     let Some(current_id) = &target.current_attempt_id else {
         return Ok(None);
@@ -433,7 +436,7 @@ fn take_over_if_dead(
             expires_at_ms: current.model.expires_at_ms,
         });
     }
-    expire_attempt_in_tx(conn, env, target, &current, "takeover").map(Some)
+    expire_attempt_in_tx(conn, env, target, &current, cause).map(Some)
 }
 
 /// Insert the attempt's grant and make it the thread's current attempt at `epoch`.
@@ -489,7 +492,7 @@ fn claim_in_tx(
             target.state.as_str()
         )));
     }
-    let (took_over, mut effects) = take_over_if_dead(conn, env, &target)?
+    let (took_over, mut effects) = expire_if_dead(conn, env, &target, "takeover")?
         .map_or((None, Vec::new()), |(expired, stop)| (Some(expired), stop));
     let thread = thread_row_by_id(conn, target.id.as_str())?;
     let prior = prior_attempt(conn, &thread, input, env.actor)?;
