@@ -218,6 +218,23 @@ pub enum Request {
         /// `true` to add, `false` to remove.
         add: bool,
     },
+    /// Close an open thread as cancelled. A thread with a live lease is refused.
+    CancelThread {
+        /// Board name.
+        board: String,
+        /// Board-local thread number.
+        thread: ThreadNumber,
+        /// Why the thread is cancelled, recorded in the `thread.cancelled` event.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Open a done or cancelled thread again.
+    ReopenThread {
+        /// Board name.
+        board: String,
+        /// Board-local thread number.
+        thread: ThreadNumber,
+    },
     /// Claim a specific thread or the oldest open matching thread (`thread: None`).
     ClaimThread {
         /// Board name.

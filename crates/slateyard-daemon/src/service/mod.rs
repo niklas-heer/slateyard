@@ -403,6 +403,9 @@ impl Service {
                     created: None,
                 })
             }
+            Request::CancelThread { .. } | Request::ReopenThread { .. } => {
+                Err(unavailable("cancelling and reopening threads"))
+            }
             Request::ClaimThread {
                 board,
                 thread,

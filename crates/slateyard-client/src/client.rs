@@ -899,6 +899,42 @@ impl SlateyardClient {
         }
     }
 
+    /// Close an open thread as cancelled, with an optional reason.
+    ///
+    /// # Errors
+    /// See [`Self::call`]. A thread with a live lease fails with `lease_held`.
+    pub fn cancel_thread(
+        &self,
+        board: &str,
+        thread: ThreadNumber,
+        reason: Option<&str>,
+    ) -> Result<Thread, ClientError> {
+        let request = Request::CancelThread {
+            board: board.to_owned(),
+            thread,
+            reason: reason.map(ToOwned::to_owned),
+        };
+        match self.call(request)? {
+            Response::Thread { thread, .. } => Ok(thread),
+            other => Err(unexpected("thread", &other)),
+        }
+    }
+
+    /// Open a done or cancelled thread again.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn reopen_thread(&self, board: &str, thread: ThreadNumber) -> Result<Thread, ClientError> {
+        let request = Request::ReopenThread {
+            board: board.to_owned(),
+            thread,
+        };
+        match self.call(request)? {
+            Response::Thread { thread, .. } => Ok(thread),
+            other => Err(unexpected("thread", &other)),
+        }
+    }
+
     /// Claim a thread. The actor in `params` is also used as the envelope actor.
     ///
     /// # Errors
@@ -1387,6 +1423,8 @@ const fn is_mutation(request: &Request) -> bool {
         | Request::CreateThread { .. }
         | Request::PostCard { .. }
         | Request::LabelThread { .. }
+        | Request::CancelThread { .. }
+        | Request::ReopenThread { .. }
         | Request::ClaimThread { .. }
         | Request::RenewLease { .. }
         | Request::ReleaseLease { .. }
@@ -1436,7 +1474,10 @@ const fn expected_kind(request: &Request) -> &'static str {
         Request::ListChannels { .. } => "channels",
         Request::AddSchema { .. } => "schema",
         Request::ListSchemas { .. } => "schemas",
-        Request::CreateThread { .. } | Request::LabelThread { .. } => "thread",
+        Request::CreateThread { .. }
+        | Request::LabelThread { .. }
+        | Request::CancelThread { .. }
+        | Request::ReopenThread { .. } => "thread",
         Request::ListThreads { .. } => "threads",
         Request::GetThread { .. } => "thread_detail",
         Request::PostCard { .. } => "card_posted",
