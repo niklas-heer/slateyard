@@ -951,6 +951,50 @@ fn orphaned_runner(
 }
 
 #[test]
+fn doctor_treats_a_missing_tmux_as_optional() {
+    let mut harness = Harness::new();
+    // Git is the only program on this daemon's PATH.
+    let bin = harness.root().join("bin");
+    fs::create_dir(&bin).expect("bin dir");
+    let git = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("git"))
+                .find(|git| git.is_file())
+        })
+        .expect("git on PATH");
+    std::os::unix::fs::symlink(git, bin.join("git")).expect("link git");
+    harness.path = Some(bin.clone());
+    harness.spawn_daemon();
+    let tmux_check = || {
+        let checks = harness.client().doctor().expect("doctor");
+        assert!(
+            checks.iter().any(|check| check.name == "git" && check.ok),
+            "{checks:?}"
+        );
+        checks
+            .into_iter()
+            .find(|check| check.name == "tmux")
+            .expect("tmux check")
+    };
+
+    let missing = tmux_check();
+    assert!(
+        missing.ok,
+        "a missing tmux must not fail doctor: {missing:?}"
+    );
+    assert!(missing.detail.contains("optional"), "{missing:?}");
+
+    // An installed tmux that does not work is still a failure.
+    let broken = bin.join("tmux");
+    fs::write(&broken, "#!/bin/sh\necho 'no libevent' >&2\nexit 1\n").expect("broken tmux");
+    fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).expect("chmod broken tmux");
+    let failed = tmux_check();
+    assert!(!failed.ok, "a broken tmux must fail doctor: {failed:?}");
+    assert!(failed.detail.contains("no libevent"), "{failed:?}");
+}
+
+#[test]
 fn runner_stop_without_a_session_handle_stops_the_deterministic_session() {
     if !tmux_available() {
         return;

@@ -39,7 +39,14 @@ Running one coding agent in a terminal is easy. Running four or five across seve
 
 ### 1. Build and install
 
-Slateyard targets Linux and macOS (Rust `1.97.1+`, plus `webkit2gtk` and `xdotool` on Linux for the desktop app):
+Slateyard targets Linux and macOS. It needs Rust `1.97.1+`. On Debian or Ubuntu, install the build packages first:
+
+```sh
+sudo apt-get install build-essential pkg-config libssl-dev git \
+  libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev
+```
+
+Then build everything, including the desktop app:
 
 ```sh
 git clone https://github.com/niklas-heer/slateyard.git
@@ -52,7 +59,7 @@ install -m 755 target/release/slateyard \
   ~/.local/bin/
 ```
 
-Run `slateyard doctor` to verify the daemon, SQLite store, Git, optional runners (`tmux`, `t3`), Lua worker, and Latchrun. Any command starts `slateyard-daemon` automatically in the background.
+Run `slateyard doctor` to verify the daemon, SQLite store, Git, optional runners (`tmux`, `t3`), Lua worker, and Latchrun. A runner you have not installed does not fail the check. Any command starts `slateyard-daemon` automatically in the background.
 
 ### 2. Register your repositories
 

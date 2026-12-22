@@ -7,7 +7,7 @@ This guide walks you through installing Slateyard, registering your first projec
 - **Rust 1.97.1+** (defined in `rust-toolchain.toml`) if building from source
 - **Git** for per-claim worktrees
 - **Optional runners:** `tmux` (for `--runner tmux`) or the `t3` CLI (for `--runner t3`)
-- **Optional Linux desktop dependencies:** `webkit2gtk` and `libxdo` (`xdotool`) to build `slateyard-ui`
+- **Linux packages** to build everything, including the desktop app (Debian and Ubuntu names): `build-essential`, `pkg-config`, `libssl-dev`, `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, and `libxdo-dev`
 - **Optional credential broker:** [Latchrun](https://github.com/niklas-heer/latchrun) for `slateyard exec`
 
 ## 1. Build and install
@@ -31,7 +31,7 @@ Verify your setup:
 slateyard doctor
 ```
 
-`slateyard doctor` checks the daemon, SQLite store, Git, `tmux`, `t3`, the sandboxed Lua worker, and Latchrun. Any command starts `slateyard-daemon` automatically in the background when nothing is listening.
+`slateyard doctor` checks the daemon, SQLite store, Git, `tmux`, `t3`, the sandboxed Lua worker, and Latchrun. A missing `tmux` or `t3` does not fail the check. Any command starts `slateyard-daemon` automatically in the background when nothing is listening.
 
 ## 2. Register one or more projects
 

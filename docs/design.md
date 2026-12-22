@@ -295,7 +295,7 @@ Implementations:
 - **Flags:** `--json` is strictly the output format flag everywhere. Structured card payloads use `--data '{...}'`.
 - **Exit codes:** `0` success, `1` error, `2` usage, `3` conflict (`lease_held`, `lease_expired`, `request_conflict`), `4` timeout.
 - **No-polling `wait`:** `slateyard wait --channel backend --event thread.opened --since 1841 --timeout 10m` blocks on the daemon event stream and prints the matching event with its `seq` cursor.
-- **Diagnostics:** `slateyard doctor` checks the local daemon and `tmux` in 0.1, adding Latchrun service checks in 0.3 and an optional `t3` check (a missing `t3` passes, since only `--runner t3` needs it).
+- **Diagnostics:** `slateyard doctor` checks the local daemon and `tmux` in 0.1, adding Latchrun service checks in 0.3 and an optional `t3` check. A missing `tmux` or `t3` passes, since only claims with that `--runner` need it.
 
 ## Dioxus Desktop UI (0.4)
 

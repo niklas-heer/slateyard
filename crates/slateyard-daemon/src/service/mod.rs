@@ -1731,15 +1731,8 @@ impl Service {
             },
         ));
         let tmux = self.runners.tmux.clone();
-        let tmux_check = match blocking(move || tmux.check_available()).await {
-            Ok(Ok(version)) => Ok(format!(
-                "{version} (socket -L {})",
-                self.runners.tmux.socket_name()
-            )),
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(error) => Err(error.message),
-        };
-        checks.push(check("tmux", tmux_check));
+        let socket = format!("socket -L {}", tmux.socket_name());
+        checks.push(runner_check(tmux, "tmux", &socket, "`claim --runner tmux` needs it").await);
         checks.push(self.t3_check().await);
         checks.push(self.lua_worker_check().await);
         checks.push(self.latchrun_check().await);
@@ -1754,7 +1747,6 @@ impl Service {
 }
 
 impl Service {
-    /// `t3` is optional: only `--runner t3` needs it, so a missing executable passes.
     async fn t3_check(&self) -> DoctorCheck {
         let t3 = self.runners.t3.clone();
         let program = t3.program().display().to_string();
@@ -1762,22 +1754,31 @@ impl Service {
             .base_dir()
             .map(|dir| format!(", base dir {}", dir.display()))
             .unwrap_or_default();
-        match blocking(move || t3.check_available()).await {
-            Ok(Ok(version)) => check("t3", Ok(format!("{version} ({program}{base_dir})"))),
-            Ok(Err(WorkbenchError::Spawn { source, .. }))
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                check(
-                    "t3",
-                    Ok(format!(
-                        "{program} not found (optional: only `claim --runner t3` needs T3 Code)"
-                    )),
-                )
-            }
-            Ok(Err(error)) => check("t3", Err(error.to_string())),
-            Err(error) => check("t3", Err(error.message)),
-        }
+        let details = format!("{program}{base_dir}");
+        runner_check(t3, &program, &details, "`claim --runner t3` needs T3 Code").await
     }
+}
+
+/// Runners are optional: only claims that ask for one need it, so a missing executable
+/// passes. A runner that is installed but broken fails.
+async fn runner_check(
+    backend: impl SessionBackend + 'static,
+    program: &str,
+    details: &str,
+    needed_for: &str,
+) -> DoctorCheck {
+    let name = backend.kind().as_str();
+    let result = match blocking(move || backend.check_available()).await {
+        Ok(Ok(version)) => Ok(format!("{version} ({details})")),
+        Ok(Err(WorkbenchError::Spawn { source, .. }))
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(format!("{program} not found (optional: only {needed_for})"))
+        }
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(error) => Err(error.message),
+    };
+    check(name, result)
 }
 
 /// Observe every bound session (and read its preview) concurrently: each runner call is an

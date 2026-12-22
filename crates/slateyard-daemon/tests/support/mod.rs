@@ -61,6 +61,8 @@ pub struct Harness {
     pub worktrees: PathBuf,
     pub tmux_socket: String,
     pub lua_worker: PathBuf,
+    /// `PATH` of the daemon, when it must not see every installed program.
+    pub path: Option<PathBuf>,
     /// Flags appended to every daemon invocation, for example `--t3-bin <fake>`.
     pub extra_flags: Vec<String>,
     pub daemon: Option<Child>,
@@ -80,6 +82,7 @@ impl Harness {
             worktrees: root.join("data").join("worktrees"),
             tmux_socket: format!("slateyard-e2e-{}-{id}", std::process::id()),
             lua_worker: lua_worker_path(),
+            path: None,
             extra_flags: Vec::new(),
             dir,
             daemon: None,
@@ -134,6 +137,9 @@ impl Harness {
             .stdout(Stdio::null())
             .stderr(log);
         isolate(&mut command, &self.root());
+        if let Some(path) = &self.path {
+            command.env("PATH", path);
+        }
         self.daemon = Some(command.spawn().expect("spawn slateyard-daemon"));
         self.wait_ready();
     }
