@@ -7,7 +7,8 @@
 )]
 mod e2e {
     use std::fs;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::thread;
@@ -489,6 +490,71 @@ mod e2e {
             let preview = server.backend.preview(&handle, 50).unwrap();
             assert!(preview.contains("hi"), "{preview:?}");
             server.backend.request_stop(&handle).unwrap();
+        }
+    }
+
+    /// Take the place of an exiting tmux server: accept `connections` clients, drop each
+    /// unanswered, then stop listening. Returns how many were dropped.
+    fn exiting_server(server: &TmuxServer, connections: usize) -> thread::JoinHandle<usize> {
+        let path = socket_path(server.backend.socket_name());
+        let _exists = fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path.parent().unwrap());
+        let listener = UnixListener::bind(path).unwrap();
+        thread::spawn(move || listener.incoming().take(connections).count())
+    }
+
+    #[test]
+    fn tmux_start_survives_a_server_that_is_exiting() {
+        let server = TmuxServer::new("exiting");
+        let dir = tempfile::tempdir().unwrap();
+        let exiting = exiting_server(&server, 2);
+        let handle = server
+            .backend
+            .start(&session_spec(dir.path(), &["sh", "-c", "echo run >> log"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(exiting.join().unwrap(), 2);
+        assert_eq!(wait_for_exit(&server.backend, &handle), Some(0));
+        assert_eq!(fs::read_to_string(dir.path().join("log")).unwrap(), "run\n");
+        // Only the agent's session is left, not the one that held the server.
+        let sessions = server.tmux(&["list-sessions", "-F", "#{session_name}"]);
+        assert_eq!(
+            String::from_utf8_lossy(&sessions.stdout).trim(),
+            handle.session_id
+        );
+    }
+
+    #[test]
+    fn tmux_start_gives_up_when_servers_keep_exiting() {
+        let server = TmuxServer::new("give-up");
+        let dir = tempfile::tempdir().unwrap();
+        let exiting = exiting_server(&server, 5);
+        let error = server
+            .backend
+            .start(&session_spec(dir.path(), &["sh", "-c", "echo run >> log"]))
+            .unwrap_err();
+        assert!(error.to_string().contains("server exited"), "{error}");
+        assert_eq!(exiting.join().unwrap(), 5);
+        assert!(!dir.path().join("log").exists());
+    }
+
+    #[test]
+    fn tmux_never_starts_a_command_twice_when_the_server_dies() {
+        for round in 0..10 {
+            let server = TmuxServer::new(&format!("crash-{round}"));
+            let dir = tempfile::tempdir().unwrap();
+            // The parent of a pane's process is the tmux server. Depending on timing, `start`
+            // reports the session or the lost server; the command ran either way.
+            let script = "echo run >> log; kill -9 $PPID";
+            let _either = server
+                .backend
+                .start(&session_spec(dir.path(), &["sh", "-c", script]));
+            let log = || fs::read_to_string(dir.path().join("log")).unwrap_or_default();
+            eventually("the command", || (!log().is_empty()).then_some(()));
+            // Leave a wrongly repeated command time to show up.
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(log(), "run\n");
         }
     }
 

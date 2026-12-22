@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use slateyard_model::{
     AttachSpec, AttemptId, RunnerKind, RunnerOptions, SessionHandle, SessionState, ThreadNumber,
@@ -12,6 +14,15 @@ use crate::worktree::{sanitize_board_name, utf8_path, validate_attempt_id};
 
 /// Name of the dedicated tmux server socket used in production.
 pub const DEFAULT_TMUX_SOCKET: &str = "slateyard";
+
+/// How often a repeatable tmux command is sent while servers keep exiting under it.
+const SERVER_EXIT_ATTEMPTS: u32 = 5;
+
+/// Pause between those attempts.
+const SERVER_EXIT_PAUSE: Duration = Duration::from_millis(20);
+
+/// Lifetime in seconds of a hold session that nobody released.
+const HOLD_SECONDS: &str = "60";
 
 const PANE_FORMAT: &str = "#{session_name}\t#{pane_id}\t#{pane_dead}\t#{pane_dead_status}";
 
@@ -240,6 +251,45 @@ impl TmuxBackend {
         }
     }
 
+    /// Run a command that is safe to repeat, again if the server exited underneath it.
+    ///
+    /// A tmux server exits with its last session. A client that connects at that moment is
+    /// dropped unanswered, and the next one finds no server or starts a new one. The dropped
+    /// client cannot tell whether its command ran, so never send an agent's command this way.
+    fn tmux_repeatable(&self, args: &[String]) -> Result<Output, WorkbenchError> {
+        for _ in 1..SERVER_EXIT_ATTEMPTS {
+            let output = self.tmux(args)?;
+            if output.status.success() || !server_exited(&String::from_utf8_lossy(&output.stderr)) {
+                return Ok(output);
+            }
+            thread::sleep(SERVER_EXIT_PAUSE);
+        }
+        self.tmux(args)
+    }
+
+    /// Start a placeholder session, so the server cannot exit for lack of sessions while the
+    /// agent's session starts. It ends by itself if this process dies before releasing it.
+    fn hold_server(&self, attempt_id: &AttemptId) -> Result<String, WorkbenchError> {
+        // The process id keeps a restarted daemon clear of its predecessor's hold.
+        let name = format!("sy-hold-{attempt_id}-{}", std::process::id());
+        let output = self.tmux_repeatable(&owned(&[
+            "new-session",
+            "-d",
+            "-s",
+            &name,
+            "-c",
+            "/",
+            "--",
+            "sleep",
+            HOLD_SECONDS,
+        ]))?;
+        if output.status.success() {
+            Ok(name)
+        } else {
+            Err(failure("new-session", &output))
+        }
+    }
+
     /// Find the pane a handle refers to. `Ok(None)` means it no longer exists.
     ///
     /// Listing every pane and matching on both session name and pane id avoids
@@ -247,7 +297,7 @@ impl TmuxBackend {
     fn find_pane(&self, handle: &SessionHandle) -> Result<Option<Pane>, WorkbenchError> {
         require_tmux_handle(handle)?;
         let args = owned(&["list-panes", "-a", "-F", PANE_FORMAT]);
-        let output = self.tmux(&args)?;
+        let output = self.tmux_repeatable(&args)?;
         if !output.status.success() {
             return if server_is_absent(&String::from_utf8_lossy(&output.stderr)) {
                 Ok(None)
@@ -329,7 +379,13 @@ impl SessionBackend for TmuxBackend {
 
     fn start(&self, spec: &SessionStartSpec) -> Result<Option<SessionHandle>, WorkbenchError> {
         let name = tmux_session_name(&spec.board_name, spec.thread_number, &spec.attempt_id)?;
-        let output = self.tmux(&Self::new_session_args(spec, &name)?)?;
+        let args = Self::new_session_args(spec, &name)?;
+        let hold = self.hold_server(&spec.attempt_id)?;
+        // Sent exactly once: repeating it could start the agent's command twice.
+        let started = self.tmux(&args);
+        // Best effort: a hold that cannot be stopped here ends by itself.
+        let _ = self.tmux(&owned(&["kill-session", "-t", &format!("={hold}")]));
+        let output = started?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         // `-P` prints only once `new-session` has created the session.
         let pane_id = stdout
@@ -469,6 +525,12 @@ fn failure(operation: &str, output: &Output) -> WorkbenchError {
 fn server_is_absent(stderr: &str) -> bool {
     stderr.contains("no server running")
         || (stderr.contains("error connecting to") && stderr.contains("No such file or directory"))
+}
+
+/// Messages of a tmux client whose server went away: "server exited unexpectedly" when the
+/// connection just closed ("lost server" in older versions), "server exited" on a shutdown.
+fn server_exited(stderr: &str) -> bool {
+    stderr.contains("server exited") || stderr.contains("lost server")
 }
 
 /// Escape a trailing `;`, which tmux would otherwise treat as a command separator.
