@@ -4091,7 +4091,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slateyard-api"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -4100,7 +4100,7 @@ dependencies = [
 
 [[package]]
 name = "slateyard-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "clap 4.6.10",
  "jiff",
@@ -4116,7 +4116,7 @@ dependencies = [
 
 [[package]]
 name = "slateyard-client"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -4129,7 +4129,7 @@ dependencies = [
 
 [[package]]
 name = "slateyard-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "jiff",
  "jsonschema",
@@ -4146,7 +4146,7 @@ dependencies = [
 
 [[package]]
 name = "slateyard-daemon"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "clap 4.6.10",
  "rusqlite",
@@ -4168,7 +4168,7 @@ dependencies = [
 
 [[package]]
 name = "slateyard-latchrun"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rustix",
  "serde",
@@ -4180,7 +4180,7 @@ dependencies = [
 
 [[package]]
 name = "slateyard-lua"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "full_moon 2.2.0",
  "mlua",
@@ -4196,7 +4196,7 @@ dependencies = [
 
 [[package]]
 name = "slateyard-model"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "jiff",
  "serde",
@@ -4207,7 +4207,7 @@ dependencies = [
 
 [[package]]
 name = "slateyard-ui"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "clap 4.6.10",
  "dioxus",
@@ -4222,7 +4222,7 @@ dependencies = [
 
 [[package]]
 name = "slateyard-workbench"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
